@@ -1,0 +1,56 @@
+# Runtime data, credentials, keys, and databases (NEVER commit!)
+data/
+outputs/
+*.db
+*.db-wal
+*.db-shm
+*.lock
+.env
+.env.local
+.env.*.local
+config.json
+rtx6000_session.json
+
+# Generated media & binaries
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.wav
+*.flac
+
+# Python & tooling
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+*.log
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Legacy v1 prototype scratch files & internal audit notes (local only)
+app.py
+static/
+start_app.bat
+check_env.py
+download_models.py
+setup_comfyui.py
+start_comfyui.py
+test_minimax_h3_api.py
+MiniMax_H3_RTX6000.ipynb
+smoke_test_h3_bf16_00001_.mp4
+docs/audit_pass1_colab.md
+docs/audit_pass1_gateways.md
+docs/AUDIT_PASS2_ROADMAP.md

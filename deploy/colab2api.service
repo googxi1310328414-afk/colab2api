@@ -1,0 +1,50 @@
+# ==============================================================================
+# Colab2API — systemd Unit File for Headless Linux Servers
+#
+# Install:
+#   sudo useradd --system --create-home --shell /usr/sbin/nologin colab2api
+#   sudo cp deploy/colab2api.service /etc/systemd/system/colab2api.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now colab2api
+#   sudo journalctl -u colab2api -f
+# ==============================================================================
+
+[Unit]
+Description=Colab2API — Google Colab GPU Pool & Multi-Protocol AI Gateway
+Documentation=https://github.com/colab2api/colab2api
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=colab2api
+Group=colab2api
+WorkingDirectory=/opt/colab2api
+Environment=PYTHONUNBUFFERED=1
+Environment=COLAB2API_ENV=production
+Environment=COLAB2API_HOST=127.0.0.1
+Environment=COLAB2API_PORT=7860
+EnvironmentFile=-/opt/colab2api/.env
+ExecStart=/opt/colab2api/.venv/bin/python /opt/colab2api/main.py
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+# Filesystem & Privilege Hardening
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+ReadWritePaths=/opt/colab2api/data /opt/colab2api/outputs
+
+[Install]
+WantedBy=multi-user.target

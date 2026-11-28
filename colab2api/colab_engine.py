@@ -1,0 +1,1440 @@
+"""Python-native Google Colab runtime engine built directly on colab_cli & OAuthVault.
+
+Replaces brittle subprocess shelling to `colab` CLI with direct in-process calls to:
+- ``colab_cli.client.Client(Prod(), session)`` (account usage, assignments, assign/unassign)
+- ``colab_cli.runtime.ColabRuntime`` (Jupyter WS code execution, kernel restart, native drivefs hook)
+- ``colab_cli.contents.ContentsClient`` (remote VM file browser & orphan tunnel probe)
+- ``colab_cli.state.StateStore`` (isolated per-node session state)
+
+Designed cross-platform with headless Linux servers as the primary deployment target
+(POSIX 0600 Ed25519 keys, zero stdin blocking, per-account OAuthVault isolation, zero
+global keyring or ``os.environ`` mutations).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import mimetypes
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import quote
+
+import requests
+
+from colab2api import SESSIONS_DIR, SSH_DIR
+from colab2api.db import Database, get_db, parse_iso_dt, utc_now_iso
+from colab2api.oauth_vault import OAuthVault, get_oauth_vault
+from colab2api.recipes import HIGH_MEM_UNSUPPORTED_GPUS, get_recipe
+from colab2api.schemas import (
+    AccountRecord,
+    NodeExecResponse,
+    NodeRecord,
+    RemoteFileEntry,
+    SshInfoResponse,
+)
+
+logger = logging.getLogger(__name__)
+
+COLAB_DOMAIN = "https://colab.research.google.com"
+PROXY_TOKEN_REFRESH_MARGIN_SEC = 600  # Refresh ~1h RuntimeProxyInfo when <= 10m left
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB upload limit via ContentsClient
+DEFAULT_REQUEST_TIMEOUT = 120.0
+_EXIT_MARKER = "__COLAB2API_SHELL_EXIT__:"
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_URL_EXTRACT_RE = re.compile(r"https?://[^\s'\"<>]+")
+
+
+class RuntimePreemptedError(RuntimeError):
+    """Raised when a Colab assignment disappears from the server (preempted or expired)."""
+
+
+class SessionNotFoundError(RuntimeError):
+    """Raised when a node has no active Colab session state."""
+
+
+class DriveConsentTimeoutError(TimeoutError):
+    """Raised when interactive Google Drive consent times out or is declined."""
+
+
+@dataclass
+class _DriveConsentWaiter:
+    node_id: str
+    auth_url: str
+    event: threading.Event = field(default_factory=threading.Event)
+    approved: Optional[bool] = None
+    created_at: float = field(default_factory=time.monotonic)
+
+
+# ---------------------------------------------------------------------------
+# Pure Helpers
+# ---------------------------------------------------------------------------
+
+
+def _dt_to_iso(dt: Optional[datetime]) -> Optional[str]:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _strip_xssi(text: str) -> str:
+    if not text:
+        return ""
+    if text.startswith(")]}'"):
+        parts = text.split("\n", 1)
+        return parts[1] if len(parts) > 1 else ""
+    return text
+
+
+def _normalize_remote_path(path: Optional[str], *, default: str = "content") -> str:
+    """Normalize a Colab Contents API path (root-relative, no leading slash, no '..')."""
+    raw = (path if path is not None else default).strip().replace("\\", "/")
+    cleaned = raw.strip("/")
+    if not cleaned:
+        return default
+    parts = [p for p in cleaned.split("/") if p and p != "."]
+    if any(p == ".." for p in parts):
+        raise ValueError(f"Invalid remote path traversal: {path!r}")
+    return "/".join(parts)
+
+
+def _is_http_auth_or_missing_error(exc: Exception) -> bool:
+    """Return True if an exception indicates 401/403/404 from the Colab runtime proxy."""
+    try:
+        from colab_cli.utils import get_status_code, is_terminal_error
+
+        if is_terminal_error(exc):
+            return True
+        code = get_status_code(exc)
+        if code in (401, 403, 404):
+            return True
+    except Exception:
+        pass
+
+    resp = getattr(exc, "response", None)
+    status = getattr(resp, "status_code", None)
+    if status in (401, 403, 404):
+        return True
+
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("401", "403", "404", "unauthorized", "forbidden", "not found"))
+
+
+def _build_env_prelude(env: Optional[Dict[str, str]]) -> str:
+    if not env:
+        return ""
+    lines = ["import os"]
+    for key, val in env.items():
+        if not _ENV_KEY_RE.fullmatch(str(key)):
+            raise ValueError(f"Invalid environment variable name: {key!r}")
+        lines.append(f"os.environ[{key!r}] = {str(val)!r}")
+    return "\n".join(lines) + "\n"
+
+
+def _wrap_shell_command(command: str) -> str:
+    """Wrap a shell command for streaming execution inside the Colab Python kernel."""
+    cmd_repr = repr(command)
+    marker_repr = repr(_EXIT_MARKER)
+    return (
+        "import os, subprocess, sys, threading\n"
+        "os.makedirs('/content', exist_ok=True)\n"
+        f"_proc = subprocess.Popen(['/bin/bash', '-lc', {cmd_repr}], cwd='/content', "
+        "stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors='replace', bufsize=1)\n"
+        "def _pump(src, dst):\n"
+        "    try:\n"
+        "        for _line in src:\n"
+        "            dst.write(_line)\n"
+        "            dst.flush()\n"
+        "    finally:\n"
+        "        src.close()\n"
+        "_t1 = threading.Thread(target=_pump, args=(_proc.stdout, sys.stdout), daemon=True)\n"
+        "_t2 = threading.Thread(target=_pump, args=(_proc.stderr, sys.stderr), daemon=True)\n"
+        "_t1.start(); _t2.start()\n"
+        "_rc = _proc.wait()\n"
+        "_t1.join(timeout=5); _t2.join(timeout=5)\n"
+        f"print({marker_repr} + str(_rc), flush=True)\n"
+    )
+
+
+def resolve_colab_runtime_options(
+    gpu: Optional[str],
+    *,
+    high_mem: bool = False,
+) -> Tuple[Any, Any, Optional[Any]]:
+    """Map a GPU/TPU tier string + high_mem flag to `(Variant, Accelerator, Optional[Shape])`.
+
+    Enforces `HIGH_MEM_UNSUPPORTED_GPUS` (`G4`, `L4`, `V5E1`, `V6E1`): NEVER returns
+    `Shape.HIGH_RAM` for single-shape accelerators (fixing google-colab-cli 0.8.0's G4 bug).
+    """
+    from colab_cli.client import Accelerator, Shape, Variant
+
+    tier = (gpu or "CPU").strip().upper()
+    if tier in ("V5E1", "V6E1"):
+        variant = Variant.TPU
+        accelerator = Accelerator[tier]
+    elif tier in ("G4", "L4", "A100", "H100", "T4"):
+        variant = Variant.GPU
+        accelerator = Accelerator[tier]
+    elif tier in ("CPU", "NONE", ""):
+        variant = Variant.DEFAULT
+        accelerator = Accelerator.NONE
+    else:
+        raise ValueError(f"Unsupported Colab accelerator tier: {gpu!r}")
+
+    if high_mem and tier not in HIGH_MEM_UNSUPPORTED_GPUS:
+        shape: Optional[Any] = Shape.HIGH_RAM
+    else:
+        shape = None
+
+    return variant, accelerator, shape
+
+
+def build_colab_connect_url(endpoint: str, *, host: str = COLAB_DOMAIN) -> str:
+    """Build the official Colab browser attach URL (`?dbu=...#datalabBackendUrl=...`)."""
+    ep = (endpoint or "").strip()
+    if not ep:
+        raise ValueError("Colab endpoint is required to build attach URL")
+    host_clean = (host or COLAB_DOMAIN).rstrip("/")
+    backend_path = f"/tun/m/{ep}"
+    dbu_value = quote(backend_path, safe="")
+    fragment_value = f"{host_clean}{backend_path}"
+    return (
+        f"{host_clean}/notebooks/empty.ipynb"
+        f"?dbu={dbu_value}"
+        f"#datalabBackendUrl={fragment_value}"
+    )
+
+
+def _apply_session_default_timeout(session: Any, timeout: float) -> Any:
+    """Ensure a requests/AuthorizedSession applies an explicit timeout when none is passed."""
+    orig_request = getattr(session, "request", None)
+    if orig_request is None or getattr(session, "_colab2api_timeout_wrapped", False):
+        return session
+
+    def _wrapped_request(method: str, url: str, **kwargs: Any):
+        kwargs.setdefault("timeout", timeout)
+        return orig_request(method, url, **kwargs)
+
+    session.request = _wrapped_request
+    setattr(session, "_colab2api_timeout_wrapped", True)
+    return session
+
+
+# ---------------------------------------------------------------------------
+# ColabEngine
+# ---------------------------------------------------------------------------
+
+
+class ColabEngine:
+    """Direct Python engine wrapping Colab REST API, Jupyter WS Runtime, Contents API, and SSH."""
+
+    def __init__(
+        self,
+        *,
+        vault: Optional[OAuthVault] = None,
+        db: Optional[Database] = None,
+        ssh_dir: Optional[Path] = None,
+        request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
+    ) -> None:
+        self._vault = vault
+        self._db = db
+        self.ssh_dir = Path(ssh_dir) if ssh_dir else SSH_DIR
+        self.request_timeout = float(request_timeout)
+        self._consent_lock = threading.Lock()
+        self._drive_consents: Dict[str, _DriveConsentWaiter] = {}
+
+    @property
+    def vault(self) -> OAuthVault:
+        return self._vault if self._vault is not None else get_oauth_vault()
+
+    @property
+    def db(self) -> Database:
+        return self._db if self._db is not None else get_db()
+
+    def _get_global_proxy_url(self) -> Optional[str]:
+        try:
+            return self.db.get_settings().proxy_url
+        except Exception:
+            return None
+
+    def _resolve_account(
+        self,
+        node: Optional[NodeRecord] = None,
+        account: Optional[AccountRecord] = None,
+    ) -> AccountRecord:
+        if account is not None:
+            return account
+        if node is not None and node.account_id:
+            found = self.db.get_account(node.account_id)
+            if found is not None:
+                return found
+        default_acc = self.db.get_default_account()
+        if default_acc is None:
+            raise ValueError("No Colab account configured")
+        return default_acc
+
+    def build_session(self, account: AccountRecord) -> Any:
+        """Build a per-account AuthorizedSession with explicit default timeout and proxy rules."""
+        session = self.vault.build_authorized_session(
+            account,
+            global_proxy_url=self._get_global_proxy_url(),
+            auto_refresh=True,
+            db=self.db,
+        )
+        return _apply_session_default_timeout(session, self.request_timeout)
+
+    def build_client(self, account: AccountRecord) -> Any:
+        """Build a ``colab_cli.client.Client(Prod(), session)`` for an account."""
+        from colab_cli.client import Client, Prod
+
+        os.environ.setdefault("COLAB_CLI_REQUEST_TIMEOUT", str(int(self.request_timeout)))
+        session = self.build_session(account)
+        return Client(Prod(), session)
+
+    # ------------------------------------------------------------------
+    # StateStore Helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _session_config_path(node: NodeRecord) -> str:
+        return node.colab_config_path or str(SESSIONS_DIR / f"{node.id}.json")
+
+    @staticmethod
+    def _session_name(node: NodeRecord) -> str:
+        return node.colab_session_name or node.id
+
+    def load_session_state(self, node: NodeRecord) -> Optional[Any]:
+        from colab_cli.state import StateStore
+
+        cfg_path = self._session_config_path(node)
+        if not cfg_path or not Path(cfg_path).exists():
+            return None
+        try:
+            return StateStore(cfg_path).get(self._session_name(node))
+        except Exception as exc:
+            logger.debug("Failed to read StateStore for %s: %s", node.id, exc)
+            return None
+
+    def save_session_state(self, node: NodeRecord, session_state: Any) -> None:
+        from colab_cli.state import StateStore
+
+        cfg_path = self._session_config_path(node)
+        Path(cfg_path).parent.mkdir(parents=True, exist_ok=True)
+        StateStore(cfg_path).add(session_state)
+
+    def remove_session_state(self, node: NodeRecord) -> None:
+        from colab_cli.state import StateStore
+
+        cfg_path = self._session_config_path(node)
+        if cfg_path and Path(cfg_path).exists():
+            with contextlib.suppress(Exception):
+                StateStore(cfg_path).remove(self._session_name(node))
+
+    # ------------------------------------------------------------------
+    # Account-Level Operations
+    # ------------------------------------------------------------------
+
+    def get_usage(self, account: AccountRecord) -> Dict[str, Any]:
+        """Fetch live Colab CU balance, hourly burn rate, and active assignment count."""
+        client = self.build_client(account)
+        info = client.get_consumption_user_info()
+        return {
+            "balance_cu": float(info.paid_compute_units_balance),
+            "usage_rate_cu_hr": float(info.consumption_rate_hourly),
+            "active_assignments": int(info.assignments_count),
+        }
+
+    def list_assignments(self, account: AccountRecord) -> List[Any]:
+        """List all server-side Colab runtime assignments for ``account``."""
+        client = self.build_client(account)
+        return list(client.list_assignments())
+
+    def assign_runtime(
+        self,
+        account: AccountRecord,
+        gpu: str,
+        high_mem: bool = False,
+        *,
+        session_name: Optional[str] = None,
+        config_path: Optional[str] = None,
+    ) -> Any:
+        """Allocate a Colab runtime directly via Python Client (single retry layer, G4/L4/TPU safe).
+
+        NEVER passes ``Shape.HIGH_RAM`` for ``HIGH_MEM_UNSUPPORTED_GPUS`` (G4/L4/V5E1/V6E1).
+        """
+        from colab_cli.client import Shape
+        from colab_cli.state import SessionState, StateStore
+
+        variant, accelerator, shape = resolve_colab_runtime_options(gpu, high_mem=high_mem)
+        client = self.build_client(account)
+
+        # Avoid 16x nested retries: call Client.assign() once with explicit timeout.
+        res = client.assign(
+            uuid.uuid4(),
+            variant=variant,
+            accelerator=accelerator,
+            shape=shape,
+        )
+
+        proxy_info = getattr(res, "runtime_proxy_info", None)
+        token = proxy_info.token if proxy_info is not None else getattr(res, "runtime_proxy_token", "")
+        url = proxy_info.url if proxy_info is not None else ""
+        expires_at = proxy_info.expires_at() if proxy_info is not None and hasattr(proxy_info, "expires_at") else None
+        endpoint = res.endpoint
+
+        sname = session_name or f"sess-{uuid.uuid4().hex[:8]}"
+        sess_state = SessionState(
+            name=sname,
+            token=token,
+            url=url,
+            endpoint=endpoint,
+            token_expires_at=expires_at,
+            variant=variant.value,
+            accelerator=accelerator.value,
+            machine_shape=Shape.HIGH_RAM.name if shape == Shape.HIGH_RAM else Shape.STANDARD.name,
+        )
+        if config_path:
+            Path(config_path).parent.mkdir(parents=True, exist_ok=True)
+            StateStore(str(config_path)).add(sess_state)
+        return sess_state
+
+    def unassign_runtime(
+        self,
+        account: AccountRecord,
+        endpoint: str,
+        *,
+        config_path: Optional[str] = None,
+        session_name: Optional[str] = None,
+    ) -> bool:
+        """Unassign a Colab runtime endpoint and prune its local StateStore entry if provided."""
+        from colab_cli.runtime import ColabRuntime
+        from colab_cli.state import StateStore
+
+        if config_path and session_name and Path(config_path).exists():
+            try:
+                store = StateStore(str(config_path))
+                sess = store.get(session_name)
+                if sess is not None:
+                    with contextlib.suppress(Exception):
+                        rt = ColabRuntime(sess.url, sess.token, kernel_id=sess.kernel_id)
+                        rt.stop(shutdown_kernel=True)
+                    store.remove(session_name)
+            except Exception as exc:
+                logger.debug("Best-effort kernel shutdown before unassign failed: %s", exc)
+
+        client = self.build_client(account)
+        client.unassign(endpoint)
+        return True
+
+    # ------------------------------------------------------------------
+    # Proxy JWT Auto-Refresh & Preemption Detection
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def needs_proxy_refresh(
+        node: NodeRecord,
+        session_state: Optional[Any] = None,
+        *,
+        margin_sec: int = PROXY_TOKEN_REFRESH_MARGIN_SEC,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        """Return True if the runtime proxy JWT is missing or within ``margin_sec`` of expiry."""
+        if session_state is None or not getattr(session_state, "token", None) or not getattr(session_state, "url", None):
+            return True
+
+        current = now or datetime.now(timezone.utc)
+        exp_dt = getattr(session_state, "token_expires_at", None)
+        if isinstance(exp_dt, str):
+            exp_dt = parse_iso_dt(exp_dt)
+        if exp_dt is None and node.proxy_token_expires_at:
+            exp_dt = parse_iso_dt(node.proxy_token_expires_at)
+        if exp_dt is None:
+            return True
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+        else:
+            exp_dt = exp_dt.astimezone(timezone.utc)
+        return (exp_dt - current).total_seconds() <= margin_sec
+
+    def refresh_node_proxy_token(
+        self,
+        node: NodeRecord,
+        account: Optional[AccountRecord] = None,
+        *,
+        force: bool = False,
+        margin_sec: int = PROXY_TOKEN_REFRESH_MARGIN_SEC,
+        now: Optional[datetime] = None,
+    ) -> Optional[Any]:
+        """Refresh a node's ~1h RuntimeProxyInfo JWT via ``list_assignments()``.
+
+        - If the local token is still valid beyond ``margin_sec`` (default 10m) and ``force`` is False,
+          returns the cached ``SessionState`` without making a network request.
+        - If refreshed, updates both local ``StateStore`` and SQLite ``proxy_url`` / ``proxy_token_expires_at``.
+        - If the node's endpoint has vanished from ``list_assignments()`` (VM preempted / terminated),
+          prunes local ``StateStore``, marks the node ``offline`` in SQLite cleanly, and returns ``None``.
+        """
+        from colab_cli.state import SessionState
+
+        sess = self.load_session_state(node)
+        endpoint = node.colab_endpoint or (sess.endpoint if sess is not None else None)
+        if not endpoint:
+            raise SessionNotFoundError(f"Node '{node.id}' has no active Colab endpoint")
+
+        if not force and sess is not None and not self.needs_proxy_refresh(
+            node, sess, margin_sec=margin_sec, now=now
+        ):
+            exp_iso = _dt_to_iso(getattr(sess, "token_expires_at", None))
+            if node.proxy_url != sess.url or (exp_iso and node.proxy_token_expires_at != exp_iso):
+                self.db.update_node(
+                    node.id,
+                    proxy_url=sess.url,
+                    proxy_token_expires_at=exp_iso or node.proxy_token_expires_at,
+                )
+            return sess
+
+        acc = self._resolve_account(node=node, account=account)
+        assignments = self.list_assignments(acc)
+        target = next((a for a in assignments if a.endpoint == endpoint), None)
+
+        if target is None:
+            # VM was preempted or reclaimed server-side!
+            logger.warning("Colab endpoint %s for node %s disappeared (preempted).", endpoint, node.id)
+            self.remove_session_state(node)
+            self.db.update_node(
+                node.id,
+                status="offline",
+                stage="Colab VM 已被系统回收或抢占",
+                error_message=f"Colab runtime {endpoint} is no longer assigned (preempted or expired).",
+                proxy_url=None,
+                proxy_token_expires_at=None,
+                queue_running=0,
+                queue_pending=0,
+            )
+            return None
+
+        proxy_info = target.runtime_proxy_info
+        expires_dt = (
+            proxy_info.expires_at()
+            if hasattr(proxy_info, "expires_at")
+            else datetime.now(timezone.utc) + timedelta(seconds=int(getattr(proxy_info, "token_expires_in_seconds", 3600)))
+        )
+        expires_iso = _dt_to_iso(expires_dt)
+
+        if sess is None:
+            variant_val = target.variant.name if hasattr(target.variant, "name") else str(target.variant)
+            accel_val = target.accelerator.value if hasattr(target.accelerator, "value") else str(target.accelerator)
+            shape_val = target.machine_shape.name if hasattr(target.machine_shape, "name") else str(target.machine_shape)
+            sess = SessionState(
+                name=self._session_name(node),
+                token=proxy_info.token,
+                url=proxy_info.url,
+                endpoint=target.endpoint,
+                token_expires_at=expires_dt,
+                variant=variant_val,
+                accelerator=accel_val,
+                machine_shape=shape_val,
+            )
+        else:
+            sess.token = proxy_info.token
+            sess.url = proxy_info.url
+            sess.endpoint = target.endpoint
+            sess.token_expires_at = expires_dt
+
+        self.save_session_state(node, sess)
+        self.db.update_node(
+            node.id,
+            colab_endpoint=target.endpoint,
+            proxy_url=sess.url,
+            proxy_token_expires_at=expires_iso,
+        )
+        return sess
+
+    def ensure_valid_session(
+        self,
+        node: NodeRecord,
+        account: Optional[AccountRecord] = None,
+        *,
+        force_refresh: bool = False,
+    ) -> Any:
+        """Return a valid ``SessionState`` (refreshing JWT if near expiry) or raise ``RuntimePreemptedError``."""
+        sess = self.refresh_node_proxy_token(node, account=account, force=force_refresh)
+        if sess is None:
+            raise RuntimePreemptedError(
+                f"Colab VM for node '{node.id}' ({node.colab_endpoint}) was preempted or terminated."
+            )
+        return sess
+
+    # ------------------------------------------------------------------
+    # Native Python Google Drive Mount Hook (Headless + Non-Blocking Web Consent)
+    # ------------------------------------------------------------------
+
+    def build_drivefs_hook(
+        self,
+        node: NodeRecord,
+        account: AccountRecord,
+        *,
+        endpoint: Optional[str] = None,
+        session: Optional[Any] = None,
+        colab_domain: str = COLAB_DOMAIN,
+        consent_timeout_sec: float = 300.0,
+        on_consent_required: Optional[Callable[[str], None]] = None,
+        on_log: Optional[Callable[[str, str], None]] = None,
+        state_out: Optional[Dict[str, Any]] = None,
+    ) -> Callable[[Dict[str, Any], Any], bool]:
+        """Build a non-blocking ``colab_request`` hook for Google Drive ``dfs_ephemeral`` auth.
+
+        Uses the account's own ``AuthorizedSession`` (never global keyring or ``stdin``).
+        - If ``dryrun=true`` returns ``success=true``, mounts headlessly without pause.
+        - If ``dryrun=true`` returns ``success=false``, records ``pending_drive_auth_url`` on
+          the node and waits on an in-memory ``threading.Event`` resolved by
+          ``confirm_drive_consent(node.id)`` (or times out cleanly).
+        """
+        ep = endpoint or node.colab_endpoint
+        if not ep:
+            sess = self.load_session_state(node)
+            ep = sess.endpoint if sess is not None else None
+        if not ep:
+            raise ValueError(f"Cannot build drivefs_hook without Colab endpoint for node '{node.id}'")
+
+        def _log(msg: str, level: str = "info") -> None:
+            if on_log is not None:
+                with contextlib.suppress(Exception):
+                    on_log(msg, level)
+
+        def drivefs_hook(deserialize_msg: Dict[str, Any], wsclient: Any) -> bool:
+            content = deserialize_msg.get("content", {}) or {}
+            req_info = content.get("request", {}) or {}
+            if req_info.get("authType") != "dfs_ephemeral":
+                return False
+
+            msg_id = (deserialize_msg.get("metadata") or {}).get("colab_msg_id")
+            url = f"{colab_domain.rstrip('/')}/tun/m/credentials-propagation/{ep}"
+            params = {
+                "authuser": "0",
+                "authtype": "dfs_ephemeral",
+                "version": "2",
+                "dryrun": "true",
+                "propagate": "true",
+                "record": "false",
+            }
+            _log(f"Intercepted Google Drive auth request (dfs_ephemeral) for {ep}", "info")
+
+            auth_sess = session if session is not None else self.build_session(account)
+
+            # Step 1: GET XSRF token
+            resp_get = auth_sess.request("GET", url, params=params)
+            status_get = getattr(resp_get, "status_code", 200)
+            xsrf_token = None
+            if status_get == 200:
+                try:
+                    xsrf_token = json.loads(_strip_xssi(resp_get.text)).get("token")
+                except Exception:
+                    xsrf_token = None
+            headers = {"x-goog-colab-token": xsrf_token or ""}
+
+            # Step 2: Dry-run POST to check pre-authorization
+            resp_dry = auth_sess.request(
+                "POST",
+                url,
+                params=params,
+                headers=headers,
+                files={"file_id": (None, "empty.ipynb")},
+            )
+            try:
+                dry_data = json.loads(_strip_xssi(resp_dry.text))
+            except Exception as exc:
+                _log(f"Drive dryrun response parse error: {exc}", "error")
+                if state_out is not None:
+                    state_out.update({"propagated": False, "error": str(exc)})
+                return True
+
+            if not dry_data.get("success"):
+                auth_uri = str(dry_data.get("unauthorized_redirect_uri") or "").strip()
+                if state_out is not None:
+                    state_out["auth_url"] = auth_uri
+                    state_out["consent_required"] = True
+
+                waiter = _DriveConsentWaiter(node_id=node.id, auth_url=auth_uri)
+                with self._consent_lock:
+                    self._drive_consents[node.id] = waiter
+
+                with contextlib.suppress(Exception):
+                    self.db.update_node(
+                        node.id,
+                        pending_drive_auth_url=auth_uri or None,
+                        stage="等待 Google Drive 授权确认...",
+                    )
+                _log(
+                    f"Google Drive consent required. Open URL and click Confirm: {auth_uri}",
+                    "warning",
+                )
+                if on_consent_required is not None and auth_uri:
+                    with contextlib.suppress(Exception):
+                        on_consent_required(auth_uri)
+
+                signaled = waiter.event.wait(timeout=max(0.1, float(consent_timeout_sec)))
+
+                with self._consent_lock:
+                    if self._drive_consents.get(node.id) is waiter:
+                        self._drive_consents.pop(node.id, None)
+                with contextlib.suppress(Exception):
+                    self.db.update_node(node.id, pending_drive_auth_url=None)
+
+                if not signaled or waiter.approved is False:
+                    reason = "declined" if waiter.approved is False else "timeout"
+                    _log(f"Google Drive consent {reason}; skipping Drive mount (falling back to local SSD).", "warning")
+                    if state_out is not None:
+                        state_out.update({"propagated": False, "reason": reason})
+                    # Send an empty reply so the kernel doesn't hang waiting forever if possible
+                    with contextlib.suppress(Exception):
+                        reply = wsclient.session.msg(
+                            "input_reply",
+                            {"value": {"type": "colab_reply", "colab_msg_id": msg_id, "error": f"drive_consent_{reason}"}},
+                        )
+                        if "header" in deserialize_msg:
+                            reply["parent_header"] = deserialize_msg["header"]
+                        wsclient.stdin_channel.send(reply)
+                    return True
+
+            # Step 3: Propagate credentials (dryrun=false)
+            params["dryrun"] = "false"
+            resp_prop = auth_sess.request(
+                "POST",
+                url,
+                params=params,
+                headers=headers,
+                files={"file_id": (None, "empty.ipynb")},
+            )
+            status_prop = getattr(resp_prop, "status_code", 500)
+            if status_prop == 200:
+                _log("Google Drive credentials propagated; resuming mount.", "info")
+                if state_out is not None:
+                    state_out["propagated"] = True
+                reply = wsclient.session.msg(
+                    "input_reply",
+                    {"value": {"type": "colab_reply", "colab_msg_id": msg_id}},
+                )
+                if "header" in deserialize_msg:
+                    reply["parent_header"] = deserialize_msg["header"]
+                wsclient.stdin_channel.send(reply)
+            else:
+                err_txt = f"Drive credential propagation failed (HTTP {status_prop}): {getattr(resp_prop, 'text', '')[:300]}"
+                _log(err_txt, "error")
+                if state_out is not None:
+                    state_out.update({"propagated": False, "error": err_txt})
+            return True
+
+        return drivefs_hook
+
+    def confirm_drive_consent(self, node_id: str, *, approved: bool = True) -> Dict[str, Any]:
+        """Resolve a pending non-blocking Google Drive consent waiter for ``node_id``."""
+        with self._consent_lock:
+            waiter = self._drive_consents.get(node_id)
+            if waiter is not None:
+                waiter.approved = bool(approved)
+                waiter.event.set()
+                had_waiter = True
+            else:
+                had_waiter = False
+
+        with contextlib.suppress(Exception):
+            self.db.update_node(node_id, pending_drive_auth_url=None)
+
+        return {
+            "ok": True,
+            "node_id": node_id,
+            "approved": bool(approved),
+            "pending_resolved": had_waiter,
+        }
+
+    def get_pending_drive_auth_url(self, node_id: str) -> Optional[str]:
+        with self._consent_lock:
+            waiter = self._drive_consents.get(node_id)
+            return waiter.auth_url if waiter is not None else None
+
+    def mount_google_drive(
+        self,
+        node: NodeRecord,
+        account: Optional[AccountRecord] = None,
+        *,
+        mount_path: str = "/content/drive",
+        consent_timeout_sec: float = 300.0,
+        on_consent_required: Optional[Callable[[str], None]] = None,
+        on_log: Optional[Callable[[str, str], None]] = None,
+    ) -> Dict[str, Any]:
+        """Mount Google Drive inside the remote Colab VM using our non-blocking ``drivefs_hook``."""
+        from colab_cli.runtime import ColabRuntime
+
+        acc = self._resolve_account(node=node, account=account)
+        sess = self.ensure_valid_session(node, account=acc)
+        hook_state: Dict[str, Any] = {}
+
+        def _on_kernel(kid: str) -> None:
+            sess.kernel_id = kid
+            self.save_session_state(node, sess)
+
+        def _on_sess(sid: str) -> None:
+            sess.session_id = sid
+            self.save_session_state(node, sess)
+
+        runtime = ColabRuntime(
+            sess.url,
+            sess.token,
+            session_name=sess.name,
+            kernel_id=sess.kernel_id,
+            session_id=sess.session_id,
+            on_kernel_started=_on_kernel,
+            on_session_started=_on_sess,
+        )
+        runtime.colab_request_hook = self.build_drivefs_hook(
+            node,
+            acc,
+            endpoint=sess.endpoint,
+            consent_timeout_sec=consent_timeout_sec,
+            on_consent_required=on_consent_required,
+            on_log=on_log,
+            state_out=hook_state,
+        )
+
+        safe_mount = mount_path.replace("'", "")
+        code = (
+            "import os\n"
+            f"if os.path.isdir('{safe_mount}/MyDrive'):\n"
+            "    print('DRIVE_ALREADY_MOUNTED', flush=True)\n"
+            "else:\n"
+            "    from google.colab import drive\n"
+            f"    drive.mount('{safe_mount}')\n"
+            "    print('DRIVE_MOUNT_OK', flush=True)\n"
+        )
+        stdout_parts: List[str] = []
+        stderr_parts: List[str] = []
+        error_msg: Optional[str] = None
+        try:
+            outputs = runtime.execute_code(
+                code,
+                allow_stdin=True,
+                stdin_hook=lambda _prompt: "",
+                timeout=max(60.0, float(consent_timeout_sec) + 60.0),
+            )
+            for out in outputs or []:
+                otype = out.get("output_type")
+                if otype == "stream":
+                    if out.get("name") == "stderr":
+                        stderr_parts.append(str(out.get("text", "")))
+                    else:
+                        stdout_parts.append(str(out.get("text", "")))
+                elif otype == "error":
+                    error_msg = f"{out.get('ename', 'Error')}: {out.get('evalue', '')}"
+        except Exception as exc:
+            error_msg = str(exc)
+        finally:
+            runtime.stop()
+
+        stdout = "".join(stdout_parts)
+        stderr = "".join(stderr_parts)
+        mounted = (
+            error_msg is None
+            and ("DRIVE_MOUNT_OK" in stdout or "DRIVE_ALREADY_MOUNTED" in stdout or bool(hook_state.get("propagated")))
+        )
+        return {
+            "ok": mounted,
+            "mounted": mounted,
+            "mount_path": safe_mount,
+            "stdout": stdout,
+            "stderr": stderr,
+            "error": error_msg or hook_state.get("error") or hook_state.get("reason"),
+            "hook_state": hook_state,
+        }
+
+    # ------------------------------------------------------------------
+    # Remote Code Execution, Kernel Restart & ContentsClient Files
+    # ------------------------------------------------------------------
+
+    def _run_with_jwt_retry(
+        self,
+        node: NodeRecord,
+        account: Optional[AccountRecord],
+        fn: Callable[[Any], Any],
+    ) -> Any:
+        acc = self._resolve_account(node=node, account=account)
+        sess = self.ensure_valid_session(node, account=acc)
+        try:
+            return fn(sess)
+        except Exception as exc:
+            if not _is_http_auth_or_missing_error(exc):
+                raise
+            logger.info("Remote call hit 401/403/404 on node %s; refreshing proxy JWT and retrying once.", node.id)
+            fresh_sess = self.ensure_valid_session(node, account=acc, force_refresh=True)
+            return fn(fresh_sess)
+
+    def exec_code(
+        self,
+        node: NodeRecord,
+        code: str,
+        *,
+        account: Optional[AccountRecord] = None,
+        shell: bool = False,
+        timeout: float = 120.0,
+        env: Optional[Dict[str, str]] = None,
+        on_output: Optional[Callable[[str, str], None]] = None,
+    ) -> NodeExecResponse:
+        """Execute Python or bash shell code on a Colab node via ``ColabRuntime``."""
+        from colab_cli.runtime import ColabRuntime
+
+        if not (code or "").strip():
+            raise ValueError("code cannot be empty")
+
+        prelude = "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')\n"
+        prelude += _build_env_prelude(env)
+        payload_code = prelude + (_wrap_shell_command(code) if shell else code)
+        t0 = time.perf_counter()
+
+        def _do_exec(sess: Any) -> NodeExecResponse:
+            def _on_kernel(kid: str) -> None:
+                sess.kernel_id = kid
+                self.save_session_state(node, sess)
+
+            def _on_sess(sid: str) -> None:
+                sess.session_id = sid
+                self.save_session_state(node, sess)
+
+            runtime = ColabRuntime(
+                sess.url,
+                sess.token,
+                session_name=sess.name,
+                kernel_id=sess.kernel_id,
+                session_id=sess.session_id,
+                on_kernel_started=_on_kernel,
+                on_session_started=_on_sess,
+            )
+
+            stdout_chunks: List[str] = []
+            stderr_chunks: List[str] = []
+            tb_lines: List[str] = []
+
+            def _output_hook(out: Dict[str, Any]) -> None:
+                otype = out.get("output_type")
+                if otype == "stream":
+                    txt = str(out.get("text", ""))
+                    name = out.get("name", "stdout")
+                    if name == "stderr":
+                        if on_output is not None:
+                            for ln in txt.splitlines():
+                                if ln.strip():
+                                    on_output(ln, "error")
+                    else:
+                        if on_output is not None:
+                            for ln in txt.splitlines():
+                                if ln.strip() and not ln.startswith(_EXIT_MARKER):
+                                    on_output(ln, "info")
+                elif otype == "error":
+                    if on_output is not None:
+                        ename = out.get("ename", "Error")
+                        evalue = out.get("evalue", "")
+                        on_output(f"{ename}: {evalue}", "error")
+
+            try:
+                outputs = runtime.execute_code(
+                    payload_code,
+                    output_hook=_output_hook,
+                    timeout=timeout if timeout and timeout > 0 else None,
+                )
+            finally:
+                runtime.stop()
+
+            for out in outputs or []:
+                otype = out.get("output_type")
+                if otype == "stream":
+                    txt = str(out.get("text", ""))
+                    if out.get("name") == "stderr":
+                        stderr_chunks.append(txt)
+                    else:
+                        stdout_chunks.append(txt)
+                elif "data" in out:
+                    data = out.get("data") or {}
+                    plain = data.get("text/plain")
+                    if plain is not None:
+                        stdout_chunks.append(str(plain) + "\n")
+                elif otype == "error":
+                    tb = out.get("traceback") or []
+                    if tb:
+                        tb_lines.extend(str(x) for x in tb)
+                    else:
+                        tb_lines.append(f"{out.get('ename', 'Error')}: {out.get('evalue', '')}")
+
+            stdout_text = "".join(stdout_chunks)
+            stderr_text = "".join(stderr_chunks)
+            traceback_text = "\n".join(tb_lines).strip() or None
+            exit_code = 1 if traceback_text else 0
+
+            if shell:
+                cleaned_lines: List[str] = []
+                for ln in stdout_text.splitlines(keepends=True):
+                    if ln.startswith(_EXIT_MARKER):
+                        try:
+                            exit_code = int(ln[len(_EXIT_MARKER):].strip())
+                        except ValueError:
+                            exit_code = 1
+                    else:
+                        cleaned_lines.append(ln)
+                stdout_text = "".join(cleaned_lines)
+
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return NodeExecResponse(
+                ok=(exit_code == 0 and traceback_text is None),
+                node_id=node.id,
+                shell=shell,
+                stdout=stdout_text,
+                stderr=stderr_text,
+                traceback=traceback_text,
+                exit_code=exit_code,
+                elapsed_ms=elapsed_ms,
+            )
+
+        return self._run_with_jwt_retry(node, account, _do_exec)
+
+    def list_files(
+        self,
+        node: NodeRecord,
+        path: str = "content",
+        *,
+        account: Optional[AccountRecord] = None,
+    ) -> List[RemoteFileEntry]:
+        """List files/directories on a Colab VM via ``ContentsClient``."""
+        from colab_cli.contents import ContentsClient
+
+        norm_path = _normalize_remote_path(path, default="content")
+
+        def _do_list(sess: Any) -> List[RemoteFileEntry]:
+            data = ContentsClient(sess).list_dir(norm_path)
+            if not isinstance(data, dict):
+                return []
+            raw_items = data.get("content") if data.get("type") == "directory" else [data]
+            entries: List[RemoteFileEntry] = []
+            for item in raw_items or []:
+                if not isinstance(item, dict):
+                    continue
+                entries.append(
+                    RemoteFileEntry(
+                        name=str(item.get("name") or ""),
+                        path=str(item.get("path") or norm_path),
+                        type=str(item.get("type") or "file"),
+                        size=int(item["size"]) if item.get("size") is not None else None,
+                        mimetype=item.get("mimetype"),
+                        last_modified=item.get("last_modified"),
+                        created=item.get("created"),
+                        writable=bool(item.get("writable", True)),
+                    )
+                )
+            entries.sort(key=lambda e: (0 if e.type == "directory" else 1, e.name.lower()))
+            return entries
+
+        return self._run_with_jwt_retry(node, account, _do_list)
+
+    def upload_file(
+        self,
+        node: NodeRecord,
+        remote_path: str,
+        content_bytes: bytes,
+        *,
+        account: Optional[AccountRecord] = None,
+    ) -> Dict[str, Any]:
+        """Upload raw bytes to ``remote_path`` via ``ContentsClient`` (enforcing 25 MB cap)."""
+        from colab_cli.contents import ContentsClient
+
+        if len(content_bytes) > MAX_UPLOAD_BYTES:
+            raise ValueError(
+                f"Upload size ({len(content_bytes)} bytes) exceeds maximum limit of {MAX_UPLOAD_BYTES // (1024 * 1024)} MB."
+            )
+        norm_path = _normalize_remote_path(remote_path)
+
+        def _do_upload(sess: Any) -> Dict[str, Any]:
+            tmp_path: Optional[str] = None
+            try:
+                with tempfile.NamedTemporaryFile(delete=False) as tf:
+                    tf.write(content_bytes)
+                    tmp_path = tf.name
+                res = ContentsClient(sess).upload(tmp_path, norm_path)
+                return {
+                    "ok": True,
+                    "path": norm_path,
+                    "size": len(content_bytes),
+                    "result": res,
+                }
+            finally:
+                if tmp_path:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp_path)
+
+        return self._run_with_jwt_retry(node, account, _do_upload)
+
+    def download_file(
+        self,
+        node: NodeRecord,
+        remote_path: str,
+        *,
+        account: Optional[AccountRecord] = None,
+    ) -> Tuple[bytes, str, str]:
+        """Download ``remote_path`` via ``ContentsClient`` (with `/files/` fallback for large binaries)."""
+        from colab_cli.contents import ContentsClient
+
+        norm_path = _normalize_remote_path(remote_path)
+        filename = norm_path.rsplit("/", 1)[-1] or "download.bin"
+        mimetype = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+
+        def _do_download(sess: Any) -> Tuple[bytes, str, str]:
+            tmp_path: Optional[str] = None
+            try:
+                with tempfile.NamedTemporaryFile(delete=False) as tf:
+                    tmp_path = tf.name
+                try:
+                    ContentsClient(sess).download(norm_path, tmp_path)
+                    data = Path(tmp_path).read_bytes()
+                    return data, filename, mimetype
+                except (FileNotFoundError, IsADirectoryError):
+                    raise
+                except Exception as exc:
+                    if _is_http_auth_or_missing_error(exc):
+                        raise
+                    # Opportunistic fallback to /files/{path} for large binary artifacts
+                    quoted = quote(norm_path, safe="/")
+                    fallback_url = f"{sess.url.rstrip('/')}/files/{quoted}"
+                    resp = requests.get(
+                        fallback_url,
+                        params={"authuser": "0", "colab-runtime-proxy-token": sess.token},
+                        timeout=self.request_timeout,
+                    )
+                    if resp.status_code == 200:
+                        return resp.content, filename, resp.headers.get("content-type", mimetype)
+                    raise exc
+            finally:
+                if tmp_path:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp_path)
+
+        return self._run_with_jwt_retry(node, account, _do_download)
+
+    def delete_file(
+        self,
+        node: NodeRecord,
+        remote_path: str,
+        *,
+        account: Optional[AccountRecord] = None,
+    ) -> Dict[str, Any]:
+        """Delete a file or directory on a Colab VM via ``ContentsClient``."""
+        from colab_cli.contents import ContentsClient
+
+        norm_path = _normalize_remote_path(remote_path)
+
+        def _do_rm(sess: Any) -> Dict[str, Any]:
+            ContentsClient(sess).rm(norm_path)
+            return {"ok": True, "deleted": norm_path}
+
+        return self._run_with_jwt_retry(node, account, _do_rm)
+
+    def restart_kernel(
+        self,
+        node: NodeRecord,
+        *,
+        account: Optional[AccountRecord] = None,
+        timeout: float = 60.0,
+    ) -> Dict[str, Any]:
+        """Restart the remote Jupyter kernel without destroying the Colab VM or weights."""
+        from colab_cli.runtime import ColabRuntime
+
+        def _do_restart(sess: Any) -> Dict[str, Any]:
+            def _on_kernel(kid: str) -> None:
+                sess.kernel_id = kid
+                self.save_session_state(node, sess)
+
+            def _on_sess(sid: str) -> None:
+                sess.session_id = sid
+                self.save_session_state(node, sess)
+
+            runtime = ColabRuntime(
+                sess.url,
+                sess.token,
+                session_name=sess.name,
+                kernel_id=sess.kernel_id,
+                session_id=sess.session_id,
+                on_kernel_started=_on_kernel,
+                on_session_started=_on_sess,
+            )
+            try:
+                runtime.restart(timeout=timeout)
+            finally:
+                runtime.stop()
+            return {
+                "ok": True,
+                "node_id": node.id,
+                "endpoint": sess.endpoint,
+                "kernel_id": runtime.kernel_id,
+            }
+
+        return self._run_with_jwt_retry(node, account, _do_restart)
+
+    def get_colab_url(self, node: NodeRecord, *, host: str = COLAB_DOMAIN) -> str:
+        """Return the Colab browser URL that attaches directly to this node's existing VM."""
+        endpoint = node.colab_endpoint
+        if not endpoint:
+            sess = self.load_session_state(node)
+            endpoint = sess.endpoint if sess is not None else None
+        if not endpoint:
+            raise SessionNotFoundError(f"Node '{node.id}' has no active Colab endpoint")
+        return build_colab_connect_url(endpoint, host=host)
+
+    def probe_orphan_tunnel(
+        self,
+        account: Optional[AccountRecord],
+        endpoint: str,
+        proxy_url: str,
+        proxy_token: str,
+    ) -> Optional[str]:
+        """Probe `/content/comfyui_public_url.txt` and `/content/qwen_public_url.txt` via ContentsClient."""
+        from colab_cli.contents import ContentsClient
+        from colab_cli.state import SessionState
+
+        if not proxy_url or not proxy_token:
+            return None
+
+        sess = SessionState(
+            name=f"probe-{endpoint[:8]}",
+            token=proxy_token,
+            url=proxy_url,
+            endpoint=endpoint,
+        )
+        client = ContentsClient(sess)
+        for remote_path in ("content/comfyui_public_url.txt", "content/qwen_public_url.txt"):
+            tmp_path: Optional[str] = None
+            try:
+                with tempfile.NamedTemporaryFile(delete=False) as tf:
+                    tmp_path = tf.name
+                client.download(remote_path, tmp_path)
+                text = Path(tmp_path).read_text(encoding="utf-8", errors="replace").strip()
+                m = _URL_EXTRACT_RE.search(text)
+                if m:
+                    return m.group(0).rstrip("/")
+            except FileNotFoundError:
+                continue
+            except Exception as exc:
+                logger.debug("Orphan tunnel probe %s on %s failed: %s", remote_path, endpoint, exc)
+                continue
+            finally:
+                if tmp_path:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp_path)
+        return None
+
+    # ------------------------------------------------------------------
+    # Ed25519 SSH Key Management & SSH-over-WS Tunnel Info
+    # ------------------------------------------------------------------
+
+    def ensure_ed25519_keypair(self) -> Tuple[Path, Path, str]:
+        """Ensure a dedicated Ed25519 keypair exists under ``data/ssh/colab2api_ed25519``.
+
+        NEVER generates RSA (Google Colab rejects ``ssh-rsa`` with HTTP 400).
+        Applies POSIX ``0o600`` permissions on the private key and ``0o644`` on ``.pub``.
+        """
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+
+        self.ssh_dir.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                os.chmod(self.ssh_dir, 0o700)
+
+        priv_path = self.ssh_dir / "colab2api_ed25519"
+        pub_path = self.ssh_dir / "colab2api_ed25519.pub"
+
+        if priv_path.is_file() and pub_path.is_file():
+            pub_text = pub_path.read_text(encoding="utf-8").strip()
+            if pub_text.startswith("ssh-ed25519 "):
+                if os.name != "nt":
+                    with contextlib.suppress(OSError):
+                        os.chmod(priv_path, 0o600)
+                return priv_path, pub_path, pub_text
+
+        private_key = ed25519.Ed25519PrivateKey.generate()
+        priv_bytes = private_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.OpenSSH,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+        pub_bytes = private_key.public_key().public_bytes(
+            encoding=serialization.Encoding.OpenSSH,
+            format=serialization.PublicFormat.OpenSSH,
+        )
+        pub_text = pub_bytes.decode("ascii").strip() + " colab2api"
+
+        priv_tmp = self.ssh_dir / f".colab2api_ed25519.{uuid.uuid4().hex[:6]}.tmp"
+        pub_tmp = self.ssh_dir / f".colab2api_ed25519.pub.{uuid.uuid4().hex[:6]}.tmp"
+        try:
+            priv_tmp.write_bytes(priv_bytes)
+            if os.name != "nt":
+                with contextlib.suppress(OSError):
+                    os.chmod(priv_tmp, 0o600)
+            os.replace(str(priv_tmp), str(priv_path))
+            if os.name != "nt":
+                with contextlib.suppress(OSError):
+                    os.chmod(priv_path, 0o600)
+
+            pub_tmp.write_text(pub_text + "\n", encoding="utf-8")
+            if os.name != "nt":
+                with contextlib.suppress(OSError):
+                    os.chmod(pub_tmp, 0o644)
+            os.replace(str(pub_tmp), str(pub_path))
+        finally:
+            for p in (priv_tmp, pub_tmp):
+                with contextlib.suppress(OSError):
+                    if p.exists():
+                        p.unlink(missing_ok=True)
+
+        return priv_path, pub_path, pub_text
+
+    def get_ssh_info(
+        self,
+        node: NodeRecord,
+        *,
+        account: Optional[AccountRecord] = None,
+        local_port: Optional[int] = None,
+    ) -> SshInfoResponse:
+        """Return copyable SSH-over-WebSocket config & `-N -L` port-forwarding command for ``node``."""
+        priv_path, pub_path, _ = self.ensure_ed25519_keypair()
+        recipe = get_recipe(node.recipe_id)
+        remote_port = recipe.default_port if recipe is not None else 8188
+        eff_local_port = int(local_port) if local_port else (10000 + remote_port)
+
+        sess = self.load_session_state(node)
+        endpoint = node.colab_endpoint or (sess.endpoint if sess is not None else None)
+
+        # Best-effort proxy JWT refresh when running on Colab with credentials available
+        if endpoint and node.source == "colab":
+            try:
+                refreshed = self.refresh_node_proxy_token(node, account=account, force=False)
+                if refreshed is not None:
+                    sess = refreshed
+            except Exception as exc:
+                logger.debug("Best-effort proxy token refresh during get_ssh_info skipped: %s", exc)
+
+        proxy_url = (sess.url if sess is not None else None) or node.proxy_url
+        proxy_token = sess.token if sess is not None else ""
+        expires_dt = getattr(sess, "token_expires_at", None) if sess is not None else None
+        if isinstance(expires_dt, str):
+            expires_dt = parse_iso_dt(expires_dt)
+        if expires_dt is None and node.proxy_token_expires_at:
+            expires_dt = parse_iso_dt(node.proxy_token_expires_at)
+        expires_iso = _dt_to_iso(expires_dt)
+        ttl_sec: Optional[int] = None
+        if expires_dt is not None:
+            dt_utc = expires_dt.replace(tzinfo=timezone.utc) if expires_dt.tzinfo is None else expires_dt.astimezone(timezone.utc)
+            ttl_sec = max(0, int((dt_utc - datetime.now(timezone.utc)).total_seconds()))
+
+        colab_url = build_colab_connect_url(endpoint) if endpoint else None
+
+        priv_str = priv_path.as_posix()
+        pub_str = pub_path.as_posix()
+        host_alias = f"colab2api-{node.id}"
+
+        if not proxy_url or not proxy_token:
+            return SshInfoResponse(
+                node_id=node.id,
+                endpoint=endpoint,
+                proxy_url=proxy_url,
+                proxy_token_expires_at=expires_iso,
+                proxy_token_ttl_sec=ttl_sec,
+                remote_port=remote_port,
+                local_port=eff_local_port,
+                key_path=priv_str,
+                pubkey_path=pub_str,
+                pubkey_type="ssh-ed25519",
+                ssh_command="",
+                ssh_config_snippet="",
+                bridge_command="",
+                colab_url=colab_url,
+                supported=False,
+                notes="Node has no active Colab runtime proxy token. Deploy or adopt a running Colab VM first.",
+            )
+
+        q_url = shlex.quote(proxy_url)
+        q_tok = shlex.quote(proxy_token)
+        q_pub = shlex.quote(pub_str)
+        q_priv = shlex.quote(priv_str)
+
+        bridge_cmd = f"python -m colab2api.ssh_bridge {q_url} {q_tok} {q_pub}"
+        ssh_config_snippet = (
+            f"Host {host_alias}\n"
+            f"    HostName colab-runtime\n"
+            f"    User root\n"
+            f"    IdentityFile {priv_str}\n"
+            f"    StrictHostKeyChecking no\n"
+            f"    UserKnownHostsFile /dev/null\n"
+            f"    LogLevel ERROR\n"
+            f"    ProxyCommand {bridge_cmd}\n"
+        )
+        # Linux-first copyable ssh -N -L fallback tunnel command (quotes paths with spaces cleanly)
+        ssh_command = (
+            f"ssh -N -L 127.0.0.1:{eff_local_port}:127.0.0.1:{remote_port} "
+            f"-i {q_priv} "
+            f"-o StrictHostKeyChecking=no "
+            f"-o UserKnownHostsFile=/dev/null "
+            f"-o LogLevel=ERROR "
+            f'-o ProxyCommand="{bridge_cmd}" '
+            f"root@colab-runtime"
+        )
+        return SshInfoResponse(
+            node_id=node.id,
+            endpoint=endpoint,
+            proxy_url=proxy_url,
+            proxy_token_expires_at=expires_iso,
+            proxy_token_ttl_sec=ttl_sec,
+            remote_port=remote_port,
+            local_port=eff_local_port,
+            key_path=priv_str,
+            pubkey_path=pub_str,
+            pubkey_type="ssh-ed25519",
+            ssh_command=ssh_command,
+            ssh_config_snippet=ssh_config_snippet,
+            bridge_command=bridge_cmd,
+            colab_url=colab_url,
+            supported=True,
+            notes=(
+                "Uses Ed25519 key (Colab rejects RSA) and cross-platform O_BINARY-safe "
+                "colab2api.ssh_bridge over wss://.../colab/ssh. Token expires in ~1h."
+            ),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Process-Wide Singleton Accessors
+# ---------------------------------------------------------------------------
+
+_engine_instance: Optional[ColabEngine] = None
+
+
+def get_colab_engine() -> ColabEngine:
+    global _engine_instance
+    if _engine_instance is None:
+        _engine_instance = ColabEngine()
+    return _engine_instance
+
+
+def set_colab_engine(instance: ColabEngine) -> ColabEngine:
+    global _engine_instance
+    _engine_instance = instance
+    return instance

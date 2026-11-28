@@ -1,0 +1,2822 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Colab2API · 云端 GPU 算力池与 OpenAI 网关控制台</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("colab2api_theme");
+        if (saved === "dark" || saved === "light") {
+          document.documentElement.setAttribute("data-theme", saved);
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/web/styles.css" />
+</head>
+<body>
+  <div class="app-shell" id="appShell">
+    <!-- Mobile Backdrop -->
+    <div class="sidebar-scrim" id="sidebarScrim"></div>
+
+    <!-- Left Persistent Control Rail -->
+    <aside class="sidebar" id="sidebar" aria-label="主导航">
+      <div class="sidebar-brand">
+        <div class="brand-badge" aria-hidden="true">C2A</div>
+        <div class="brand-meta">
+          <div class="brand-name">Colab2API</div>
+          <div class="brand-tagline">GPU POOL · OPENAI GATEWAY</div>
+        </div>
+      </div>
+
+      <nav class="sidebar-nav">
+        <div class="nav-section-label">控制台 · CONTROL</div>
+        <button type="button" class="nav-item active" data-view="dashboard">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+            <rect x="3" y="3" width="6" height="6" rx="1.2"/>
+            <rect x="11" y="3" width="6" height="6" rx="1.2"/>
+            <rect x="3" y="11" width="6" height="6" rx="1.2"/>
+            <rect x="11" y="11" width="6" height="6" rx="1.2"/>
+          </svg>
+          <span class="nav-label">总览</span>
+          <span class="nav-en">Dashboard</span>
+        </button>
+
+        <button type="button" class="nav-item" data-view="nodes">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+            <rect x="3" y="4" width="14" height="5" rx="1.2"/>
+            <rect x="3" y="11" width="14" height="5" rx="1.2"/>
+            <circle cx="6.2" cy="6.5" r="0.9" fill="currentColor" stroke="none"/>
+            <circle cx="6.2" cy="13.5" r="0.9" fill="currentColor" stroke="none"/>
+          </svg>
+          <span class="nav-label">算力节点</span>
+          <span class="nav-badge" id="navOnlineBadge">0</span>
+        </button>
+
+        <button type="button" class="nav-item" data-view="recipes">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+            <path d="M7.5 3.5h5M8.5 3.5v4.2L4.6 14.5a1.5 1.5 0 001.3 2.2h8.2a1.5 1.5 0 001.3-2.2l-3.9-6.8V3.5"/>
+            <path d="M6.8 12.2h6.4"/>
+          </svg>
+          <span class="nav-label">配方市场</span>
+          <span class="nav-badge" id="navRecipesBadge">5</span>
+        </button>
+
+        <button type="button" class="nav-item" data-view="accounts">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+            <circle cx="8" cy="7" r="3"/>
+            <path d="M3 16c0-2.5 2.2-4 5-4s5 1.5 5 4"/>
+            <path d="M14.5 7.5h3M16 6v3"/>
+          </svg>
+          <span class="nav-label">账号池</span>
+          <span class="nav-badge badge-warn hidden" id="navOrphanBadge" title="检测到游离计费会话">!</span>
+        </button>
+
+        <div class="nav-section-label">路由与运维 · ROUTING &amp; OPS</div>
+        <button type="button" class="nav-item" data-view="routing">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+            <circle cx="5" cy="5.5" r="2"/>
+            <circle cx="15" cy="5.5" r="2"/>
+            <circle cx="15" cy="14.5" r="2"/>
+            <path d="M7 5.5h6M5 7.5v3a4 4 0 004 4h4"/>
+          </svg>
+          <span class="nav-label">路由与映射</span>
+          <span class="nav-en">Routing</span>
+        </button>
+
+        <button type="button" class="nav-item" data-view="tasks">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+            <rect x="3" y="4" width="14" height="12" rx="1.5"/>
+            <path d="M6.5 8h7M6.5 11.5h4.5"/>
+            <circle cx="13.5" cy="11.5" r="1" fill="currentColor" stroke="none"/>
+          </svg>
+          <span class="nav-label">任务队列</span>
+          <span class="nav-badge hidden" id="navActiveTasksBadge">0</span>
+        </button>
+
+        <button type="button" class="nav-item" data-view="webhooks">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+            <path d="M10 3.2a4.5 4.5 0 00-4.5 4.5v2.6L4 12.6v1h12v-1l-1.5-2.3V7.7A4.5 4.5 0 0010 3.2z"/>
+            <path d="M8.3 15.2a1.8 1.8 0 003.4 0"/>
+          </svg>
+          <span class="nav-label">告警通知</span>
+          <span class="nav-en">Alerts</span>
+        </button>
+
+        <div class="nav-section-label">网关与调试 · GATEWAY</div>
+        <button type="button" class="nav-item" data-view="keys">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+            <circle cx="7" cy="10" r="3.2"/>
+            <path d="M10.2 10H17M14.5 10v2.5M17 10v2"/>
+          </svg>
+          <span class="nav-label">令牌与接入</span>
+          <span class="nav-en">API</span>
+        </button>
+
+        <button type="button" class="nav-item" data-view="playground">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+            <rect x="2.8" y="4" width="14.4" height="12" rx="1.5"/>
+            <path d="M8.2 7.5l4.8 2.5-4.8 2.5V7.5z" fill="currentColor" stroke="none"/>
+          </svg>
+          <span class="nav-label">在线演练场</span>
+          <span class="nav-en">Studio</span>
+        </button>
+
+        <button type="button" class="nav-item" data-view="logs">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+            <path d="M4 6h12M4 10h9M4 14h12"/>
+            <circle cx="15.5" cy="10" r="1.3"/>
+          </svg>
+          <span class="nav-label">日志与设置</span>
+          <span class="nav-en">Audit</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="gw-status-row">
+          <span class="status-dot dot-online" id="gwHealthDot"></span>
+          <span class="gw-status-text" id="gwHealthText">网关在线</span>
+          <span class="gw-port mono" id="gwPortTag">:7860</span>
+        </div>
+        <button type="button" class="gw-endpoint-copy" id="btnCopyBaseUrl" title="点击复制 OpenAI Base URL">
+          <span class="mono" id="sidebarBaseUrl">/v1</span>
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <rect x="5" y="5" width="8" height="8" rx="1.2"/>
+            <path d="M3 11V3.8A.8.8 0 013.8 3H11"/>
+          </svg>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Right Column -->
+    <div class="main-column">
+      <!-- Top Live Telemetry & Action Header -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" class="btn-icon mobile-menu-btn" id="btnMobileMenu" aria-label="展开导航">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M3 6h14M3 10h14M3 14h14"/>
+            </svg>
+          </button>
+          <div class="topbar-heading">
+            <h1 class="page-title" id="viewTitle">总览 Dashboard</h1>
+            <span class="page-subtitle" id="viewSubtitle">实时计算单元、GPU 节点池与 OpenAI 路由监控</span>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <!-- Command Palette Trigger (Ctrl/Cmd+K) -->
+          <button type="button" class="cmd-trigger-btn" id="btnOpenCmdPalette" title="打开快速命令面板 (Ctrl+K / Cmd+K)">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+              <circle cx="9" cy="9" r="5.5"/>
+              <path d="M13.5 13.5L17 17"/>
+            </svg>
+            <span class="cmd-trigger-text">快速命令…</span>
+            <kbd class="cmd-kbd mono">Ctrl K</kbd>
+          </button>
+
+          <!-- Dual Theme Toggle (Mineral Light <-> Obsidian Dark) -->
+          <button type="button" class="theme-toggle-btn" id="btnThemeToggle" title="切换 Mineral Light / Obsidian Dark 主题" aria-label="切换明暗主题">
+            <svg class="theme-icon icon-sun" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+              <circle cx="10" cy="10" r="3.6"/>
+              <path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4"/>
+            </svg>
+            <svg class="theme-icon icon-moon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+              <path d="M16.2 12.6A6.5 6.5 0 017.4 3.8a6.7 6.7 0 108.8 8.8z"/>
+            </svg>
+            <span class="theme-toggle-label" id="themeToggleLabel">暗色</span>
+          </button>
+
+          <!-- Signature Instrument: Live CU Power Meter -->
+          <div class="cu-meter" id="topCuMeter" title="Google Colab 实时计算单元遥测">
+            <div class="cu-meter-cell">
+              <span class="cu-meter-label">CU 余额</span>
+              <span class="cu-meter-val mono" id="topCuBalance">--</span>
+            </div>
+            <div class="cu-meter-sep"></div>
+            <div class="cu-meter-cell cu-burn-cell" id="topBurnCell">
+              <span class="burn-indicator" id="topBurnDot"></span>
+              <span class="cu-meter-label">消耗</span>
+              <span class="cu-meter-val mono" id="topBurnRate">0.00 CU/hr</span>
+            </div>
+            <div class="cu-meter-sep hide-sm"></div>
+            <div class="cu-meter-cell hide-sm">
+              <span class="cu-meter-label">GPU 在线</span>
+              <span class="cu-meter-val mono" id="topNodesOnline">0 / 0</span>
+            </div>
+          </div>
+
+          <div class="topbar-actions">
+            <button type="button" class="btn btn-primary" id="btnTopDeploy">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path d="M8 3v10M3 8h10"/>
+              </svg>
+              <span>一键部署节点</span>
+            </button>
+            <button type="button" class="btn btn-danger-outline" id="btnTopStopAll" title="立即释放全部运行中的 Colab GPU 实例以停止计费">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7">
+                <rect x="4" y="4" width="8" height="8" rx="1"/>
+              </svg>
+              <span>紧急全停</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <!-- Scrollable Workspace Views -->
+      <main class="workspace-scroll" id="workspaceScroll">
+
+        <!-- ================================================================ -->
+        <!-- VIEW 1: DASHBOARD                                                -->
+        <!-- ================================================================ -->
+        <section class="view-pane active" id="view-dashboard" data-view="dashboard">
+          <!-- Orphan Warning Banner (shown only when untracked Colab VMs exist) -->
+          <div class="alert-strip alert-danger hidden" id="dashOrphanBanner">
+            <div class="alert-strip-body">
+              <strong>检测到游离计费会话：</strong>
+              <span id="dashOrphanText">发现未纳管的云端 Colab GPU 实例正在消耗计算单元。</span>
+            </div>
+            <button type="button" class="btn btn-sm btn-danger" id="btnGoOrphans">立即前往处理</button>
+          </div>
+
+          <!-- Unified 4-Cell Instrument Telemetry Strip -->
+          <div class="telemetry-strip">
+            <div class="telemetry-cell">
+              <div class="telemetry-head">
+                <span class="telemetry-code">COMPUTE BALANCE</span>
+                <span class="telemetry-tag">CU 池余额</span>
+              </div>
+              <div class="telemetry-num mono" id="kpiBalance">-- <small>CU</small></div>
+              <div class="telemetry-sub" id="kpiBalanceSub">正在读取账号配额…</div>
+            </div>
+
+            <div class="telemetry-cell" id="kpiBurnCell">
+              <div class="telemetry-head">
+                <span class="telemetry-code">LIVE BURN RATE</span>
+                <span class="status-pill pill-idle" id="kpiBurnStatus">零计费待机</span>
+              </div>
+              <div class="telemetry-num mono" id="kpiBurnRate">0.00 <small>CU/hr</small></div>
+              <div class="telemetry-sub" id="kpiBurnSub">当前无计费中的 Colab 实例</div>
+            </div>
+
+            <div class="telemetry-cell">
+              <div class="telemetry-head">
+                <span class="telemetry-code">ONLINE GPU POOL</span>
+                <span class="telemetry-tag">算力节点</span>
+              </div>
+              <div class="telemetry-num mono" id="kpiOnlineNodes">0 <small>/ 0</small></div>
+              <div class="telemetry-sub" id="kpiNodesSub">活跃任务 0 · 外部渠道 0</div>
+            </div>
+
+            <div class="telemetry-cell">
+              <div class="telemetry-head">
+                <span class="telemetry-code">24H API TRAFFIC</span>
+                <span class="telemetry-tag">网关吞吐</span>
+              </div>
+              <div class="telemetry-num mono" id="kpiReqCount">0 <small>req</small></div>
+              <div class="telemetry-sub" id="kpiReqSub">成功率 --% · 平均延迟 -- ms</div>
+            </div>
+          </div>
+
+          <!-- Quick Launch Bar -->
+          <div class="quick-bar">
+            <div class="quick-bar-left">
+              <span class="quick-bar-label">快捷编排</span>
+              <button type="button" class="chip-action" data-quick-deploy="minimax-h3">
+                <span class="chip-dot dot-amber"></span>部署 MiniMax-H3 (G4 96GB)
+              </button>
+              <button type="button" class="chip-action" data-quick-deploy="qwen-image-2.1">
+                <span class="chip-dot dot-cobalt"></span>部署 Qwen-Image-2.1 (L4 24GB)
+              </button>
+              <button type="button" class="chip-action" id="btnDashManualNode">
+                <span class="chip-dot dot-emerald"></span>接入已有外部渠道
+              </button>
+            </div>
+            <div class="quick-bar-right">
+              <button type="button" class="btn btn-sm btn-ghost" id="btnDashRefresh">刷新数据</button>
+              <button type="button" class="btn btn-sm btn-danger-outline" id="btnDashStopAll">紧急全停 (Stop All)</button>
+            </div>
+          </div>
+
+          <!-- Zero-CDN Architectural SVG Analytics Deck -->
+          <div class="analytics-deck" id="dashAnalyticsDeck">
+            <div class="analytics-deck-head">
+              <div>
+                <span class="telemetry-code">LIVE TELEMETRY ANALYTICS</span>
+                <span class="analytics-deck-title">流量、延迟、CU 消耗与模型分布</span>
+              </div>
+              <div class="filter-pills" id="analyticsRangePills" role="group" aria-label="统计时间范围">
+                <button type="button" class="filter-pill active" data-range="24h">近 24 小时</button>
+                <button type="button" class="filter-pill" data-range="7d">近 7 天</button>
+              </div>
+            </div>
+            <div class="charts-grid">
+              <div class="chart-card" id="chartTrafficCard"></div>
+              <div class="chart-card" id="chartLatencyCard"></div>
+              <div class="chart-card" id="chartCuCard"></div>
+              <div class="chart-card" id="chartModelsCard"></div>
+            </div>
+          </div>
+
+          <!-- Main Two-Column Grid -->
+          <div class="dash-grid">
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2 class="panel-title">活跃 GPU 节点</h2>
+                  <p class="panel-desc">自动负载均衡 · 闲置看门狗保护</p>
+                </div>
+                <button type="button" class="btn btn-sm btn-ghost" data-jump="nodes">管理全部节点 →</button>
+              </div>
+              <div class="panel-body" id="dashNodesList">
+                <div class="empty-block">正在加载节点状态…</div>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2 class="panel-title">近期 API 调用流</h2>
+                  <p class="panel-desc">OpenAI <code>/v1/*</code> 与演练场路由记录</p>
+                </div>
+                <button type="button" class="btn btn-sm btn-ghost" data-jump="logs">完整日志 →</button>
+              </div>
+              <div class="panel-body no-pad" id="dashRecentLogs">
+                <div class="empty-block">暂无 API 调用记录</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- VIEW 2: NODES                                                    -->
+        <!-- ================================================================ -->
+        <section class="view-pane" id="view-nodes" data-view="nodes">
+          <div class="toolbar">
+            <div class="filter-pills" id="nodeFilterPills">
+              <button type="button" class="filter-pill active" data-filter="all">全部节点</button>
+              <button type="button" class="filter-pill" data-filter="online">在线</button>
+              <button type="button" class="filter-pill" data-filter="deploying">部署中</button>
+              <button type="button" class="filter-pill" data-filter="stopped">已停机</button>
+            </div>
+            <div class="toolbar-actions">
+              <button type="button" class="btn btn-sm btn-secondary" id="btnTestAllNodes">一键全部测活</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="btnRefreshNodes">刷新状态</button>
+              <button type="button" class="btn btn-sm btn-secondary" id="btnOpenManualModal">手动添加外部渠道</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btnNodesDeploy">+ 一键部署节点</button>
+            </div>
+          </div>
+
+          <div class="batch-bar hidden" id="nodesBatchBar">
+            <div class="batch-bar-info">
+              <span>已勾选 <strong class="mono" id="nodesSelectedCount">0</strong> 个算力节点</span>
+            </div>
+            <div class="toolbar-actions">
+              <button type="button" class="btn btn-xs btn-ghost" id="btnNodesSelectAll">全选当前</button>
+              <button type="button" class="btn btn-xs btn-danger" id="btnNodesBatchStop">批量停机释放</button>
+              <button type="button" class="btn btn-xs btn-ghost" id="btnNodesClearSel">取消选择</button>
+            </div>
+          </div>
+
+          <div class="nodes-grid" id="nodesContainer">
+            <div class="empty-block">正在加载算力节点…</div>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- VIEW 2B: RECIPE STUDIO (BUILT-IN + CUSTOM + COMFYUI IMPORTER)    -->
+        <!-- ================================================================ -->
+        <section class="view-pane" id="view-recipes" data-view="recipes">
+          <div class="toolbar">
+            <div>
+              <h2 class="section-heading">配方市场与工作流工坊 (Recipe Studio)</h2>
+              <p class="section-sub">涵盖内置旗舰配方（MiniMax-H3、Qwen-Image-2.1、FLUX.2、vLLM OpenAI、ComfyUI）与自定义 Git/HF 配方，并支持一键导入 ComfyUI Workflow JSON 暴露为 <code>/v1/*</code> 模型。</p>
+            </div>
+            <div class="toolbar-actions">
+              <button type="button" class="btn btn-sm btn-ghost" id="btnRefreshRecipes">刷新目录</button>
+              <button type="button" class="btn btn-sm btn-secondary" id="btnOpenComfyImporter">导入 ComfyUI Workflow JSON</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btnOpenNewRecipeModal">+ 新建自定义配方</button>
+            </div>
+          </div>
+
+          <div class="toolbar" style="margin-bottom:14px;">
+            <div class="filter-pills" id="recipeCategoryPills">
+              <button type="button" class="filter-pill active" data-recipe-cat="all">全部配方</button>
+              <button type="button" class="filter-pill" data-recipe-cat="image">图像 Image</button>
+              <button type="button" class="filter-pill" data-recipe-cat="video">音视频 Video</button>
+              <button type="button" class="filter-pill" data-recipe-cat="llm">大模型 LLM</button>
+              <button type="button" class="filter-pill" data-recipe-cat="custom">仅自定义</button>
+            </div>
+            <div class="toolbar-actions">
+              <span class="status-pill pill-idle mono" id="recipeStudioSummary">加载中…</span>
+              <input type="search" class="input-sm" id="recipeSearchInput" placeholder="搜索配方 ID / 模型 / 引擎…" />
+            </div>
+          </div>
+
+          <div class="recipe-studio-grid" id="recipeStudioGrid">
+            <div class="empty-block">正在加载模型配方市场…</div>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- VIEW 3A: ROUTING & MODEL MAPPINGS                                -->
+        <!-- ================================================================ -->
+        <section class="view-pane" id="view-routing" data-view="routing">
+          <div class="toolbar">
+            <div>
+              <h2 class="section-heading">全局路由策略与模型别名映射</h2>
+              <p class="section-sub">切换 5 种企业级负载均衡策略，配置 <code>dall-e-3</code> / <code>sora-2</code> 与通配符重定向规则，并按分组隔离算力池。</p>
+            </div>
+            <div class="toolbar-actions">
+              <button type="button" class="btn btn-sm btn-ghost" id="btnRefreshRouting">刷新配置</button>
+              <button type="button" class="btn btn-sm btn-secondary" id="btnOpenGroupModal">+ 创建分组</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btnOpenMappingModal">+ 新增映射规则</button>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">全局默认调度策略</h2>
+                <p class="panel-desc">对所有未指定专属策略的分组生效；点击卡片即刻热切换，无需重启网关。</p>
+              </div>
+              <span class="status-pill pill-cobalt mono" id="routingCurrentStrategyPill">least-busy</span>
+            </div>
+            <div class="panel-body">
+              <div class="strategy-grid" id="routingStrategyGrid"></div>
+            </div>
+          </div>
+
+          <div class="panel mt-20">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">模型映射与别名重定向 (Model Mappings)</h2>
+                <p class="panel-desc">启用的规则将自动广播至 <code>/v1/models</code> 与 <code>/v1beta/models</code>，并在推理路由时透明重定向至目标模型。</p>
+              </div>
+              <span class="status-pill pill-idle mono" id="mappingsCountPill">0 / 0 条启用</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>请求别名 / 通配符</th>
+                    <th>匹配方式</th>
+                    <th>目标模型</th>
+                    <th>生效范围</th>
+                    <th>优先级</th>
+                    <th>状态</th>
+                    <th class="text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="mappingsTableBody">
+                  <tr><td colspan="7" class="table-empty">正在加载模型映射规则…</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel mt-20">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">渠道分组管理 (Channel Groups)</h2>
+                <p class="panel-desc">将算力节点与 API 令牌绑定到独立分组，并可为每个分组覆盖独立路由策略与并发上限。</p>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>分组名称</th>
+                    <th>分组路由策略</th>
+                    <th>最大并发</th>
+                    <th>优先级</th>
+                    <th>归属节点</th>
+                    <th class="text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="groupsTableBody">
+                  <tr><td colspan="6" class="table-empty">正在加载渠道分组…</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- VIEW 3B: TASK QUEUE & BATCH SUBMIT                               -->
+        <!-- ================================================================ -->
+        <section class="view-pane" id="view-tasks" data-view="tasks">
+          <div class="toolbar">
+            <div class="filter-pills" id="taskStatusFilterPills">
+              <button type="button" class="filter-pill active" data-task-status="all">全部任务</button>
+              <button type="button" class="filter-pill" data-task-status="active">进行中</button>
+              <button type="button" class="filter-pill" data-task-status="completed">已完成</button>
+              <button type="button" class="filter-pill" data-task-status="failed">已失败</button>
+              <button type="button" class="filter-pill" data-task-status="cancelled">已取消</button>
+            </div>
+            <div class="toolbar-actions">
+              <select class="select-sm" id="taskTypeFilter" aria-label="任务类型筛选">
+                <option value="all">全部类型</option>
+                <option value="image">图像生成 (image)</option>
+                <option value="image_edit">指令改图 (image_edit)</option>
+                <option value="video">音视频 (video)</option>
+              </select>
+              <button type="button" class="btn btn-sm btn-ghost" id="btnRefreshTasks">刷新队列</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btnOpenBatchModal">+ 批量提交任务</button>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">异步任务队列与批处理记录</h2>
+                <p class="panel-desc">统一监控批量提交的图像/视频队列与直连推理任务，支持自动失败重试、失败自动退还配额与一键手动重试/取消。</p>
+              </div>
+              <span class="status-pill pill-idle mono" id="tasksSummaryPill">活跃 0 · 完成 0 · 失败 0</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>任务 ID / 批次</th>
+                    <th>类型 / 模型</th>
+                    <th>提示词与状态详情</th>
+                    <th>状态 / 进度</th>
+                    <th>重试</th>
+                    <th>路由节点 / 时间</th>
+                    <th class="text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="tasksTableBody">
+                  <tr><td colspan="7" class="table-empty">正在加载任务队列…</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- VIEW 3C: WEBHOOK ALERTS                                          -->
+        <!-- ================================================================ -->
+        <section class="view-pane" id="view-webhooks" data-view="webhooks">
+          <div class="toolbar">
+            <div>
+              <h2 class="section-heading">告警通知与 Webhook 推送</h2>
+              <p class="section-sub">支持飞书 (Feishu)、Slack、Discord 与通用 HMAC-SHA256 JSON 推送，实时掌握部署异常、熔断触发与 CU 余额预警。</p>
+            </div>
+            <div class="toolbar-actions">
+              <button type="button" class="btn btn-sm btn-ghost" id="btnRefreshWebhooks">刷新列表</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btnOpenWebhookModal">+ 添加通知渠道</button>
+            </div>
+          </div>
+
+          <div class="webhooks-grid" id="webhooksContainer">
+            <div class="empty-block">正在加载通知渠道…</div>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- VIEW 3: ACCOUNTS                                                 -->
+        <!-- ================================================================ -->
+        <section class="view-pane" id="view-accounts" data-view="accounts">
+          <div class="toolbar">
+            <div>
+              <h2 class="section-heading">Google Colab 账号池</h2>
+              <p class="section-sub">支持浏览器 2 步 OAuth 授权、凭证 JSON 导入/导出与多账号独立文件保险库隔离，原生适配无头 Linux 服务器。</p>
+            </div>
+            <div class="toolbar-actions">
+              <button type="button" class="btn btn-sm btn-secondary" id="btnSyncAllAccounts">刷新全部配额与会话</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btnOpenAccountModal">+ 接入 Colab 账号</button>
+            </div>
+          </div>
+
+          <div class="accounts-grid" id="accountsContainer">
+            <div class="empty-block">正在读取 Colab 账号…</div>
+          </div>
+
+          <!-- Orphan Server Sessions Detector -->
+          <div class="panel mt-20">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">云端游离会话检测器（Orphan Sessions）</h2>
+                <p class="panel-desc">自动比对 Google 服务器侧存活的 <code>[?]</code> 实例，防止忘记关机导致计算单元静默消耗。</p>
+              </div>
+              <span class="status-pill pill-idle" id="orphanCountPill">0 个游离实例</span>
+            </div>
+            <div class="panel-body" id="orphansContainer">
+              <div class="empty-inline ok">
+                <span class="status-dot dot-online"></span>
+                未检测到未纳管的云端 Colab GPU 实例，所有算力处于受控状态。
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- VIEW 4: API KEYS & DOCS                                          -->
+        <!-- ================================================================ -->
+        <section class="view-pane" id="view-keys" data-view="keys">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">API 令牌管理</h2>
+                <p class="panel-desc">兼容 OpenAI Bearer Auth（<code>Authorization: Bearer sk-colab2api-...</code>），支持按模型限权与配额控制。</p>
+              </div>
+              <button type="button" class="btn btn-sm btn-primary" id="btnOpenKeyModal">+ 创建新令牌</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>名称 / 治理策略</th>
+                    <th>令牌密钥</th>
+                    <th>允许模型</th>
+                    <th>调用 / 配额</th>
+                    <th>状态</th>
+                    <th class="text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="keysTableBody">
+                  <tr><td colspan="6" class="table-empty">正在加载令牌…</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Interactive Code Snippets Studio -->
+          <div class="panel mt-20">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">一键复制接入代码</h2>
+                <p class="panel-desc">自动填充下方所选的真实令牌与当前网关地址，直接粘贴到 Python、cURL、New API 或 Cherry Studio。</p>
+              </div>
+              <div class="snippet-selectors">
+                <label class="inline-field">
+                  <span>令牌</span>
+                  <select class="select-sm" id="docKeySelect"></select>
+                </label>
+                <label class="inline-field">
+                  <span>示例模型</span>
+                  <select class="select-sm" id="docModelSelect">
+                    <option value="qwen-image-2.1-turbo">qwen-image-2.1-turbo</option>
+                    <option value="qwen-image-2.1">qwen-image-2.1</option>
+                    <option value="qwen-image-edit-2.1">qwen-image-edit-2.1</option>
+                    <option value="flux-2">flux-2</option>
+                    <option value="flux-2-schnell">flux-2-schnell</option>
+                    <option value="vllm-openai">vllm-openai (LLM SSE)</option>
+                    <option value="minimax-h3">minimax-h3</option>
+                    <option value="minimax-h3-turbo">minimax-h3-turbo</option>
+                    <option value="minimax-h3-int8">minimax-h3-int8</option>
+                    <option value="dall-e-3">dall-e-3 (映射别名)</option>
+                    <option value="sora-2">sora-2 (映射别名)</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <div class="code-tabs-bar">
+              <div class="code-tabs" id="docCodeTabs">
+                <button type="button" class="code-tab active" data-tab="python">OpenAI Python SDK</button>
+                <button type="button" class="code-tab" data-tab="curl">cURL（生图 / 改图 / 视频）</button>
+                <button type="button" class="code-tab" data-tab="gemini">Gemini /v1beta</button>
+                <button type="button" class="code-tab" data-tab="mcp">MCP /mcp (Claude / Cursor)</button>
+                <button type="button" class="code-tab" data-tab="newapi">New API / Cherry Studio</button>
+                <button type="button" class="code-tab" data-tab="models">在线模型目录</button>
+              </div>
+              <button type="button" class="btn btn-sm btn-secondary" id="btnCopySnippet">一键复制代码</button>
+            </div>
+
+            <div class="code-panel-body" id="docCodePanel">
+              <pre class="code-surface mono" id="docCodeSurface"></pre>
+            </div>
+            <div class="panel-body hidden" id="docModelsPanel">
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>模型 ID</th>
+                      <th>所属配方</th>
+                      <th>路由状态</th>
+                      <th>推荐接口</th>
+                    </tr>
+                  </thead>
+                  <tbody id="docModelsTableBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- VIEW 5: PLAYGROUND                                               -->
+        <!-- ================================================================ -->
+        <section class="view-pane" id="view-playground" data-view="playground">
+          <div class="pg-top-bar">
+            <div class="studio-switcher" id="pgStudioSwitcher">
+              <button type="button" class="studio-tab active" data-studio="minimax">
+                <span class="studio-tab-title">MiniMax-H3 音视频</span>
+                <span class="studio-tab-sub">24fps + 32kHz 原生立体声</span>
+              </button>
+              <button type="button" class="studio-tab" data-studio="qwen">
+                <span class="studio-tab-title">Qwen-Image-2.1 生图 / 改图</span>
+                <span class="studio-tab-sub">Turbo 8步 · 分屏对比 · 批量 n=1..4</span>
+              </button>
+              <button type="button" class="studio-tab" data-studio="raw">
+                <span class="studio-tab-title">Raw API / MCP 调试</span>
+                <span class="studio-tab-sub">/v1/* · /v1beta/* · /mcp JSON</span>
+              </button>
+            </div>
+            <div class="pg-node-pill" id="pgNodeStatusPill">
+              <span class="status-dot" id="pgNodeDot"></span>
+              <span id="pgNodeLabel">检测可用节点…</span>
+            </div>
+          </div>
+
+          <!-- Smart Empty-Node Guidance Banner -->
+          <div class="alert-strip alert-amber hidden" id="pgNoNodeBanner">
+            <div class="alert-strip-body">
+              <strong id="pgNoNodeTitle">当前没有在线的 MiniMax-H3 算力节点</strong>
+              <span id="pgNoNodeDesc">下方本地片库仍可直接回放与下载。如需生成新内容，可一键部署对应 GPU 节点或接入外部地址。</span>
+            </div>
+            <div class="alert-strip-actions">
+              <button type="button" class="btn btn-sm btn-primary" id="btnPgDeployNeeded">去部署对应节点</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="btnPgManualNeeded">手动接入渠道</button>
+            </div>
+          </div>
+
+          <!-- SUB-STUDIO A: MINIMAX-H3 -->
+          <div class="pg-workspace" id="pgStudioMinimax">
+            <div class="pg-deck">
+              <div class="pg-deck-scroll">
+                <div class="seg-tabs-3" id="h3ModeTabs">
+                  <button type="button" class="seg-tab active" data-mode="t2v">文生音视频</button>
+                  <button type="button" class="seg-tab" data-mode="i2v">首帧图生</button>
+                  <button type="button" class="seg-tab" data-mode="fl2v">首尾帧过渡</button>
+                </div>
+
+                <div class="form-field">
+                  <div class="field-row-head">
+                    <label class="field-label" for="h3Prompt">镜头与原声描述</label>
+                    <span class="field-hint">支持中/英 · 可同时写音效配乐</span>
+                  </div>
+                  <textarea class="textarea" id="h3Prompt" rows="4" placeholder="描述画面构图、运镜节奏、光影材质，以及同步生成的原生立体声…">航拍雨夜东京霓虹街头，湿润沥青路面反射暖橙与青蓝霓虹灯影，镜头贴地平稳推进，一辆复古银色跑车驶过水洼溅起水花，35mm电影胶片颗粒质感。音频：绵密雨声、低沉引擎轰鸣与车轮压过积水的清脆水声。</textarea>
+                  <div class="preset-row">
+                    <button type="button" class="preset-chip" data-h3-preset="ocean">海浪悬崖航拍</button>
+                    <button type="button" class="preset-chip" data-h3-preset="cyber">雨夜霓虹街景</button>
+                    <button type="button" class="preset-chip" data-h3-preset="tea">中式茶室特写</button>
+                  </div>
+                </div>
+
+                <div class="form-field hidden" id="h3FramesField">
+                  <div class="field-row-head">
+                    <span class="field-label">参考关键帧</span>
+                    <span class="field-hint">PNG / JPG / WebP</span>
+                  </div>
+                  <div class="dropzone-grid single" id="h3FramesRow">
+                    <label class="dropzone" id="h3DropFirst">
+                      <input type="file" id="h3FileFirst" accept="image/*" />
+                      <span class="dropzone-title">上传首帧图片</span>
+                      <span class="dropzone-sub">点击选择或拖入</span>
+                      <button type="button" class="dropzone-clear" id="h3ClearFirst" title="清除">×</button>
+                    </label>
+                    <label class="dropzone hidden" id="h3DropLast">
+                      <input type="file" id="h3FileLast" accept="image/*" />
+                      <span class="dropzone-title">上传尾帧图片</span>
+                      <span class="dropzone-sub">点击选择或拖入</span>
+                      <button type="button" class="dropzone-clear" id="h3ClearLast" title="清除">×</button>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="form-field">
+                  <span class="field-label">模型精度</span>
+                  <div class="option-cards-2" id="h3PrecisionGroup">
+                    <button type="button" class="opt-card active" data-val="bf16">
+                      <span class="opt-title">BF16 高画质</span>
+                      <span class="opt-sub mono">37.5G 无损剪枝</span>
+                    </button>
+                    <button type="button" class="opt-card" data-val="int8">
+                      <span class="opt-title">INT8 极速</span>
+                      <span class="opt-sub mono">19.5G ConvRot</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="form-field">
+                  <span class="field-label">采样步数</span>
+                  <div class="option-cards-3" id="h3SpeedGroup">
+                    <button type="button" class="opt-card" data-val="turbo_4">
+                      <span class="opt-title">4 步极速</span>
+                      <span class="opt-sub mono">Turbo 768p</span>
+                    </button>
+                    <button type="button" class="opt-card active" data-val="turbo_8">
+                      <span class="opt-title">8 步平衡</span>
+                      <span class="opt-sub mono">推荐默认</span>
+                    </button>
+                    <button type="button" class="opt-card" data-val="native_20">
+                      <span class="opt-title">20 步原生</span>
+                      <span class="opt-sub mono">无 LoRA 细节</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="form-field">
+                  <div class="field-row-head">
+                    <span class="field-label">时长与 H3 原生帧网格</span>
+                    <span class="field-hint mono">24fps · 17k+5</span>
+                  </div>
+                  <div class="timecode-box">
+                    <div class="timecode-top">
+                      <span class="timecode-readout mono" id="h3TcReadout">00:05:04</span>
+                      <span class="timecode-frames mono" id="h3FrameBadge">124 帧 · 5.17s</span>
+                    </div>
+                    <input type="range" id="h3DurationSlider" min="2" max="12" step="0.5" value="5" />
+                  </div>
+                </div>
+
+                <div class="form-grid-2">
+                  <div class="form-field">
+                    <label class="field-label" for="h3Resolution">分辨率画幅</label>
+                    <select class="input" id="h3Resolution">
+                      <option value="864x480">864×480 · 16:9 预览</option>
+                      <option value="1056x608">1056×608 · 16:9 标清</option>
+                      <option value="1344x768" selected>1344×768 · 16:9 768p</option>
+                      <option value="768x1344">768×1344 · 9:16 竖屏</option>
+                      <option value="768x768">768×768 · 1:1 方形</option>
+                    </select>
+                  </div>
+                  <div class="form-field">
+                    <label class="field-label" for="h3Seed">随机种子（-1 随机）</label>
+                    <div class="input-with-btn">
+                      <input type="number" class="input mono" id="h3Seed" value="-1" />
+                      <button type="button" class="btn btn-sm btn-ghost" id="btnH3RandSeed">-1</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="pg-deck-footer">
+                <button type="button" class="btn btn-primary btn-lg btn-block" id="btnH3Generate">开始生成音视频</button>
+                <div class="inline-error hidden" id="h3ErrorBanner"></div>
+              </div>
+            </div>
+
+            <!-- Right Recessed Obsidian Cinema Stage -->
+            <div class="pg-stage">
+              <div class="monitor-bezel">
+                <div class="reg-mark reg-tl"></div>
+                <div class="reg-mark reg-tr"></div>
+                <div class="reg-mark reg-bl"></div>
+                <div class="reg-mark reg-br"></div>
+
+                <video id="h3Player" controls playsinline crossorigin="anonymous"></video>
+                <div class="monitor-empty hidden" id="h3EmptyMonitor">
+                  <h3>监视器待命</h3>
+                  <p>在左侧输入镜头与原声描述后点击「开始生成音视频」，成片将自动回传并带 32kHz 立体声播放。</p>
+                </div>
+
+                <!-- Live Render Progress Overlay -->
+                <div class="render-overlay" id="h3RenderOverlay">
+                  <div class="render-stage" id="h3RenderStage">正在提交任务…</div>
+                  <div class="render-bar-track">
+                    <div class="render-bar-fill" id="h3RenderFill"></div>
+                  </div>
+                  <div class="render-telemetry mono">
+                    <span id="h3RenderSteps">STEP 0 / 8</span>
+                    <span id="h3RenderPct">0%</span>
+                    <span id="h3RenderElapsed">已用 0.0s</span>
+                    <span id="h3RenderEta"></span>
+                  </div>
+                  <button type="button" class="btn btn-sm btn-danger-outline" id="btnH3Cancel">中断当前渲染</button>
+                </div>
+              </div>
+
+              <div class="clip-telemetry-bar">
+                <div class="audio-scope-group">
+                  <span class="scope-badge mono">STEREO 32kHz</span>
+                  <canvas id="h3AudioScope" width="112" height="24"></canvas>
+                </div>
+                <div class="clip-specs mono" id="h3ClipSpecs">
+                  <span>尚未选择成片</span>
+                </div>
+                <div class="clip-btns">
+                  <button type="button" class="btn btn-sm btn-ghost" id="btnH3Reuse" disabled>复用参数</button>
+                  <a class="btn btn-sm btn-secondary" id="btnH3Download" href="#" download>下载 MP4</a>
+                </div>
+              </div>
+
+              <div class="reel-panel">
+                <div class="reel-head">
+                  <span class="reel-label mono">LOCAL FILMSTRIP REEL · 本地片库</span>
+                  <span class="field-hint mono" id="h3ReelCount">0 条成片</span>
+                </div>
+                <div class="reel-strip" id="h3ReelStrip"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- SUB-STUDIO B: QWEN-IMAGE-2.1 -->
+          <div class="pg-workspace hidden" id="pgStudioQwen">
+            <div class="pg-deck">
+              <div class="pg-deck-scroll">
+                <div class="seg-tabs-2" id="qwenModeTabs">
+                  <button type="button" class="seg-tab active" data-mode="generate">文生图 (Generate)</button>
+                  <button type="button" class="seg-tab" data-mode="edit">指令改图 (Edit)</button>
+                </div>
+
+                <div class="form-field">
+                  <div class="field-row-head">
+                    <label class="field-label" for="qwenPrompt">画面 / 改图指令</label>
+                    <span class="field-hint">原生中英双语精准排版</span>
+                  </div>
+                  <textarea class="textarea" id="qwenPrompt" rows="4" placeholder="描述构图、材质、光影与文字细节，或输入改图指令（如：把背景换成雪山日出，保留人物衣着）…">工业设计棚拍特写，一台阳极氧化铝与磨砂黑玻璃材质的桌面音频合成器，精密旋钮与微弱琥珀色 LED 刻度灯，顶部印有清晰锐利的白色丝印文字 "COLAB2API"，柔光箱侧逆光，85mm 定焦微距，超高清晰度。</textarea>
+                  <div class="preset-row">
+                    <button type="button" class="preset-chip" data-qwen-preset="industrial">工业微距产品</button>
+                    <button type="button" class="preset-chip" data-qwen-preset="poster">中文字体海报</button>
+                    <button type="button" class="preset-chip" data-qwen-preset="arch">极简建筑摄影</button>
+                    <button type="button" class="preset-chip" data-qwen-preset="edit_sunset">改图：切换黄昏</button>
+                  </div>
+                </div>
+
+                <div class="form-field hidden" id="qwenImagesField">
+                  <div class="field-row-head">
+                    <span class="field-label">参考原图（指令改图）</span>
+                    <span class="field-hint">主图必填 · 可选副参考图</span>
+                  </div>
+                  <div class="dropzone-grid" id="qwenImagesRow">
+                    <label class="dropzone" id="qwenDropMain">
+                      <input type="file" id="qwenFileMain" accept="image/*" />
+                      <span class="dropzone-title">上传原图</span>
+                      <span class="dropzone-sub">点击或拖入</span>
+                      <button type="button" class="dropzone-clear" id="qwenClearMain" title="清除">×</button>
+                    </label>
+                    <label class="dropzone" id="qwenDropRef">
+                      <input type="file" id="qwenFileRef" accept="image/*" />
+                      <span class="dropzone-title">副参考图（可选）</span>
+                      <span class="dropzone-sub">风格 / 融合元素</span>
+                      <button type="button" class="dropzone-clear" id="qwenClearRef" title="清除">×</button>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="form-field">
+                  <span class="field-label">模型版本与步数</span>
+                  <div class="option-cards-2" id="qwenVariantGroup">
+                    <button type="button" class="opt-card active" data-val="qwen-image-2.1-turbo" data-steps="8">
+                      <span class="opt-title">Turbo · 8 步极速</span>
+                      <span class="opt-sub mono">CFG 1.0 · L4 秒出</span>
+                    </button>
+                    <button type="button" class="opt-card" data-val="qwen-image-2.1" data-steps="40">
+                      <span class="opt-title">原版 · 40 步精绘</span>
+                      <span class="opt-sub mono">最高纹理细节</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="form-field">
+                  <span class="field-label">分辨率预设</span>
+                  <div class="option-cards-2" id="qwenSizeGroup">
+                    <button type="button" class="opt-card active" data-val="1024x1024">
+                      <span class="opt-title mono">1024 × 1024</span>
+                      <span class="opt-sub">1:1 标准方图</span>
+                    </button>
+                    <button type="button" class="opt-card" data-val="1344x768">
+                      <span class="opt-title mono">1344 × 768</span>
+                      <span class="opt-sub">16:9 横幅宽画幅</span>
+                    </button>
+                    <button type="button" class="opt-card" data-val="768x1344">
+                      <span class="opt-title mono">768 × 1344</span>
+                      <span class="opt-sub">9:16 竖屏海报</span>
+                    </button>
+                    <button type="button" class="opt-card" data-val="2048x2048">
+                      <span class="opt-title mono">2048 × 2048</span>
+                      <span class="opt-sub">2K 超清画幅</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="form-field">
+                  <div class="field-row-head">
+                    <span class="field-label">批量出图数量 (Batch <code>n=1..4</code>)</span>
+                    <span class="field-hint mono">单次请求生成多组候选网格</span>
+                  </div>
+                  <div class="batch-n-group" id="qwenBatchGroup" role="group" aria-label="批量生成张数">
+                    <button type="button" class="batch-n-btn active" data-n="1">1 张</button>
+                    <button type="button" class="batch-n-btn" data-n="2">2 张</button>
+                    <button type="button" class="batch-n-btn" data-n="3">3 张</button>
+                    <button type="button" class="batch-n-btn" data-n="4">4 张</button>
+                  </div>
+                </div>
+
+                <div class="form-grid-2">
+                  <div class="form-field">
+                    <label class="field-label" for="qwenSteps">采样步数</label>
+                    <input type="number" class="input mono" id="qwenSteps" value="8" min="1" max="80" />
+                  </div>
+                  <div class="form-field">
+                    <label class="field-label" for="qwenSeed">随机种子（-1 随机）</label>
+                    <div class="input-with-btn">
+                      <input type="number" class="input mono" id="qwenSeed" value="-1" />
+                      <button type="button" class="btn btn-sm btn-ghost" id="btnQwenRandSeed">-1</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="pg-deck-footer">
+                <button type="button" class="btn btn-primary btn-lg btn-block" id="btnQwenGenerate">开始生成图像</button>
+                <div class="inline-error hidden" id="qwenErrorBanner"></div>
+              </div>
+            </div>
+
+            <!-- Right Recessed Obsidian Image Lightbox, Before/After Compare & Batch Grid -->
+            <div class="pg-stage">
+              <div class="monitor-bezel image-bezel">
+                <div class="reg-mark reg-tl"></div>
+                <div class="reg-mark reg-tr"></div>
+                <div class="reg-mark reg-bl"></div>
+                <div class="reg-mark reg-br"></div>
+
+                <img id="qwenPreviewImg" class="hidden" alt="Qwen-Image-2.1 生成结果" />
+
+                <!-- Before / After Split Comparison Slider (Edit Mode) -->
+                <div class="compare-stage hidden" id="qwenCompareWrap">
+                  <img id="qwenCompareBefore" class="compare-img compare-before" alt="改图前原图" />
+                  <div class="compare-after-clip" id="qwenCompareAfterClip" style="clip-path: inset(0 0 0 50%);">
+                    <img id="qwenCompareAfter" class="compare-img compare-after" alt="改图后成图" />
+                  </div>
+                  <div class="compare-divider" id="qwenCompareDivider" style="left: 50%;">
+                    <span class="compare-knob" aria-hidden="true">⇄</span>
+                  </div>
+                  <span class="compare-badge badge-before mono">BEFORE 原图</span>
+                  <span class="compare-badge badge-after mono">AFTER 改图</span>
+                  <input type="range" class="compare-range-input" id="qwenCompareSlider" min="0" max="100" value="50" aria-label="前后对比滑块" />
+                </div>
+
+                <div class="monitor-empty" id="qwenEmptyMonitor">
+                  <h3>Qwen-Image-2.1 画布待命</h3>
+                  <p>支持 8 步 Turbo 高速出图、批量 <code>n=1..4</code> 网格与多图指令编辑（自动开启 Before/After 分屏对比）。</p>
+                </div>
+
+                <div class="render-overlay" id="qwenRenderOverlay">
+                  <div class="spinner-ring"></div>
+                  <div class="render-stage" id="qwenRenderStage">正在路由至 Qwen-Image-2.1 节点推理…</div>
+                  <div class="render-telemetry mono" id="qwenRenderMeta">预计数秒内返回高清 PNG</div>
+                </div>
+              </div>
+
+              <!-- Multi-Image Batch Result Strip (shown when n > 1) -->
+              <div class="batch-results-panel hidden" id="qwenBatchResultsPanel">
+                <div class="reel-head">
+                  <span class="reel-label mono">BATCH CANDIDATES · 批量候选网格</span>
+                  <span class="field-hint mono" id="qwenBatchCount">0 张候选</span>
+                </div>
+                <div class="batch-results-grid" id="qwenBatchGrid"></div>
+              </div>
+
+              <div class="clip-telemetry-bar">
+                <div class="clip-specs mono" id="qwenImageSpecs">
+                  <span>尚未生成图像</span>
+                </div>
+                <div class="clip-btns">
+                  <button type="button" class="btn btn-sm btn-secondary hidden" id="btnQwenCompareToggle">分屏对比</button>
+                  <button type="button" class="btn btn-sm btn-ghost" id="btnQwenReuse" disabled>复用提示词</button>
+                  <button type="button" class="btn btn-sm btn-ghost" id="btnQwenToEdit" disabled>送入改图</button>
+                  <a class="btn btn-sm btn-secondary" id="btnQwenDownload" href="#" download>下载 PNG</a>
+                </div>
+              </div>
+
+              <div class="reel-panel">
+                <div class="reel-head">
+                  <span class="reel-label mono">LOCAL IMAGE GALLERY · 本地图片画廊</span>
+                  <span class="field-hint mono" id="qwenGalleryCount">0 张图片</span>
+                </div>
+                <div class="reel-strip" id="qwenGalleryStrip"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- SUB-STUDIO C: RAW API & MCP LIVE TESTER -->
+          <div class="pg-workspace raw-tester-workspace hidden" id="pgStudioRaw">
+            <div class="pg-deck">
+              <div class="pg-deck-scroll">
+                <div class="form-field">
+                  <div class="field-row-head">
+                    <span class="field-label">协议快捷模板</span>
+                    <span class="field-hint mono">OpenAI · Gemini · MCP</span>
+                  </div>
+                  <div class="raw-presets-bar" id="rawPresetBar">
+                    <button type="button" class="preset-chip mono" data-raw-preset="v1_models">GET /v1/models</button>
+                    <button type="button" class="preset-chip mono" data-raw-preset="v1_chat">POST /v1/chat/completions</button>
+                    <button type="button" class="preset-chip mono" data-raw-preset="v1_image">POST /v1/images/generations</button>
+                    <button type="button" class="preset-chip mono" data-raw-preset="v1beta_models">GET /v1beta/models</button>
+                    <button type="button" class="preset-chip mono" data-raw-preset="v1beta_gen">POST /v1beta/:generateContent</button>
+                    <button type="button" class="preset-chip mono" data-raw-preset="mcp_tools">POST /mcp tools/list</button>
+                    <button type="button" class="preset-chip mono" data-raw-preset="mcp_cu">POST /mcp get_cu_balance</button>
+                  </div>
+                </div>
+
+                <div class="form-field">
+                  <label class="field-label" for="rawApiKeySelect">认证凭据 (Authorization / x-goog-api-key)</label>
+                  <select class="input mono" id="rawApiKeySelect"></select>
+                </div>
+
+                <div class="form-field">
+                  <span class="field-label">请求方法与接口路径</span>
+                  <div class="raw-method-bar">
+                    <select class="input mono" id="rawMethodSelect" style="width:104px;flex-shrink:0;">
+                      <option value="POST" selected>POST</option>
+                      <option value="GET">GET</option>
+                    </select>
+                    <input type="text" class="input mono" id="rawPathInput" value="/mcp" placeholder="/v1/models 或 /v1beta/models 或 /mcp" />
+                  </div>
+                </div>
+
+                <div class="form-field" style="flex:1;">
+                  <div class="field-row-head">
+                    <label class="field-label" for="rawBodyInput">请求 JSON Payload</label>
+                    <button type="button" class="btn btn-xs btn-ghost" id="btnRawFormat">格式化 JSON</button>
+                  </div>
+                  <textarea class="textarea mono" id="rawBodyInput" rows="12" spellcheck="false">{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/list",
+  "params": {}
+}</textarea>
+                </div>
+              </div>
+
+              <div class="pg-deck-footer">
+                <button type="button" class="btn btn-primary btn-lg btn-block" id="btnRawSend">发送实时请求 (Send Request)</button>
+              </div>
+            </div>
+
+            <div class="pg-stage">
+              <div class="panel raw-resp-panel">
+                <div class="panel-header">
+                  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                    <h2 class="panel-title">实时响应监视器 (Live Response)</h2>
+                    <span class="status-pill pill-idle mono" id="rawRespStatus">待发送</span>
+                    <span class="field-hint mono" id="rawRespLatency">-- ms</span>
+                  </div>
+                  <div class="toolbar-actions">
+                    <button type="button" class="btn btn-xs btn-ghost" id="btnRawCopyCurl">复制 cURL</button>
+                    <button type="button" class="btn btn-xs btn-secondary" id="btnRawCopyResp">复制响应</button>
+                  </div>
+                </div>
+                <div class="code-panel-body raw-resp-scope">
+                  <pre class="code-surface mono" id="rawRespBody">// 点击左侧「发送实时请求」测试 /v1/*、/v1beta/* 或 /mcp 协议响应</pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- VIEW 6: LOGS & SETTINGS                                          -->
+        <!-- ================================================================ -->
+        <section class="view-pane" id="view-logs" data-view="logs">
+          <div class="logs-settings-layout">
+            <!-- Audit Logs Table -->
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2 class="panel-title">API 调用审计日志与 Payload 检查器</h2>
+                  <p class="panel-desc">记录每一次 <code>/v1/*</code>、<code>/v1beta/*</code>、<code>/mcp</code> 与演练场请求；点击任意日志行即可展开脱敏 Payload、复制 cURL 与一键重放。</p>
+                </div>
+                <div class="toolbar-actions">
+                  <select class="select-sm" id="logStatusFilter" aria-label="状态筛选">
+                    <option value="">全部状态</option>
+                    <option value="ok">成功 (2xx)</option>
+                    <option value="err">异常 (4xx/5xx)</option>
+                  </select>
+                  <select class="select-sm" id="logModelFilter" aria-label="模型筛选">
+                    <option value="">全部模型</option>
+                  </select>
+                  <select class="select-sm" id="logKeyFilter" aria-label="令牌筛选">
+                    <option value="">全部令牌</option>
+                  </select>
+                  <select class="select-sm" id="logNodeFilter" aria-label="节点筛选">
+                    <option value="">全部节点</option>
+                  </select>
+                  <input type="search" class="input-sm" id="logSearchInput" placeholder="搜索接口 / 错误…" />
+                  <button type="button" class="btn btn-sm btn-ghost" id="btnRefreshLogs">刷新</button>
+                  <button type="button" class="btn btn-sm btn-secondary" id="btnExportLogsJson">导出 JSON</button>
+                  <button type="button" class="btn btn-sm btn-secondary" id="btnExportLogsCsv">导出 CSV</button>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>时间</th>
+                      <th>令牌</th>
+                      <th>接口 / 模型</th>
+                      <th>路由节点</th>
+                      <th>状态</th>
+                      <th>耗时</th>
+                      <th>备注 / 检查</th>
+                    </tr>
+                  </thead>
+                  <tbody id="logsTableBody">
+                    <tr><td colspan="7" class="table-empty">暂无调用记录</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="logs-pagination-bar">
+                <span class="field-hint mono" id="logsPaginationInfo">共 0 条记录</span>
+                <div class="toolbar-actions">
+                  <button type="button" class="btn btn-xs btn-ghost" id="btnLogsPrevPage" disabled>← 上一页</button>
+                  <button type="button" class="btn btn-xs btn-ghost" id="btnLogsNextPage" disabled>下一页 →</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Global Gateway Settings -->
+            <div class="panel mt-20">
+              <div class="panel-header">
+                <div>
+                  <h2 class="panel-title">网关全局设置</h2>
+                  <p class="panel-desc">控制自动闲置停机策略、OpenAI 接口鉴权与本机网络代理状态。</p>
+                </div>
+                <button type="button" class="btn btn-sm btn-primary" id="btnSaveSettings">保存设置</button>
+              </div>
+              <div class="panel-body">
+                <div class="settings-grid">
+                  <div class="setting-item">
+                    <div class="setting-info">
+                      <div class="setting-title">默认闲置自动停机（分钟）</div>
+                      <div class="setting-desc">新建 Colab 节点在指定时间内无任何推理调用时，看门狗自动停机释放 GPU，避免忘记关机烧完 CU。设为 <code>0</code> 表示默认关闭。</div>
+                    </div>
+                    <div class="setting-control">
+                      <select class="input" id="settingAutoIdle">
+                        <option value="15">15 分钟</option>
+                        <option value="30">30 分钟（推荐）</option>
+                        <option value="60">60 分钟</option>
+                        <option value="120">120 分钟</option>
+                        <option value="0">关闭自动停机</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div class="setting-item">
+                    <div class="setting-info">
+                      <div class="setting-title">强制 <code>/v1/*</code> 令牌鉴权</div>
+                      <div class="setting-desc">开启后所有外部 OpenAI API 调用必须携带有效的 <code>Authorization: Bearer sk-colab2api-...</code>；本地演练场不受影响。</div>
+                    </div>
+                    <div class="setting-control">
+                      <label class="switch">
+                        <input type="checkbox" id="settingRequireKey" checked />
+                        <span class="switch-track"></span>
+                        <span class="switch-label" id="settingRequireKeyLabel">已开启</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div class="setting-item">
+                    <div class="setting-info">
+                      <div class="setting-title">上游网络代理 URL（可选）</div>
+                      <div class="setting-desc">用于访问 Google Colab API 与公网推理隧道（本机 <code>127.0.0.1</code> / <code>localhost</code> 始终直连绕过）。留空时自动读取环境变量 <code>COLAB2API_PROXY_URL</code> / <code>HTTPS_PROXY</code>。</div>
+                    </div>
+                    <div class="setting-control setting-control-stack">
+                      <input type="url" class="input mono" id="settingProxyUrl" placeholder="例如 http://127.0.0.1:7897 或留空直连" />
+                      <div class="proxy-pill mono" id="settingProxyStatus">检测中…</div>
+                    </div>
+                  </div>
+
+                  <div class="setting-item">
+                    <div class="setting-info">
+                      <div class="setting-title">对外公网 Base URL</div>
+                      <div class="setting-desc">用于拼装 <code>/v1/*</code> 返回的媒体文件绝对 URL 与接入代码片段。部署在 Nginx / Caddy 反向代理后时可填写域名，留空则自动识别 <code>X-Forwarded-Host</code>。</div>
+                    </div>
+                    <div class="setting-control">
+                      <input type="url" class="input mono" id="settingPublicBaseUrl" placeholder="例如 https://gpu.example.com" />
+                    </div>
+                  </div>
+
+                  <div class="setting-item">
+                    <div class="setting-info">
+                      <div class="setting-title">节点健康检查周期（秒）</div>
+                      <div class="setting-desc">后台轮询在线节点显存与队列状态的间隔（带 2 次离线防抖）。</div>
+                    </div>
+                    <div class="setting-control">
+                      <input type="number" class="input mono" id="settingHealthInterval" value="15" min="5" max="120" />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Config Backup / Restore & Admin Security Two-Column Row -->
+            <div class="settings-cards-row mt-20">
+              <!-- Config Backup / Restore Card -->
+              <div class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2 class="panel-title">配置备份与迁移 (Backup &amp; Restore)</h2>
+                    <p class="panel-desc">导出脱敏 JSON 配置包（含设置、分组、模型映射、自定义配方与 Webhook），导入前支持 Dry-Run 差异预览。</p>
+                  </div>
+                  <button type="button" class="btn btn-sm btn-primary" id="btnConfigExport">导出脱敏配置 JSON</button>
+                </div>
+                <div class="panel-body" style="display:flex;flex-direction:column;gap:12px;">
+                  <label class="switch">
+                    <input type="checkbox" id="configExportIncludeSecrets" />
+                    <span class="switch-track"></span>
+                    <span class="switch-label">导出时包含 Webhook Secret 等敏感字段（默认脱敏为 <code>***REDACTED***</code>）</span>
+                  </label>
+
+                  <div class="form-grid-2">
+                    <div class="form-field">
+                      <label class="field-label" for="configImportFileInput">上传备份 <code>.json</code> 文件</label>
+                      <input type="file" class="input input-file" id="configImportFileInput" accept=".json,application/json" />
+                    </div>
+                    <div class="form-field">
+                      <label class="field-label" for="configImportMode">导入策略</label>
+                      <select class="input" id="configImportMode">
+                        <option value="merge" selected>Merge 合并（保留现有未冲突项）</option>
+                        <option value="replace">Replace 覆盖（移除未在备份中的项）</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div class="form-field">
+                    <label class="field-label" for="configImportJsonInput">或直接粘贴配置备份 JSON</label>
+                    <textarea class="textarea mono" id="configImportJsonInput" rows="4" placeholder='{"schema_version": "3.0", "settings": {...}, "model_mappings": [...]}'></textarea>
+                  </div>
+
+                  <div class="toolbar-actions">
+                    <button type="button" class="btn btn-sm btn-secondary" id="btnConfigDryRun">预览变更差异 (Dry-Run)</button>
+                    <button type="button" class="btn btn-sm btn-primary" id="btnConfigApplyImport" disabled>确认导入配置</button>
+                  </div>
+
+                  <div class="diff-preview-box hidden" id="configDiffPreview"></div>
+                </div>
+              </div>
+
+              <!-- Admin Password Security Card -->
+              <div class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2 class="panel-title">控制台安全锁 (Admin Auth)</h2>
+                    <p class="panel-desc">保护 <code>/admin/api/*</code> 免受未授权访问（<code>scrypt</code> + <code>HttpOnly</code> 签名 Cookie）。</p>
+                  </div>
+                  <span class="status-pill pill-idle" id="adminAuthStatusPill">未启用 · 开放模式</span>
+                </div>
+                <div class="panel-body" style="display:flex;flex-direction:column;gap:12px;">
+                  <div class="info-note" id="adminAuthStatusDesc">
+                    默认免密方便本地零门槛启动；部署到公网或团队 Linux 服务器时，强烈建议立即设置管理密码。
+                  </div>
+
+                  <div class="form-grid-2">
+                    <div class="form-field">
+                      <label class="field-label" for="adminNewPasswordInput">管理密码（至少 6 位）</label>
+                      <input type="password" class="input" id="adminNewPasswordInput" placeholder="输入新管理员密码" autocomplete="new-password" />
+                    </div>
+                    <div class="form-field">
+                      <label class="field-label" for="adminConfirmPasswordInput">确认管理密码</label>
+                      <input type="password" class="input" id="adminConfirmPasswordInput" placeholder="再次输入确认" autocomplete="new-password" />
+                    </div>
+                  </div>
+
+                  <div class="toolbar-actions">
+                    <button type="button" class="btn btn-sm btn-primary" id="btnAdminAuthSetup">启用管理密码保护</button>
+                    <button type="button" class="btn btn-sm btn-ghost hidden" id="btnAdminAuthLogout">退出登录 (Logout)</button>
+                    <button type="button" class="btn btn-sm btn-danger-outline hidden" id="btnAdminAuthDisable">关闭密码保护</button>
+                  </div>
+
+                  <div class="info-note hidden mono" id="adminTokenRevealBox"></div>
+
+                  <div class="field-hint">
+                    无头 Linux 服务器亦可通过环境变量 <code>COLAB2API_ADMIN_PASSWORD</code> 强制开启，并在自动化脚本中携带 <code>X-Admin-Token</code> 请求头。
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+      </main>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- UNIFIED 3-TAB NODE WORKBENCH DRAWER (SSE LOGS / VM TERMINAL / FILES)   -->
+  <!-- ====================================================================== -->
+  <div class="drawer-backdrop" id="logDrawerBackdrop"></div>
+  <aside class="log-drawer workbench-drawer" id="logDrawer" aria-label="节点工程工作台">
+    <div class="drawer-head">
+      <div class="drawer-head-info">
+        <div class="drawer-title-row">
+          <h3 id="drawerNodeName">节点工作台</h3>
+          <span class="status-pill" id="drawerNodeStatus">--</span>
+          <span class="status-pill pill-online" id="drawerCircuitPill">熔断正常</span>
+          <span class="status-pill pill-idle" id="drawerSsePill">SSE 连接中</span>
+        </div>
+        <div class="drawer-sub mono" id="drawerNodeMeta">--</div>
+      </div>
+      <div class="drawer-head-actions">
+        <button type="button" class="btn btn-sm btn-ghost-dark" id="btnDrawerClose">关闭</button>
+      </div>
+    </div>
+
+    <div class="drawer-steps" id="drawerSteps">
+      <div class="step-pill" data-step="provisioning">1. 分配 GPU</div>
+      <div class="step-pill" data-step="installing">2. 环境安装</div>
+      <div class="step-pill" data-step="downloading">3. 模型权重</div>
+      <div class="step-pill" data-step="starting">4. 启动隧道</div>
+      <div class="step-pill" data-step="online">5. 在线就绪</div>
+    </div>
+
+    <div class="drawer-tunnel-bar hidden" id="drawerTunnelBar">
+      <span class="mono drawer-tunnel-text" id="drawerTunnelUrl"></span>
+      <button type="button" class="btn btn-xs btn-primary" id="btnDrawerCopyTunnel">复制隧道 URL</button>
+    </div>
+
+    <div class="drawer-drive-bar hidden" id="drawerDriveConsentBar">
+      <div class="drawer-drive-copy">
+        <strong>Google Drive 挂载等待授权</strong>
+        <span>请先在新窗口完成 Google Drive 访问授权，然后点击右侧按钮继续部署。</span>
+      </div>
+      <div class="drawer-drive-actions">
+        <a class="btn btn-xs btn-secondary" id="btnDrawerDriveAuthLink" href="#" target="_blank" rel="noopener">打开授权页</a>
+        <button type="button" class="btn btn-xs btn-primary" id="btnDrawerDriveConsentConfirm">我已授权，继续</button>
+      </div>
+    </div>
+
+    <!-- 3-Tab Engineering Console Strip -->
+    <div class="wb-tabs" id="workbenchTabs" role="tablist">
+      <button type="button" class="wb-tab active" data-wb-tab="logs" role="tab" aria-selected="true">
+        实时部署日志 (SSE)
+      </button>
+      <button type="button" class="wb-tab" data-wb-tab="terminal" role="tab" aria-selected="false">
+        远程终端 (VM Terminal)
+      </button>
+      <button type="button" class="wb-tab" data-wb-tab="files" role="tab" aria-selected="false">
+        远程文件浏览器 (/content)
+      </button>
+    </div>
+
+    <!-- TAB 1: LIVE SSE DEPLOY LOG CONSOLE -->
+    <div class="wb-pane" data-wb-pane="logs">
+      <div class="wb-toolbar">
+        <div class="wb-level-pills" id="wbLogLevelPills">
+          <button type="button" class="wb-pill active" data-log-level="all">ALL</button>
+          <button type="button" class="wb-pill" data-log-level="info">INFO</button>
+          <button type="button" class="wb-pill" data-log-level="warn">WARN</button>
+          <button type="button" class="wb-pill" data-log-level="error">ERROR</button>
+        </div>
+        <div class="wb-toolbar-right">
+          <input type="search" class="wb-input-dark mono" id="wbLogSearchInput" placeholder="过滤日志关键字…" />
+          <span class="wb-count mono" id="wbLogCount">0 行</span>
+          <button type="button" class="btn btn-xs btn-ghost-dark" id="btnWbPauseScroll">暂停滚动</button>
+          <button type="button" class="btn btn-xs btn-ghost-dark" id="btnDrawerCopyLogs">复制</button>
+          <button type="button" class="btn btn-xs btn-ghost-dark" id="btnWbClearLogs">清空</button>
+        </div>
+      </div>
+
+      <div class="drawer-terminal mono" id="drawerTerminal">等待日志输出…</div>
+
+      <div class="drawer-footer">
+        <span class="wb-footer-hint mono">自动重连 SSE · 实时流</span>
+        <div class="drawer-footer-btns">
+          <button type="button" class="btn btn-sm btn-ghost-dark" id="btnDrawerRefresh">拉取快照</button>
+          <button type="button" class="btn btn-sm btn-danger" id="btnDrawerStopNode">停机释放</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 2: REMOTE VM TERMINAL -->
+    <div class="wb-pane hidden" data-wb-pane="terminal">
+      <div class="wb-toolbar">
+        <div class="wb-mode-group" id="wbShellModeTabs">
+          <button type="button" class="wb-mode-btn active" data-shell-mode="bash">Bash</button>
+          <button type="button" class="wb-mode-btn" data-shell-mode="python">Python</button>
+        </div>
+        <div class="wb-toolbar-right">
+          <select class="wb-select-dark mono" id="wbTermTimeout" title="执行超时">
+            <option value="30">30s</option>
+            <option value="120" selected>120s</option>
+            <option value="300">300s</option>
+          </select>
+          <button type="button" class="btn btn-xs btn-ghost-dark" id="btnWbRestartKernel">重启内核</button>
+          <button type="button" class="btn btn-xs btn-ghost-dark" id="btnWbOpenColab">Colab 打开</button>
+          <button type="button" class="btn btn-xs btn-ghost-dark" id="btnWbDriveConsent">Drive 授权</button>
+          <button type="button" class="btn btn-xs btn-ghost-dark" id="btnWbTermClear">清空</button>
+        </div>
+      </div>
+
+      <div class="wb-quick-strip">
+        <span class="wb-strip-label mono">快捷诊断</span>
+        <button type="button" class="wb-chip-dark mono" data-wb-quick-cmd="nvidia-smi">nvidia-smi</button>
+        <button type="button" class="wb-chip-dark mono" data-wb-quick-cmd="df -h /content">df -h</button>
+        <button type="button" class="wb-chip-dark mono" data-wb-quick-cmd="ls -la /content">ls /content</button>
+        <button type="button" class="wb-chip-dark mono" data-wb-quick-cmd="ps aux | grep -E 'comfy|qwen|cloudflared' | grep -v grep">进程检查</button>
+      </div>
+
+      <div class="wb-notice-dark hidden" id="wbTermManualNotice">
+        当前节点为外部手动挂载渠道，未绑定 Colab Jupyter 会话，远程命令执行仅支持 Colab 托管实例。
+      </div>
+
+      <div class="wb-term-output" id="wbTermOutput"></div>
+
+      <div class="wb-term-input-bar">
+        <span class="wb-term-sigil mono" id="wbTermSigil">$</span>
+        <textarea class="wb-term-input mono" id="wbTermInput" rows="1" placeholder="输入 Bash 命令，例如 nvidia-smi 或 df -h（↑/↓ 翻历史）"></textarea>
+        <button type="button" class="btn btn-sm btn-primary" id="btnWbTermRun">执行</button>
+      </div>
+    </div>
+
+    <!-- TAB 3: REMOTE FILE EXPLORER -->
+    <div class="wb-pane hidden" data-wb-pane="files">
+      <div class="wb-toolbar">
+        <div class="wb-files-nav">
+          <button type="button" class="btn btn-xs btn-ghost-dark" id="btnWbFilesUp" title="返回上一级">↑ 上级</button>
+          <div class="wb-breadcrumbs mono" id="wbFilesBreadcrumbs">/content</div>
+        </div>
+        <div class="wb-toolbar-right">
+          <button type="button" class="btn btn-xs btn-ghost-dark" id="btnWbFilesRefresh">刷新</button>
+          <input type="file" id="wbFileUploadInput" class="hidden" />
+          <button type="button" class="btn btn-xs btn-primary" id="btnWbFileUpload">上传文件 (≤25MB)</button>
+        </div>
+      </div>
+
+      <div class="wb-quick-strip">
+        <span class="wb-strip-label mono">日志速览</span>
+        <button type="button" class="wb-chip-dark mono" data-wb-quick-preview="content/comfyui.log">预览 comfyui.log</button>
+        <button type="button" class="wb-chip-dark mono" data-wb-quick-preview="content/qwen_server.log">预览 qwen_server.log</button>
+      </div>
+
+      <div class="wb-notice-dark hidden" id="wbFilesManualNotice">
+        当前节点为外部手动挂载渠道，远程文件浏览器仅支持通过 Colab ContentsClient 访问托管实例文件系统。
+      </div>
+
+      <div class="wb-files-scroll">
+        <table class="wb-files-table">
+          <thead>
+            <tr>
+              <th>名称</th>
+              <th>大小</th>
+              <th>修改时间</th>
+              <th class="text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody id="wbFilesTableBody">
+            <tr><td colspan="4" class="wb-files-empty">切换到此标签页后自动加载 /content 目录…</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="wb-preview-pane hidden" id="wbFilePreviewPane">
+        <div class="wb-preview-head">
+          <span class="mono wb-preview-title" id="wbPreviewFileName">/content/comfyui.log</span>
+          <div class="drawer-head-actions">
+            <button type="button" class="btn btn-xs btn-ghost-dark" id="btnWbPreviewCopy">复制内容</button>
+            <a class="btn btn-xs btn-ghost-dark" id="btnWbPreviewDownload" href="#" download>下载</a>
+            <button type="button" class="btn btn-xs btn-ghost-dark" id="btnWbPreviewClose">收起</button>
+          </div>
+        </div>
+        <pre class="wb-preview-body mono" id="wbPreviewContent"></pre>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ====================================================================== -->
+  <!-- MODAL 1: ONE-CLICK DEPLOY WIZARD                                       -->
+  <!-- ====================================================================== -->
+  <div class="modal-backdrop" id="deployModal">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="deployModalTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="deployModalTitle">一键部署 Colab GPU 算力节点</h2>
+          <p class="modal-sub">自动分配云端 GPU、拉取模型权重、打通 Cloudflare 隧道并注册到 OpenAI 路由池。</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="关闭">×</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="wizard-step">
+          <label class="wizard-label" for="deployAccountSelect">1. 选择 Colab 账号</label>
+          <select class="input" id="deployAccountSelect"></select>
+        </div>
+
+        <div class="wizard-step">
+          <div class="wizard-label">2. 选择模型配方（Recipe）</div>
+          <div class="recipe-cards" id="deployRecipeCards"></div>
+        </div>
+
+        <div class="wizard-step">
+          <div class="field-row-head">
+            <span class="wizard-label">3. 选择 GPU 算力规格</span>
+            <span class="field-hint" id="deployGpuAdvice">已根据所选配方预选推荐 GPU</span>
+          </div>
+          <div class="gpu-cards" id="deployGpuCards"></div>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label class="field-label" for="deployNodeName">节点名称</label>
+            <input type="text" class="input" id="deployNodeName" placeholder="例如 minimax-h3-g4-01" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="deployAutoIdle">闲置自动停机保护</label>
+            <select class="input" id="deployAutoIdle">
+              <option value="30" selected>闲置 30 分钟后自动停机（推荐）</option>
+              <option value="60">闲置 60 分钟后自动停机</option>
+              <option value="120">闲置 120 分钟后自动停机</option>
+              <option value="0">关闭自动停机（手动管理）</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="wizard-advanced">
+          <div class="wizard-advanced-head">
+            <span class="wizard-label">4. 运行时、缓存与公网隧道选项</span>
+            <span class="field-hint">所有选项均保存在节点配置中</span>
+          </div>
+
+          <div class="wizard-toggles">
+            <div class="wizard-toggle-row">
+              <div class="wizard-toggle-info">
+                <div class="wizard-toggle-title">Google Drive 权重缓存 (<code>use_drive_cache</code>)</div>
+                <div class="field-hint">首次拉取权重后缓存至 <code>MyDrive/colab2api_cache</code>，重启实例时分段拷贝到本地 NVMe SSD，大幅缩短启动时间。</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="deployDriveCache" />
+                <span class="switch-track"></span>
+                <span class="switch-label" id="deployDriveCacheLabel">关闭</span>
+              </label>
+            </div>
+
+            <div class="wizard-toggle-row" id="deployHighMemRow">
+              <div class="wizard-toggle-info">
+                <div class="wizard-toggle-title">高内存规格 (<code>--high-mem</code>)</div>
+                <div class="field-hint" id="deployHighMemHint">仅 A100 / H100 / T4 / CPU 可选；G4 与 L4 仅提供单一高内存规格，后端自动省略此参数。</div>
+              </div>
+              <label class="switch" id="deployHighMemSwitch">
+                <input type="checkbox" id="deployHighMem" />
+                <span class="switch-track"></span>
+                <span class="switch-label" id="deployHighMemLabel">不可用</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="form-grid-2">
+            <div class="form-field">
+              <label class="field-label" for="deployHfToken">HuggingFace Token (<code>HF_TOKEN</code>，可选)</label>
+              <input type="password" class="input mono" id="deployHfToken" placeholder="hf_...（用于受限模型或提速）" autocomplete="off" />
+            </div>
+            <div class="form-field">
+              <label class="field-label" for="deployTunnelMode">公网隧道模式</label>
+              <select class="input" id="deployTunnelMode">
+                <option value="cloudflared_quick" selected>Cloudflare Quick Tunnel（零配置推荐）</option>
+                <option value="cloudflared_named">Named Cloudflare Tunnel（自定义固定域名）</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-grid-2 hidden" id="deployNamedTunnelFields">
+            <div class="form-field">
+              <label class="field-label" for="deployCfToken">Cloudflare Tunnel Token</label>
+              <input type="password" class="input mono" id="deployCfToken" placeholder="eyJhIjoi...（cloudflared --token）" autocomplete="off" />
+            </div>
+            <div class="form-field">
+              <label class="field-label" for="deployCustomDomain">自定义公网访问 URL</label>
+              <input type="url" class="input mono" id="deployCustomDomain" placeholder="https://gpu1.example.com" />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-foot">
+        <div class="cost-estimate">
+          <span class="cost-label">预估消耗速率</span>
+          <span class="cost-value mono" id="deployCostEstimate">-- CU/hr</span>
+        </div>
+        <div class="modal-foot-btns">
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+          <button type="button" class="btn btn-primary" id="btnConfirmDeploy">一键启动并部署</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- MODAL 2: MANUAL EXTERNAL CHANNEL                                       -->
+  <!-- ====================================================================== -->
+  <div class="modal-backdrop" id="manualNodeModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="manualModalTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="manualModalTitle">手动添加外部渠道</h2>
+          <p class="modal-sub">将已运行的 ComfyUI / Qwen-Image 远端地址直接挂入网关路由池（不消耗 Colab 自动部署配额）。</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-field">
+          <label class="field-label" for="manualName">渠道名称</label>
+          <input type="text" class="input" id="manualName" placeholder="例如 外部 ComfyUI RTX6000" />
+        </div>
+        <div class="form-field">
+          <label class="field-label" for="manualRecipe">服务类型 / 模型配方</label>
+          <select class="input" id="manualRecipe">
+            <option value="minimax-h3">MiniMax-H3 (ComfyUI 音视频节点)</option>
+            <option value="qwen-image-2.1">Qwen-Image-2.1 (图像生成与编辑节点)</option>
+            <option value="flux-2">FLUX.2 (高画质图像生成节点)</option>
+            <option value="vllm-openai">vLLM OpenAI (LLM 对话流式节点)</option>
+            <option value="comfyui-base">ComfyUI 基础环境</option>
+          </select>
+        </div>
+        <div class="form-field">
+          <label class="field-label" for="manualUrl">上游服务地址（Tunnel / HTTP URL）</label>
+          <input type="url" class="input mono" id="manualUrl" placeholder="https://xxxx.trycloudflare.com" />
+        </div>
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label class="field-label" for="manualModels">暴露模型列表（逗号分隔，留空按配方默认）</label>
+            <input type="text" class="input mono" id="manualModels" placeholder="minimax-h3, minimax-h3-turbo" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="manualGpu">GPU 备注</label>
+            <input type="text" class="input" id="manualGpu" placeholder="例如 RTX PRO 6000 96GB" />
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <div></div>
+        <div class="modal-foot-btns">
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+          <button type="button" class="btn btn-primary" id="btnConfirmManualNode">添加外部渠道</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- MODAL 3: ADD / AUTHORIZE COLAB ACCOUNT (3-TAB VAULT ONBOARDING)        -->
+  <!-- ====================================================================== -->
+  <div class="modal-backdrop" id="accountModal">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="accountModalTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="accountModalTitle">接入 Google Colab 账号</h2>
+          <p class="modal-sub">每个账号均独立存储在 <code>data/credentials/&lt;id&gt;.json</code>（0600 权限），互不覆盖系统 Keyring。</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="关闭">×</button>
+      </div>
+
+      <div class="modal-tabs" id="accountModalTabs" role="tablist">
+        <button type="button" class="modal-tab active" data-acc-tab="oauth" role="tab" aria-selected="true">
+          浏览器 OAuth 一键授权
+        </button>
+        <button type="button" class="modal-tab" data-acc-tab="json" role="tab" aria-selected="false">
+          上传凭证 JSON / ADC 路径
+        </button>
+        <button type="button" class="modal-tab" data-acc-tab="keyring" role="tab" aria-selected="false">
+          从本机 Keyring 导入
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <input type="hidden" id="oauthTargetAccountId" value="" />
+        <div class="info-note hidden" id="oauthReauthBanner"></div>
+
+        <!-- TAB 1: BROWSER OAUTH 2-STEP -->
+        <div class="acc-tab-pane" id="accTabOauth" data-acc-pane="oauth">
+          <div class="oauth-step-card">
+            <div class="oauth-step-head">
+              <span class="oauth-step-num mono">STEP 1</span>
+              <strong>打开 Google OAuth 授权链接</strong>
+            </div>
+            <p class="field-hint">使用 Google Cloud SDK 远程回调模式（PKCE 保护），在无头 Linux 服务器与本地环境均可直接使用。</p>
+            <div class="oauth-action-row">
+              <button type="button" class="btn btn-sm btn-primary" id="btnOAuthStart">生成 Google 授权链接</button>
+              <a class="btn btn-sm btn-secondary hidden" id="oauthAuthLink" href="#" target="_blank" rel="noopener">在新标签页打开授权 ↗</a>
+              <button type="button" class="btn btn-sm btn-ghost hidden" id="btnOAuthCopyUrl">复制授权链接</button>
+            </div>
+            <div class="oauth-url-preview mono hidden" id="oauthUrlPreview"></div>
+          </div>
+
+          <div class="oauth-step-card">
+            <div class="oauth-step-head">
+              <span class="oauth-step-num mono">STEP 2</span>
+              <strong>粘贴 Google 返回的授权码</strong>
+            </div>
+            <div class="form-field">
+              <label class="field-label" for="oauthCodeInput">授权码（支持直接粘贴授权码或完整回调 URL）</label>
+              <input type="text" class="input mono" id="oauthCodeInput" placeholder="4/0A... 或包含 ?code=... 的回调地址" autocomplete="off" />
+            </div>
+            <div class="form-grid-2">
+              <div class="form-field">
+                <label class="field-label" for="oauthAccNameInput">账号标签（可选，留空自动使用邮箱）</label>
+                <input type="text" class="input" id="oauthAccNameInput" placeholder="例如 Pro+ 主力号" />
+              </div>
+              <div class="form-field">
+                <label class="field-label" for="oauthProxyInput">专属代理 URL（可选，覆盖全局代理）</label>
+                <input type="url" class="input mono" id="oauthProxyInput" placeholder="http://127.0.0.1:7897" />
+              </div>
+            </div>
+            <div class="oauth-action-row">
+              <button type="button" class="btn btn-primary" id="btnOAuthComplete">完成授权并同步配额</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 2: UPLOAD JSON / ADC PATH -->
+        <div class="acc-tab-pane hidden" id="accTabJson" data-acc-pane="json">
+          <div class="oauth-step-card">
+            <div class="oauth-step-head">
+              <span class="oauth-step-num mono">JSON</span>
+              <strong>上传或粘贴授权凭证 JSON（OAuth2 / Service Account）</strong>
+            </div>
+            <div class="form-grid-2">
+              <div class="form-field">
+                <label class="field-label" for="accJsonNameInput">账号标签（可选）</label>
+                <input type="text" class="input" id="accJsonNameInput" placeholder="例如 导出迁移号" />
+              </div>
+              <div class="form-field">
+                <label class="field-label" for="accJsonFileInput">选择本地 <code>.json</code> 凭证文件</label>
+                <input type="file" class="input input-file" id="accJsonFileInput" accept=".json,application/json" />
+              </div>
+            </div>
+            <div class="form-field">
+              <label class="field-label" for="accJsonContentInput">凭证 JSON 内容</label>
+              <textarea class="textarea mono" id="accJsonContentInput" rows="4" placeholder='{"client_id": "...", "refresh_token": "...", "token": "..."}'></textarea>
+            </div>
+            <div class="form-grid-2">
+              <div class="form-field">
+                <label class="field-label" for="accJsonProxyInput">专属代理 URL（可选）</label>
+                <input type="url" class="input mono" id="accJsonProxyInput" placeholder="留空继承全局代理" />
+              </div>
+              <div class="form-field" style="justify-content:flex-end;">
+                <button type="button" class="btn btn-primary" id="btnImportJsonAccount">导入凭证 JSON</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="oauth-step-card">
+            <div class="oauth-step-head">
+              <span class="oauth-step-num mono">ADC</span>
+              <strong>或挂载服务器本地 ADC 凭证文件路径</strong>
+            </div>
+            <div class="form-grid-2">
+              <div class="form-field">
+                <label class="field-label" for="accAdcNameInput">账号标签</label>
+                <input type="text" class="input" id="accAdcNameInput" placeholder="例如 GCP ADC 服务号" />
+              </div>
+              <div class="form-field">
+                <label class="field-label" for="accAdcEmailInput">邮箱备注（可选）</label>
+                <input type="email" class="input" id="accAdcEmailInput" placeholder="user@example.com" />
+              </div>
+            </div>
+            <div class="form-field">
+              <label class="field-label" for="accAdcPathInput">ADC JSON 文件路径（线程安全读取，不修改全局环境变量）</label>
+              <input type="text" class="input mono" id="accAdcPathInput" placeholder="/var/lib/colab2api/adc.json 或 ~/.config/gcloud/application_default_credentials.json" />
+            </div>
+            <div class="oauth-action-row">
+              <button type="button" class="btn btn-secondary" id="btnCreateAdcAccount">保存 ADC 账号配置</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 3: IMPORT FROM LOCAL OS KEYRING -->
+        <div class="acc-tab-pane hidden" id="accTabKeyring" data-acc-pane="keyring">
+          <div class="info-note" id="keyringStatusNote">正在检测当前主机 OS Keyring 可用状态…</div>
+          <div class="oauth-step-card">
+            <div class="oauth-step-head">
+              <span class="oauth-step-num mono">KEYRING</span>
+              <strong>从本机系统 Keyring 只读导入到独立保险库</strong>
+            </div>
+            <p class="field-hint">
+              读取本机已登录的 <code>google-colab-cli</code> 系统钥匙串令牌并复制到独立的 JSON 文件保险库中，不会修改或删除原有系统 Keyring。无头 Linux 服务器通常无 Keyring 后端，请优先使用「浏览器 OAuth 一键授权」或「上传凭证 JSON」。
+            </p>
+            <div class="form-grid-2">
+              <div class="form-field">
+                <label class="field-label" for="keyringAccNameInput">账号标签（可选）</label>
+                <input type="text" class="input" id="keyringAccNameInput" placeholder="留空自动识别邮箱" />
+              </div>
+              <div class="form-field">
+                <label class="field-label" for="keyringProxyInput">专属代理 URL（可选）</label>
+                <input type="url" class="input mono" id="keyringProxyInput" placeholder="留空继承全局代理" />
+              </div>
+            </div>
+            <div class="oauth-action-row">
+              <button type="button" class="btn btn-primary" id="btnImportKeyringAccount">一键导入 Keyring 凭证</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-foot">
+        <span class="field-hint">支持同时管理多个 Google 账号并在多 GPU 节点间隔离运行</span>
+        <div class="modal-foot-btns">
+          <button type="button" class="btn btn-ghost" data-close-modal>关闭</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- MODAL 4: ADOPT ORPHAN SESSION                                          -->
+  <!-- ====================================================================== -->
+  <div class="modal-backdrop" id="adoptModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="adoptModalTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="adoptModalTitle">接管云端游离会话</h2>
+          <p class="modal-sub">将 Google 服务器上正在运行的 GPU 实例纳入 Colab2API 本地节点与闲置保护管理。</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="info-note mono" id="adoptSessionSummary">--</div>
+        <div class="form-field">
+          <label class="field-label" for="adoptNodeName">纳管节点名称</label>
+          <input type="text" class="input" id="adoptNodeName" />
+        </div>
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label class="field-label" for="adoptRecipe">归属模型配方</label>
+            <select class="input" id="adoptRecipe">
+              <option value="minimax-h3">MiniMax-H3</option>
+              <option value="qwen-image-2.1">Qwen-Image-2.1</option>
+              <option value="flux-2">FLUX.2</option>
+              <option value="vllm-openai">vLLM OpenAI</option>
+              <option value="comfyui-base">ComfyUI 基础环境</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="adoptAutoIdle">闲置自动停机</label>
+            <select class="input" id="adoptAutoIdle">
+              <option value="30" selected>30 分钟</option>
+              <option value="60">60 分钟</option>
+              <option value="0">关闭</option>
+            </select>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <div></div>
+        <div class="modal-foot-btns">
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+          <button type="button" class="btn btn-primary" id="btnConfirmAdopt">确认接管</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- MODAL 5: CREATE API KEY                                                -->
+  <!-- ====================================================================== -->
+  <div class="modal-backdrop" id="keyModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="keyModalTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="keyModalTitle">创建 API 令牌</h2>
+          <p class="modal-sub">创建后将生成 <code>sk-colab2api-...</code> 密钥，可用于 OpenAI SDK、New API 或 Cherry Studio。</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-field">
+          <label class="field-label" for="keyNameInput">令牌名称</label>
+          <input type="text" class="input" id="keyNameInput" placeholder="例如 Cherry Studio 专用" />
+        </div>
+        <div class="form-field">
+          <label class="field-label" for="keyQuotaInput">调用次数配额上限（0 表示不限）</label>
+          <input type="number" class="input mono" id="keyQuotaInput" value="0" min="0" />
+        </div>
+        <div class="form-field">
+          <label class="field-label" for="keyModelsInput">允许调用的模型（填 <code>*</code> 允许全部，或逗号分隔模型 ID）</label>
+          <input type="text" class="input mono" id="keyModelsInput" value="*" />
+        </div>
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label class="field-label" for="keyRpmInput">RPM 速率限制（0 不限）</label>
+            <input type="number" class="input mono" id="keyRpmInput" value="0" min="0" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="keyConcurrencyInput">最大并发槽位（0 不限）</label>
+            <input type="number" class="input mono" id="keyConcurrencyInput" value="0" min="0" />
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label class="field-label" for="keyExpiresInput">过期时间（可选，ISO / 留空永不过期）</label>
+            <input type="datetime-local" class="input mono" id="keyExpiresInput" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="keyAllowIpsInput">IP 白名单（逗号分隔 IP / CIDR，留空不限）</label>
+            <input type="text" class="input mono" id="keyAllowIpsInput" placeholder="例如 10.0.0.0/8, 203.0.113.5" />
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <div></div>
+        <div class="modal-foot-btns">
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+          <button type="button" class="btn btn-primary" id="btnConfirmKey">创建令牌</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- MODAL 7: EDIT NODE MODAL                                               -->
+  <!-- ====================================================================== -->
+  <div class="modal-backdrop" id="editNodeModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="editNodeTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="editNodeTitle">编辑算力节点配置</h2>
+          <p class="modal-sub">调整路由优先级、权重、并发上限、自动停机时间、标签或上游访问地址。</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="editNodeId" value="" />
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label class="field-label" for="editNodeName">节点名称</label>
+            <input type="text" class="input" id="editNodeName" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="editNodeGroupId">路由分组 (<code>group_id</code>)</label>
+            <input type="text" class="input mono" id="editNodeGroupId" value="default" />
+          </div>
+        </div>
+        <div class="form-field">
+          <label class="field-label" for="editNodeUrl">上游服务地址 (URL)</label>
+          <input type="url" class="input mono" id="editNodeUrl" placeholder="https://xxxx.trycloudflare.com" />
+        </div>
+        <div class="form-grid-3">
+          <div class="form-field">
+            <label class="field-label" for="editNodePriority">优先级 (Priority)</label>
+            <input type="number" class="input mono" id="editNodePriority" value="10" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="editNodeWeight">权重 (Weight)</label>
+            <input type="number" class="input mono" id="editNodeWeight" value="100" min="1" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="editNodeConcurrency">最大并发</label>
+            <input type="number" class="input mono" id="editNodeConcurrency" value="1" min="1" />
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label class="field-label" for="editNodeAutoIdle">闲置自动停机（分钟，0 关闭）</label>
+            <input type="number" class="input mono" id="editNodeAutoIdle" value="30" min="0" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="editNodeTags">节点标签（逗号分隔）</label>
+            <input type="text" class="input mono" id="editNodeTags" placeholder="例如 prod, high-vram, cn" />
+          </div>
+        </div>
+        <div class="wizard-toggle-row">
+          <div class="wizard-toggle-info">
+            <div class="wizard-toggle-title">按需自动唤醒 (<code>wake_on_demand</code>)</div>
+            <div class="field-hint">无在线节点时允许网关自动唤醒该已停机的 Colab 节点。</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="editNodeWakeOnDemand" />
+            <span class="switch-track"></span>
+            <span class="switch-label" id="editNodeWakeLabel">关闭</span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <div></div>
+        <div class="modal-foot-btns">
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+          <button type="button" class="btn btn-primary" id="btnConfirmEditNode">保存节点配置</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- MODAL 8: SSH FALLBACK TUNNEL INFO MODAL                                -->
+  <!-- ====================================================================== -->
+  <div class="modal-backdrop" id="sshInfoModal">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="sshModalTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="sshModalTitle">SSH 备用隧道与 Colab 代理信息</h2>
+          <p class="modal-sub" id="sshNodeMeta">使用 Ed25519 密钥与 Colab WebSocket 桥接建立 <code>ssh -N -L</code> 备用端口转发。</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="ssh-telemetry-grid" id="sshTelemetryGrid">
+          <div class="ssh-stat-card">
+            <span class="acc-metric-label">Proxy JWT 剩余有效期</span>
+            <span class="mono ssh-stat-val" id="sshProxyTtl">--</span>
+          </div>
+          <div class="ssh-stat-card">
+            <span class="acc-metric-label">密钥类型（拒绝 RSA）</span>
+            <span class="mono ssh-stat-val" id="sshKeyType">ssh-ed25519</span>
+          </div>
+          <div class="ssh-stat-card">
+            <span class="acc-metric-label">端口映射</span>
+            <span class="mono ssh-stat-val" id="sshPortMap">127.0.0.1:18188 → :8188</span>
+          </div>
+        </div>
+
+        <div class="form-field">
+          <div class="field-row-head">
+            <span class="field-label">一键端口转发命令 (<code>ssh -N -L</code>)</span>
+            <button type="button" class="btn btn-xs btn-secondary" id="btnCopySshCmd">复制命令</button>
+          </div>
+          <pre class="ssh-code-box mono" id="sshCmdBox">加载中…</pre>
+        </div>
+
+        <div class="form-field">
+          <div class="field-row-head">
+            <span class="field-label"><code>~/.ssh/config</code> 配置片段</span>
+            <button type="button" class="btn btn-xs btn-secondary" id="btnCopySshConfig">复制配置</button>
+          </div>
+          <pre class="ssh-code-box mono" id="sshConfigBox">--</pre>
+        </div>
+
+        <div class="info-note" id="sshNotesBox">Colab 运行时代理 JWT 每约 1 小时自动续期；如 Cloudflare Tunnel 波动，可直接通过上述 SSH 隧道转发至本机。</div>
+      </div>
+      <div class="modal-foot">
+        <a class="btn btn-sm btn-secondary hidden" id="btnSshOpenColab" href="#" target="_blank" rel="noopener">在 Colab 浏览器打开 ↗</a>
+        <div class="modal-foot-btns">
+          <button type="button" class="btn btn-primary" data-close-modal>关闭</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- MODAL 9: EDIT API KEY MODAL                                            -->
+  <!-- ====================================================================== -->
+  <div class="modal-backdrop" id="editKeyModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="editKeyModalTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="editKeyModalTitle">编辑 API 令牌治理策略</h2>
+          <p class="modal-sub">配置模型权限、调用配额、RPM 限速、并发槽位、过期时间与 IP 白名单。</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="editKeyId" value="" />
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label class="field-label" for="editKeyName">令牌名称</label>
+            <input type="text" class="input" id="editKeyName" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="editKeyGroupId">绑定分组 (<code>group_id</code>)</label>
+            <input type="text" class="input mono" id="editKeyGroupId" value="default" />
+          </div>
+        </div>
+        <div class="form-field">
+          <label class="field-label" for="editKeyModels">允许调用的模型（填 <code>*</code> 允许全部，或逗号分隔）</label>
+          <input type="text" class="input mono" id="editKeyModels" />
+        </div>
+        <div class="form-grid-3">
+          <div class="form-field">
+            <label class="field-label" for="editKeyQuota">调用配额（0 不限）</label>
+            <input type="number" class="input mono" id="editKeyQuota" value="0" min="0" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="editKeyRpm">RPM 限速（0 不限）</label>
+            <input type="number" class="input mono" id="editKeyRpm" value="0" min="0" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="editKeyConcurrency">并发上限（0 不限）</label>
+            <input type="number" class="input mono" id="editKeyConcurrency" value="0" min="0" />
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label class="field-label" for="editKeyExpiresAt">过期时间（留空永不过期）</label>
+            <input type="datetime-local" class="input mono" id="editKeyExpiresAt" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="editKeyAllowIps">IP 白名单（逗号分隔 IP / CIDR）</label>
+            <input type="text" class="input mono" id="editKeyAllowIps" placeholder="例如 10.0.0.0/8, 192.168.1.5" />
+          </div>
+        </div>
+        <div class="form-field">
+          <label class="field-label" for="editKeyNotes">备注</label>
+          <input type="text" class="input" id="editKeyNotes" placeholder="用途说明或归属团队" />
+        </div>
+      </div>
+      <div class="modal-foot">
+        <div></div>
+        <div class="modal-foot-btns">
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+          <button type="button" class="btn btn-primary" id="btnConfirmEditKey">保存策略</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- MODAL 10: MODEL MAPPING CREATE / EDIT                                  -->
+  <!-- ====================================================================== -->
+  <div class="modal-backdrop" id="mappingModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="mappingModalTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="mappingModalTitle">新增模型映射 / 重定向规则</h2>
+          <p class="modal-sub">将客户端请求的别名（如 <code>dall-e-3</code>、<code>sora-2</code> 或 <code>gpt-image-*</code>）无缝路由到池内实际模型。</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="mappingEditId" value="" />
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label class="field-label" for="mappingAliasInput">请求模型别名 / 匹配式</label>
+            <input type="text" class="input mono" id="mappingAliasInput" placeholder="例如 dall-e-3 或 gpt-image-*" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="mappingTargetInput">目标模型 ID</label>
+            <input type="text" class="input mono" id="mappingTargetInput" list="mappingTargetSuggestions" placeholder="例如 qwen-image-2.1-turbo" />
+            <datalist id="mappingTargetSuggestions">
+              <option value="qwen-image-2.1-turbo"></option>
+              <option value="qwen-image-2.1"></option>
+              <option value="qwen-image-edit-2.1"></option>
+              <option value="flux-2"></option>
+              <option value="flux-2-schnell"></option>
+              <option value="vllm-openai"></option>
+              <option value="minimax-h3"></option>
+              <option value="minimax-h3-bf16"></option>
+              <option value="minimax-h3-int8"></option>
+              <option value="minimax-h3-turbo"></option>
+            </datalist>
+          </div>
+        </div>
+        <div class="form-grid-3">
+          <div class="form-field">
+            <label class="field-label" for="mappingMatchType">匹配方式</label>
+            <select class="input" id="mappingMatchType">
+              <option value="exact">精确匹配 (exact)</option>
+              <option value="prefix">前缀匹配 (prefix)</option>
+              <option value="wildcard">通配符 (wildcard)</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="mappingPriorityInput">优先级（越大越先）</label>
+            <input type="number" class="input mono" id="mappingPriorityInput" value="10" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="mappingNodeSelect">限定节点（可选）</label>
+            <select class="input" id="mappingNodeSelect"></select>
+          </div>
+        </div>
+        <div class="form-field">
+          <label class="field-label" for="mappingNotesInput">备注说明</label>
+          <input type="text" class="input" id="mappingNotesInput" placeholder="例如 兼容 Cherry Studio 默认画图模型名" />
+        </div>
+        <div class="wizard-toggle-row">
+          <div class="wizard-toggle-info">
+            <div class="wizard-toggle-title">启用该映射规则</div>
+            <div class="field-hint">启用后同步出现在 <code>/v1/models</code> 与 <code>/v1beta/models</code>。</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="mappingEnabledInput" checked />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <div></div>
+        <div class="modal-foot-btns">
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+          <button type="button" class="btn btn-primary" id="btnConfirmMapping">保存映射规则</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- MODAL 11: CHANNEL GROUP CREATE / EDIT                                  -->
+  <!-- ====================================================================== -->
+  <div class="modal-backdrop" id="groupModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="groupModalTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="groupModalTitle">创建渠道分组</h2>
+          <p class="modal-sub">按业务线或 GPU 档位划分算力池，并独立配置分组级路由策略与并发上限。</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="groupEditId" value="" />
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label class="field-label" for="groupNameInput">分组名称</label>
+            <input type="text" class="input mono" id="groupNameInput" placeholder="例如 vip-video 或 image-pool" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="groupStrategySelect">分组路由策略</label>
+            <select class="input" id="groupStrategySelect">
+              <option value="least-busy">least-busy（最小负载）</option>
+              <option value="round-robin">round-robin（轮询）</option>
+              <option value="weighted-priority">weighted-priority（优先级加权）</option>
+              <option value="fill-first">fill-first（紧凑装箱省 CU）</option>
+              <option value="sticky-session">sticky-session（会话粘性）</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label class="field-label" for="groupConcurrencyInput">分组并发上限（0 不限）</label>
+            <input type="number" class="input mono" id="groupConcurrencyInput" value="0" min="0" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="groupPriorityInput">优先级</label>
+            <input type="number" class="input mono" id="groupPriorityInput" value="10" />
+          </div>
+        </div>
+        <div class="form-field">
+          <label class="field-label" for="groupDescInput">分组描述</label>
+          <input type="text" class="input" id="groupDescInput" placeholder="用途与绑定说明" />
+        </div>
+      </div>
+      <div class="modal-foot">
+        <div></div>
+        <div class="modal-foot-btns">
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+          <button type="button" class="btn btn-primary" id="btnConfirmGroup">保存分组</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- MODAL 12: BATCH TASK SUBMIT MODAL                                      -->
+  <!-- ====================================================================== -->
+  <div class="modal-backdrop" id="batchTaskModal">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="batchModalTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="batchModalTitle">批量提交生成任务 (Batch Submit)</h2>
+          <p class="modal-sub">每行输入一条提示词，后端异步队列按池并发调度执行并支持自动失败重试。</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="seg-tabs-2" id="batchTypeTabs">
+          <button type="button" class="seg-tab active" data-batch-type="image">批量生图 (Image Batch)</button>
+          <button type="button" class="seg-tab" data-batch-type="video">批量音视频 (Video Batch)</button>
+        </div>
+
+        <div class="form-grid-3">
+          <div class="form-field">
+            <label class="field-label" for="batchModelSelect">目标模型 / 别名</label>
+            <select class="input mono" id="batchModelSelect"></select>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="batchPriorityInput">队列优先级</label>
+            <input type="number" class="input mono" id="batchPriorityInput" value="10" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="batchMaxRetriesInput">失败最大自动重试</label>
+            <input type="number" class="input mono" id="batchMaxRetriesInput" value="2" min="0" max="5" />
+          </div>
+        </div>
+
+        <div class="form-grid-2" id="batchImageFields">
+          <div class="form-field">
+            <label class="field-label" for="batchImageSize">图像分辨率</label>
+            <select class="input mono" id="batchImageSize">
+              <option value="1024x1024" selected>1024x1024 (1:1)</option>
+              <option value="1344x768">1344x768 (16:9)</option>
+              <option value="768x1344">768x1344 (9:16)</option>
+              <option value="2048x2048">2048x2048 (2K)</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="batchImageSteps">推理步数</label>
+            <input type="number" class="input mono" id="batchImageSteps" value="8" min="1" max="80" />
+          </div>
+        </div>
+
+        <div class="form-grid-2 hidden" id="batchVideoFields">
+          <div class="form-field">
+            <label class="field-label" for="batchVideoResolution">视频画幅</label>
+            <select class="input mono" id="batchVideoResolution">
+              <option value="1344x768" selected>1344x768 (16:9 768p)</option>
+              <option value="864x480">864x480 (16:9 预览)</option>
+              <option value="768x1344">768x1344 (9:16 竖屏)</option>
+              <option value="768x768">768x768 (1:1 方形)</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="batchVideoDuration">时长（秒）</label>
+            <input type="number" class="input mono" id="batchVideoDuration" value="5" min="2" max="12" step="0.5" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="batchVideoPrecision">精度</label>
+            <select class="input mono" id="batchVideoPrecision">
+              <option value="bf16" selected>bf16 (高画质)</option>
+              <option value="int8">int8 (极速)</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="batchVideoSpeed">步数档位</label>
+            <select class="input mono" id="batchVideoSpeed">
+              <option value="turbo_4">turbo_4 (4步)</option>
+              <option value="turbo_8" selected>turbo_8 (8步推荐)</option>
+              <option value="native_20">native_20 (20步原生)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-field">
+          <div class="field-row-head">
+            <label class="field-label" for="batchPromptsInput">批量提示词列表（每行一条）</label>
+            <span class="field-hint mono" id="batchPromptCountHint">已识别 0 条提示词（每行一条）</span>
+          </div>
+          <textarea class="textarea" id="batchPromptsInput" rows="6" placeholder="第一行：极简工业风机械键盘棚拍特写&#10;第二行：清晨薄雾中的日式庭院茶室&#10;第三行：雨夜霓虹街景电影胶片质感"></textarea>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span class="field-hint">所有任务持久化保存在 SQLite <code>tasks</code> 表中</span>
+        <div class="modal-foot-btns">
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+          <button type="button" class="btn btn-primary" id="btnConfirmBatchSubmit">确认批量提交</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- MODAL 13: WEBHOOK CREATE / EDIT                                        -->
+  <!-- ====================================================================== -->
+  <div class="modal-backdrop" id="webhookModal">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="webhookModalTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="webhookModalTitle">添加告警通知渠道 (Webhook)</h2>
+          <p class="modal-sub">配置飞书、Slack、Discord 或自定义 JSON Webhook，订阅关键运维与计费保护事件。</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="webhookEditId" value="" />
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label class="field-label" for="webhookNameInput">渠道名称</label>
+            <input type="text" class="input" id="webhookNameInput" placeholder="例如 运维飞书值班群" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="webhookProviderSelect">推送平台类型</label>
+            <select class="input" id="webhookProviderSelect">
+              <option value="feishu">飞书 Feishu 机器人</option>
+              <option value="slack">Slack Incoming Webhook</option>
+              <option value="discord">Discord Webhook</option>
+              <option value="generic">通用 Generic JSON</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-field">
+          <label class="field-label" for="webhookUrlInput">Webhook URL</label>
+          <input type="url" class="input mono" id="webhookUrlInput" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+        </div>
+        <div class="form-field">
+          <label class="field-label" for="webhookSecretInput">签名密钥 Secret（可选）</label>
+          <input type="password" class="input mono" id="webhookSecretInput" placeholder="留空表示不启用 HMAC 签名" autocomplete="off" />
+          <span class="field-hint" id="webhookSecretHint">可选：用于计算 HMAC-SHA256 签名</span>
+        </div>
+        <div class="form-field">
+          <div class="field-row-head">
+            <span class="field-label">订阅告警事件</span>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="btn btn-xs btn-ghost" id="btnWebhookSelectAlertEvents">仅核心告警</button>
+              <button type="button" class="btn btn-xs btn-ghost" id="btnWebhookSelectAllEvents">全选</button>
+            </div>
+          </div>
+          <div class="wh-events-grid" id="webhookEventsGrid"></div>
+        </div>
+        <div class="wizard-toggle-row">
+          <div class="wizard-toggle-info">
+            <div class="wizard-toggle-title">启用该通知渠道</div>
+            <div class="field-hint">关闭后将暂停事件推送，但仍可点击「发送测试通知」手动验证。</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="webhookEnabledInput" checked />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <div></div>
+        <div class="modal-foot-btns">
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+          <button type="button" class="btn btn-primary" id="btnConfirmWebhook">保存通知渠道</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- MODAL 6: EMERGENCY STOP ALL CONFIRMATION                               -->
+  <!-- ====================================================================== -->
+  <div class="modal-backdrop" id="stopAllModal">
+    <div class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="stopAllTitle">
+      <div class="modal-head">
+        <h2 id="stopAllTitle" class="text-danger">确认紧急全停（Stop All）？</h2>
+        <button type="button" class="btn-icon" data-close-modal aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="confirm-text">此操作将立即释放全部由 Colab2API 托管的 Google Colab GPU 虚拟机，并中止进行中的远程部署任务，立刻停止所有 Compute Units (CU) 计费。</p>
+        <div class="info-note" id="stopAllSummary">本地 <code>outputs/</code> 中已生成的成片与图片不受影响。</div>
+      </div>
+      <div class="modal-foot">
+        <div></div>
+        <div class="modal-foot-btns">
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+          <button type="button" class="btn btn-danger" id="btnConfirmStopAll">确认全部停机释放</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- SLIDE-OVER AUDIT LOG PAYLOAD INSPECTOR & REPLAY DRAWER                 -->
+  <!-- ====================================================================== -->
+  <div class="drawer-backdrop" id="logInspectorBackdrop"></div>
+  <aside class="log-drawer inspector-drawer" id="logInspectorDrawer" aria-label="审计日志检查器">
+    <div class="drawer-head">
+      <div class="drawer-head-info">
+        <div class="drawer-title-row">
+          <h3 id="inspectorTitle">审计日志检查器</h3>
+          <span class="status-pill pill-idle" id="inspectorStatusPill">HTTP --</span>
+        </div>
+        <div class="drawer-sub mono" id="inspectorMetaLine">--</div>
+      </div>
+      <div class="drawer-head-actions">
+        <button type="button" class="btn btn-sm btn-primary" id="btnInspectorReplay">一键重放 (Replay)</button>
+        <button type="button" class="btn btn-sm btn-ghost-dark" id="btnInspectorClose">关闭</button>
+      </div>
+    </div>
+
+    <div class="inspector-scroll">
+      <div class="insp-summary-grid" id="inspectorSummaryGrid"></div>
+
+      <div class="inline-error hidden" id="inspectorErrorBox" style="margin:0;"></div>
+
+      <div class="insp-section hidden" id="inspectorReplayResult">
+        <div class="insp-section-head">
+          <span class="insp-label mono">REPLAY RESULT · 实时重放结果</span>
+          <span class="status-pill pill-online" id="inspectorReplayStatus">--</span>
+        </div>
+        <pre class="insp-code-block mono" id="inspectorReplayBody"></pre>
+      </div>
+
+      <div class="insp-section">
+        <div class="insp-section-head">
+          <span class="insp-label mono">REQUEST PAYLOAD（已自动脱敏密钥）</span>
+          <button type="button" class="btn btn-xs btn-ghost-dark" id="btnInspectorCopyReq">复制 JSON</button>
+        </div>
+        <pre class="insp-code-block mono" id="inspectorReqBody">(无记录)</pre>
+      </div>
+
+      <div class="insp-section">
+        <div class="insp-section-head">
+          <span class="insp-label mono">RESPONSE SUMMARY</span>
+        </div>
+        <pre class="insp-code-block mono" id="inspectorRespBody">(无记录)</pre>
+      </div>
+
+      <div class="insp-section">
+        <div class="insp-section-head">
+          <span class="insp-label mono">COPYABLE CURL</span>
+          <button type="button" class="btn btn-xs btn-secondary" id="btnInspectorCopyCurl">复制 cURL</button>
+        </div>
+        <pre class="insp-code-block mono" id="inspectorCurlBox">--</pre>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ====================================================================== -->
+  <!-- MODAL 14: CREATE / EDIT CUSTOM RECIPE                                  -->
+  <!-- ====================================================================== -->
+  <div class="modal-backdrop" id="recipeEditorModal">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="recipeModalTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="recipeModalTitle">新建自定义模型配方</h2>
+          <p class="modal-sub">定义自定义 Git / HuggingFace 部署脚本、服务端口与对外暴露的 <code>/v1/*</code> 模型列表。</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="recipeEditMode" value="create" />
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label class="field-label" for="recipeIdInput">配方 ID（slug，留空自动生成）</label>
+            <input type="text" class="input mono" id="recipeIdInput" placeholder="例如 sdxl-custom-turbo" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="recipeNameInput">配方显示名称</label>
+            <input type="text" class="input" id="recipeNameInput" placeholder="例如 SDXL 自定义精绘工坊" />
+          </div>
+        </div>
+        <div class="form-field">
+          <label class="field-label" for="recipeShortDescInput">简介描述</label>
+          <input type="text" class="input" id="recipeShortDescInput" placeholder="简述依赖环境、模型特点与适用场景" />
+        </div>
+        <div class="form-grid-3">
+          <div class="form-field">
+            <label class="field-label" for="recipeCategorySelect">分类 Category</label>
+            <select class="input" id="recipeCategorySelect">
+              <option value="image">图像 (image)</option>
+              <option value="video">音视频 (video)</option>
+              <option value="llm">大模型 (llm)</option>
+              <option value="general">通用 (general)</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="recipeBackendSelect">后端协议类型</label>
+            <select class="input mono" id="recipeBackendSelect">
+              <option value="comfyui">comfyui (ComfyUI API)</option>
+              <option value="qwen_http">qwen_http (Diffusers HTTP)</option>
+              <option value="openai_http">openai_http (vLLM OpenAI SSE)</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="recipeGpuSelect">推荐 GPU</label>
+            <select class="input mono" id="recipeGpuSelect">
+              <option value="L4">L4 (24GB)</option>
+              <option value="G4">G4 (96GB)</option>
+              <option value="A100">A100 (80GB)</option>
+              <option value="H100">H100 (80GB)</option>
+              <option value="T4">T4 (16GB)</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-grid-3">
+          <div class="form-field">
+            <label class="field-label" for="recipePortInput">默认端口</label>
+            <input type="number" class="input mono" id="recipePortInput" value="8188" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="recipeMinVramInput">最低显存 (GB)</label>
+            <input type="number" class="input mono" id="recipeMinVramInput" value="16" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="recipeModelsInput">暴露模型 ID（逗号分隔）</label>
+            <input type="text" class="input mono" id="recipeModelsInput" placeholder="my-model-v1, my-model-fast" />
+          </div>
+        </div>
+        <div class="form-field">
+          <label class="field-label" for="recipeDefaultConfigInput">默认配置 JSON (<code>default_config</code>)</label>
+          <textarea class="textarea mono" id="recipeDefaultConfigInput" rows="2" placeholder='{"hf_model_id": "Qwen/Qwen2.5-7B-Instruct"}'>{}</textarea>
+        </div>
+        <div class="form-field">
+          <label class="field-label" for="recipeSetupScriptInput">环境安装脚本 (<code>setup_script</code>，可选)</label>
+          <textarea class="textarea mono" id="recipeSetupScriptInput" rows="3" placeholder="# Python 远程执行脚本（留空继承引擎默认安装）"></textarea>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label class="field-label" for="recipeDownloadScriptInput">权重拉取脚本 (<code>download_script</code>，可选)</label>
+            <textarea class="textarea mono" id="recipeDownloadScriptInput" rows="3" placeholder="# 下载权重到 /content/..."></textarea>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="recipeStartScriptInput">服务启动脚本 (<code>start_script</code>，可选)</label>
+            <textarea class="textarea mono" id="recipeStartScriptInput" rows="3" placeholder="# 启动服务与 cloudflared 隧道"></textarea>
+          </div>
+        </div>
+        <div class="wizard-toggle-row">
+          <div class="wizard-toggle-info">
+            <div class="wizard-toggle-title">启用该自定义配方</div>
+            <div class="field-hint">启用后立即在部署向导与 <code>/v1/models</code> 目录中可见。</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="recipeEnabledInput" checked />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <div></div>
+        <div class="modal-foot-btns">
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+          <button type="button" class="btn btn-primary" id="btnConfirmRecipeSave">保存配方</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- MODAL 15: COMFYUI WORKFLOW API JSON AUTO-IMPORTER                      -->
+  <!-- ====================================================================== -->
+  <div class="modal-backdrop" id="comfyImporterModal">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="comfyImporterTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="comfyImporterTitle">导入 ComfyUI Workflow API JSON</h2>
+          <p class="modal-sub">自动扫描 <code>CLIPTextEncode</code> / <code>KSampler</code> / <code>EmptyLatentImage</code> / <code>LoadImage</code> / <code>SaveImage</code> 节点，绑定参数并发布为标准 <code>/v1/*</code> 模型。</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label class="field-label" for="comfyJsonFileInput">上传 ComfyUI API 格式 <code>.json</code></label>
+            <input type="file" class="input input-file" id="comfyJsonFileInput" accept=".json,application/json" />
+          </div>
+          <div class="form-field" style="justify-content:flex-end;">
+            <div class="toolbar-actions" style="justify-content:flex-end;">
+              <button type="button" class="btn btn-sm btn-ghost" id="btnLoadSampleComfyJson">加载示例工作流</button>
+              <button type="button" class="btn btn-sm btn-secondary" id="btnScanComfyJson">自动扫描节点参数</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-field">
+          <label class="field-label" for="comfyJsonTextarea">Workflow API JSON 内容（在 ComfyUI 中使用 Save API Format 导出）</label>
+          <textarea class="textarea mono" id="comfyJsonTextarea" rows="6" placeholder='{"3": {"class_type": "KSampler", "inputs": {...}}, "6": {"class_type": "CLIPTextEncode", ...}}'></textarea>
+        </div>
+
+        <div class="form-field">
+          <span class="field-label">自动识别参数绑定（支持手动微调节点 ID 与输入字段名）</span>
+          <div id="comfyBindingsBox"></div>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label class="field-label" for="comfyRecipeIdInput">配方 ID</label>
+            <input type="text" class="input mono" id="comfyRecipeIdInput" placeholder="例如 comfy-flux-portrait" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="comfyRecipeNameInput">配方名称</label>
+            <input type="text" class="input" id="comfyRecipeNameInput" placeholder="例如 人像写实 ComfyUI 工作流" />
+          </div>
+        </div>
+
+        <div class="form-grid-3">
+          <div class="form-field">
+            <label class="field-label" for="comfyModelsInput">注册模型 ID（逗号分隔）</label>
+            <input type="text" class="input mono" id="comfyModelsInput" placeholder="comfy-flux-portrait" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="comfyCategorySelect">输出类型</label>
+            <select class="input" id="comfyCategorySelect">
+              <option value="image">图像 (image → /v1/images/*)</option>
+              <option value="video">视频 (video → /v1/videos/*)</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="comfyGpuSelect">推荐 GPU</label>
+            <select class="input mono" id="comfyGpuSelect">
+              <option value="L4">L4 (24GB)</option>
+              <option value="G4">G4 (96GB)</option>
+              <option value="A100">A100 (80GB)</option>
+              <option value="T4">T4 (16GB)</option>
+            </select>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span class="field-hint">保存后可直接挂载到任意 ComfyUI 节点并通过 OpenAI SDK 调用</span>
+        <div class="modal-foot-btns">
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+          <button type="button" class="btn btn-primary" id="btnSaveComfyRecipe" disabled>保存为可调用配方</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- FULL-SCREEN ADMIN LOGIN OVERLAY (SHOWN ON 401 admin_auth_required)     -->
+  <!-- ====================================================================== -->
+  <div class="admin-login-overlay" id="adminLoginOverlay" role="dialog" aria-modal="true" aria-labelledby="adminLoginTitle">
+    <div class="admin-login-card">
+      <div class="admin-login-brand">
+        <div class="brand-badge">C2A</div>
+        <div>
+          <h2 id="adminLoginTitle">Colab2API Admin Login</h2>
+          <p class="modal-sub">管理员安全锁已启用 · 验证后签发 HttpOnly 会话凭证</p>
+        </div>
+      </div>
+      <div class="form-field">
+        <label class="field-label" for="adminLoginPasswordInput">管理员密码</label>
+        <input type="password" class="input" id="adminLoginPasswordInput" placeholder="请输入控制台管理员密码" autocomplete="current-password" />
+      </div>
+      <div class="inline-error hidden" id="adminLoginError" style="margin-top:0;"></div>
+      <button type="button" class="btn btn-primary btn-lg btn-block" id="btnAdminLoginSubmit">解锁控制台</button>
+      <div class="field-hint mono" style="text-align:center;">
+        Headless Linux 脚本也可使用请求头 <code>X-Admin-Token</code>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <script type="module" src="/web/app.js"></script>
+</body>
+</html>

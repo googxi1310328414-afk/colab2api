@@ -1,0 +1,28 @@
+services:
+  colab2api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: colab2api:latest
+    container_name: colab2api
+    restart: unless-stopped
+    ports:
+      - "${COLAB2API_PORT:-7860}:7860"
+    environment:
+      COLAB2API_HOST: "0.0.0.0"
+      COLAB2API_PORT: "7860"
+      COLAB2API_ENV: "${COLAB2API_ENV:-production}"
+      COLAB2API_ADMIN_PASSWORD: "${COLAB2API_ADMIN_PASSWORD:-}"
+      COLAB2API_ALLOWED_ORIGINS: "${COLAB2API_ALLOWED_ORIGINS:-}"
+      COLAB2API_PUBLIC_BASE_URL: "${COLAB2API_PUBLIC_BASE_URL:-}"
+      COLAB2API_PROXY_URL: "${COLAB2API_PROXY_URL:-}"
+      NO_PROXY: "127.0.0.1,localhost"
+    volumes:
+      - ./data:/app/data
+      - ./outputs:/app/outputs
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:7860/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

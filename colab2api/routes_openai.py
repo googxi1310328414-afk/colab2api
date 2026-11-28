@@ -23,6 +23,7 @@ from colab2api.comfy_client import (
     make_httpx_client,
     monitor_comfy_job,
     parse_size,
+    resolve_node_http_proxy,
     submit_comfy_prompt,
     upload_image_to_comfy,
 )
@@ -579,7 +580,7 @@ async def _execute_custom_comfyui_images(
                     raw,
                     ctype,
                     auth_token=auth_token,
-                    proxy_override=node.proxy_url,
+                    proxy_override=resolve_node_http_proxy(node, get_db()),
                     extra_config=node.extra_config,
                 )
                 bind_params["input_image" if idx == 0 else f"input_image_{idx + 1}"] = uploaded_name
@@ -596,7 +597,7 @@ async def _execute_custom_comfyui_images(
             graph,
             client_id,
             auth_token=auth_token,
-            proxy_override=node.proxy_url,
+            proxy_override=resolve_node_http_proxy(node, get_db()),
             extra_config=node.extra_config,
         )
         mon = await monitor_comfy_job(
@@ -607,7 +608,7 @@ async def _execute_custom_comfyui_images(
             total_steps=resolved_steps,
             started_at=time.time(),
             auth_token=auth_token,
-            proxy_override=node.proxy_url,
+            proxy_override=resolve_node_http_proxy(node, get_db()),
             extra_config=node.extra_config,
             poll_interval=0.25,
         )
@@ -808,7 +809,7 @@ async def _start_custom_comfyui_video_job(
                             raw,
                             ct,
                             auth_token=auth_token,
-                            proxy_override=cand.proxy_url,
+                            proxy_override=resolve_node_http_proxy(cand, get_db()),
                             extra_config=cand.extra_config,
                         )
                     if last_frame:
@@ -819,7 +820,7 @@ async def _start_custom_comfyui_video_job(
                             raw,
                             ct,
                             auth_token=auth_token,
-                            proxy_override=cand.proxy_url,
+                            proxy_override=resolve_node_http_proxy(cand, get_db()),
                             extra_config=cand.extra_config,
                         )
                     graph, eff_steps = recipe_studio.apply_workflow_bindings(
@@ -833,7 +834,7 @@ async def _start_custom_comfyui_video_job(
                         graph,
                         client_id,
                         auth_token=auth_token,
-                        proxy_override=cand.proxy_url,
+                        proxy_override=resolve_node_http_proxy(cand, get_db()),
                         extra_config=cand.extra_config,
                     )
                     active_node = cand
@@ -858,7 +859,7 @@ async def _start_custom_comfyui_video_job(
                 total_steps=eff_steps,
                 started_at=started_at,
                 auth_token=(active_node.extra_config or {}).get("auth_token"),
-                proxy_override=active_node.proxy_url,
+                proxy_override=resolve_node_http_proxy(active_node, get_db()),
                 extra_config=active_node.extra_config,
                 poll_interval=0.25,
             )
@@ -1861,7 +1862,7 @@ async def create_chat_completion(request: Request):
                                 cand_url,
                                 timeout=300.0,
                                 auth_token=(cand.extra_config or {}).get("auth_token"),
-                                proxy_override=cand.proxy_url,
+                                proxy_override=resolve_node_http_proxy(cand, get_db()),
                                 extra_config=cand.extra_config,
                             )
                         )
@@ -2055,7 +2056,7 @@ async def create_chat_completion(request: Request):
                         cand_url,
                         timeout=300.0,
                         auth_token=(node.extra_config or {}).get("auth_token"),
-                        proxy_override=node.proxy_url,
+                        proxy_override=resolve_node_http_proxy(node, get_db()),
                         extra_config=node.extra_config,
                     ) as client:
                         resp = await client.post(f"{cand_url}/v1/chat/completions", json=up_payload)

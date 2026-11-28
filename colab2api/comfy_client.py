@@ -61,12 +61,43 @@ def is_local_url(url: str) -> bool:
         return False
 
 
+def _is_colab_runtime_proxy_url(url: Optional[str]) -> bool:
+    """Return True if ``url`` is a Google Colab Jupyter runtime proxy host (NOT an outbound HTTP proxy)."""
+    if not url:
+        return False
+    try:
+        host = (urllib.parse.urlparse(str(url).strip()).hostname or "").strip().lower()
+        return host.endswith((".colab.dev", ".colab.googleusercontent.com", ".research.google.com"))
+    except Exception:
+        return False
+
+
+def resolve_node_http_proxy(node: Any, db: Any = None) -> Optional[str]:
+    """Return the outbound HTTP proxy URL for ``node`` (never confusing Colab's ``node.proxy_url``!)."""
+    extra = getattr(node, "extra_config", None)
+    if isinstance(extra, dict):
+        cand = str(extra.get("proxy_url") or "").strip()
+        if cand and not _is_colab_runtime_proxy_url(cand):
+            return cand
+    acc_id = getattr(node, "account_id", None)
+    if acc_id and db is not None:
+        try:
+            acc = db.get_account(acc_id)
+            if acc is not None:
+                cand = str(getattr(acc, "proxy_url", None) or "").strip()
+                if cand and not _is_colab_runtime_proxy_url(cand):
+                    return cand
+        except Exception:
+            pass
+    return None
+
+
 def get_proxy_for_url(url: str, override_proxy: Optional[str] = None) -> Optional[str]:
     """Return proxy for remote URLs (override -> settings.proxy_url -> system), bypassing loopback."""
     if is_local_url(url):
         return None
     ov = (override_proxy or "").strip()
-    if ov:
+    if ov and not _is_colab_runtime_proxy_url(ov):
         return ov
     return get_configured_proxy() or get_system_proxy()
 

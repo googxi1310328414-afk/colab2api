@@ -1352,6 +1352,27 @@ class TestColabEngineAndManager(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(deployed.colab_endpoint, live_ep)
         self.assertEqual(deployed.public_url, "https://reused-g4-node.trycloudflare.com")
 
+    def test_colab_runtime_proxy_url_never_used_as_outbound_http_proxy(self) -> None:
+        colab_rt_proxy = "https://8080-gpu-g4-s-demo.us-east5.prod.r.colab.dev"
+        node = self.db.create_node(
+            {
+                "id": "node-proxy-guard",
+                "name": "Proxy Guard Node",
+                "source": "colab",
+                "account_id": self.account.id,
+                "public_url": "https://demo-tunnel.trycloudflare.com",
+                "proxy_url": colab_rt_proxy,
+            }
+        )
+        self.assertIsNone(comfy_client.resolve_node_http_proxy(node, self.db))
+        with patch.object(comfy_client, "get_configured_proxy", return_value="http://127.0.0.1:7897"):
+            # Even if a caller mistakenly passes a *.colab.dev URL as override_proxy, it MUST be ignored!
+            eff = comfy_client.get_proxy_for_url(
+                "https://demo-tunnel.trycloudflare.com",
+                override_proxy=colab_rt_proxy,
+            )
+            self.assertEqual(eff, "http://127.0.0.1:7897")
+
 
 # ===========================================================================
 # 4. End-to-End Round 1 Admin APIs, Remote VM Ops, SSE & Security Tests

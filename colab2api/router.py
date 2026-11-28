@@ -30,6 +30,7 @@ from colab2api.comfy_client import (
     interrupt_comfy,
     monitor_comfy_job,
     parse_size,
+    resolve_node_http_proxy,
     snap_h3_frames,
     submit_comfy_prompt,
     upload_image_to_comfy,
@@ -1316,7 +1317,7 @@ class GatewayRouter:
                 negative_prompt=negative_prompt,
                 cfg_scale=cfg_scale,
                 auth_token=auth_token,
-                proxy_override=node.proxy_url,
+                proxy_override=resolve_node_http_proxy(node, self.db),
                 extra_config=node.extra_config,
             )
 
@@ -1434,7 +1435,7 @@ class GatewayRouter:
                 n=count,
                 cfg_scale=cfg_scale,
                 auth_token=auth_token,
-                proxy_override=node.proxy_url,
+                proxy_override=resolve_node_http_proxy(node, self.db),
                 extra_config=node.extra_config,
             )
 
@@ -1723,7 +1724,7 @@ class GatewayRouter:
                                 raw,
                                 ct,
                                 auth_token=auth_token,
-                                proxy_override=node.proxy_url,
+                                proxy_override=resolve_node_http_proxy(node, self.db),
                                 extra_config=node.extra_config,
                             )
                         if last_frame:
@@ -1734,7 +1735,7 @@ class GatewayRouter:
                                 raw,
                                 ct,
                                 auth_token=auth_token,
-                                proxy_override=node.proxy_url,
+                                proxy_override=resolve_node_http_proxy(node, self.db),
                                 extra_config=node.extra_config,
                             )
 
@@ -1765,7 +1766,7 @@ class GatewayRouter:
                         graph,
                         client_id,
                         auth_token=auth_token,
-                        proxy_override=node.proxy_url,
+                        proxy_override=resolve_node_http_proxy(node, self.db),
                         extra_config=node.extra_config,
                     )
                     active_node = node
@@ -1803,7 +1804,7 @@ class GatewayRouter:
                 started_at=started_at,
                 on_progress=lambda p: _apply_progress(p, force_db=False),
                 auth_token=auth_token,
-                proxy_override=active_node.proxy_url,
+                proxy_override=resolve_node_http_proxy(active_node, self.db),
                 extra_config=active_node.extra_config,
             )
 
@@ -1948,7 +1949,7 @@ class GatewayRouter:
                     interrupted_remote = await interrupt_comfy(
                         node.public_url,
                         auth_token=auth_token,
-                        proxy_override=node.proxy_url,
+                        proxy_override=resolve_node_http_proxy(node, self.db),
                         extra_config=node.extra_config,
                     )
                 except Exception:
@@ -2335,7 +2336,7 @@ class GatewayRouter:
             backend_type=node.backend_type,
             recipe_id=node.recipe_id,
             auth_token=auth_token,
-            proxy_override=node.proxy_url,
+            proxy_override=resolve_node_http_proxy(node, self.db),
             extra_config=node.extra_config,
             timeout=10.0,
         )

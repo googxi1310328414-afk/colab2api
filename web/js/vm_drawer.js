@@ -180,6 +180,19 @@ export function createWorkbenchDrawer(deps) {
       }
     }
 
+    const eBar = $("drawerErrorBar");
+    if (eBar) {
+      const isErr = (node.status === "error" || node.status === "offline") && Boolean(node.error_message);
+      if (isErr) {
+        eBar.classList.remove("hidden");
+        const eTxt = $("drawerErrorText");
+        if (eTxt) eTxt.textContent = node.error_message;
+        $("btnDrawerRetryDeploy")?.classList.toggle("hidden", node.source === "manual");
+      } else {
+        eBar.classList.add("hidden");
+      }
+    }
+
     // Show subtle guidance & disable Colab-only remote VM actions on external manual channels
     const isManual = node.source === "manual";
     $("wbTermManualNotice")?.classList.toggle("hidden", !isManual);
@@ -821,7 +834,11 @@ export function createWorkbenchDrawer(deps) {
     renderLogs();
     fetchSnapshot(true);
     connectSse(nodeId);
-    wb.metaTimer = setInterval(() => fetchSnapshot(false), 4500);
+    // SSE pushes live `status` events directly; only poll fallback snapshot when SSE is not open.
+    wb.metaTimer = setInterval(() => {
+      const sseOpen = wb.eventSource && wb.eventSource.readyState === window.EventSource.OPEN;
+      if (!sseOpen) fetchSnapshot(false);
+    }, 8000);
   }
 
   function close(hideDom = true) {
@@ -869,6 +886,28 @@ export function createWorkbenchDrawer(deps) {
         toast(`确认 Drive 授权失败：${err.message}`, "err");
       } finally {
         btn.disabled = false;
+      }
+    });
+
+    $("btnDrawerRetryDeploy")?.addEventListener("click", async () => {
+      const id = wb.nodeId;
+      if (!id) return;
+      const btn = $("btnDrawerRetryDeploy");
+      btn.disabled = true;
+      btn.textContent = "重新提交中…";
+      try {
+        await apiFetch(`/admin/api/nodes/${encodeURIComponent(id)}/deploy`, { method: "POST" });
+        wb.logEntries = [];
+        renderLogs();
+        $("drawerErrorBar")?.classList.add("hidden");
+        toast("已重新启动一键部署任务", "ok");
+        if (onNodeChanged) await onNodeChanged();
+        await fetchSnapshot(true);
+      } catch (err) {
+        toast(`重新部署失败：${err.message}`, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "重新部署";
       }
     });
 

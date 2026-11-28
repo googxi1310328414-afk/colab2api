@@ -1445,6 +1445,16 @@
       </div>
     </div>
 
+    <div class="drawer-error-bar hidden" id="drawerErrorBar">
+      <div class="drawer-error-copy">
+        <strong>部署 / 运行诊断</strong>
+        <span id="drawerErrorText"></span>
+      </div>
+      <div class="drawer-drive-actions">
+        <button type="button" class="btn btn-xs btn-primary" id="btnDrawerRetryDeploy">重新部署</button>
+      </div>
+    </div>
+
     <!-- 3-Tab Engineering Console Strip -->
     <div class="wb-tabs" id="workbenchTabs" role="tablist">
       <button type="button" class="wb-tab active" data-wb-tab="logs" role="tab" aria-selected="true">
@@ -1652,12 +1662,24 @@
             <div class="wizard-toggle-row" id="deployHighMemRow">
               <div class="wizard-toggle-info">
                 <div class="wizard-toggle-title">高内存规格 (<code>--high-mem</code>)</div>
-                <div class="field-hint" id="deployHighMemHint">仅 A100 / H100 / T4 / CPU 可选；G4 与 L4 仅提供单一高内存规格，后端自动省略此参数。</div>
+                <div class="field-hint" id="deployHighMemHint">仅 A100 / T4 / CPU 可选；G4 / L4 / H100 仅提供单一高内存规格，后端自动省略此参数。</div>
               </div>
               <label class="switch" id="deployHighMemSwitch">
                 <input type="checkbox" id="deployHighMem" />
                 <span class="switch-track"></span>
                 <span class="switch-label" id="deployHighMemLabel">不可用</span>
+              </label>
+            </div>
+
+            <div class="wizard-toggle-row" id="deployGpuFallbackRow">
+              <div class="wizard-toggle-info">
+                <div class="wizard-toggle-title">GPU 满载 (503) 自动降级备选 (<code>fallback_gpus</code>)</div>
+                <div class="field-hint" id="deployGpuFallbackHint">当首选 GPU 在 Google 机房暂时无空闲卡 (HTTP 503) 时，自动按序尝试同配方兼容的备选 GPU。</div>
+              </div>
+              <label class="switch" id="deployGpuFallbackSwitch">
+                <input type="checkbox" id="deployGpuFallback" checked />
+                <span class="switch-track"></span>
+                <span class="switch-label" id="deployGpuFallbackLabel">已开启</span>
               </label>
             </div>
           </div>

@@ -73,9 +73,18 @@ def create_app(
         except Exception:
             pass
 
+        if detect_cli:
+            try:
+                from colab2api.colab_manager import get_colab_manager
+
+                await asyncio.to_thread(get_colab_manager().ensure_default_keyring_vaulted)
+            except Exception:
+                pass
+
         gw_router = get_router()
         idle_task: Optional[asyncio.Task] = None
         proxy_refresh_task: Optional[asyncio.Task] = None
+        account_sync_task: Optional[asyncio.Task] = None
         if start_background_loops:
             # Starts health_check_loop, task_queue_loop, and periodic cu_metrics_loop
             gw_router.start_background_tasks(
@@ -90,14 +99,17 @@ def create_app(
                     idle_task = asyncio.create_task(mgr.idle_watchdog_loop())
                 if hasattr(mgr, "proxy_token_refresh_loop"):
                     proxy_refresh_task = asyncio.create_task(mgr.proxy_token_refresh_loop())
+                if hasattr(mgr, "account_sync_loop"):
+                    account_sync_task = asyncio.create_task(mgr.account_sync_loop())
             except Exception:
                 idle_task = None
                 proxy_refresh_task = None
+                account_sync_task = None
         try:
             yield
         finally:
             await gw_router.stop_background_tasks()
-            for bg_task in (idle_task, proxy_refresh_task):
+            for bg_task in (idle_task, proxy_refresh_task, account_sync_task):
                 if bg_task and not bg_task.done():
                     bg_task.cancel()
                     try:

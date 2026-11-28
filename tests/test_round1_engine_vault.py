@@ -821,7 +821,7 @@ class TestColabEngineAndManager(unittest.IsolatedAsyncioTestCase):
     def test_g4_l4_tpu_omit_high_ram_shape_while_a100_t4_honor_it(self) -> None:
         from colab_cli.client import Shape
 
-        for tier in ("G4", "L4", "V5E1", "V6E1"):
+        for tier in ("G4", "L4", "H100", "V5E1", "V6E1"):
             variant, accel, shape = resolve_colab_runtime_options(tier, high_mem=True)
             self.assertIsNone(shape, f"{tier} MUST omit Shape.HIGH_RAM")
 
@@ -839,8 +839,8 @@ class TestColabEngineAndManager(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(kwargs["shape"], f"Client.assign must pass shape=None for {tier}")
             self.assertEqual(sess.endpoint, f"m-s-{tier.lower()}")
 
-        # A100 / T4 / H100 / CPU honor high_mem=True -> Shape.HIGH_RAM
-        for tier in ("A100", "T4", "H100", "CPU"):
+        # A100 / T4 / CPU honor high_mem=True -> Shape.HIGH_RAM
+        for tier in ("A100", "T4", "CPU"):
             _, _, shape_hi = resolve_colab_runtime_options(tier, high_mem=True)
             self.assertEqual(shape_hi, Shape.HIGH_RAM)
             _, _, shape_lo = resolve_colab_runtime_options(tier, high_mem=False)
@@ -1128,6 +1128,229 @@ class TestColabEngineAndManager(unittest.IsolatedAsyncioTestCase):
             )
         elapsed = time.monotonic() - t0
         self.assertLess(elapsed, 4.0, "Hung subprocess MUST be killed promptly by hard deadline")
+
+    def test_assign_runtime_reconciles_late_vm_and_falls_back_on_503_and_aborts_412(self) -> None:
+        from colab_cli.client import TooManyAssignmentsError
+        from colab2api.colab_engine import ColabProvisionError
+
+        # 1. Late-booting VM after 503 is caught via list_assignments() diff using same nbh!
+        late_vm = _make_mock_assignment("m-s-late-g4", accelerator="G4")
+        mock_c1 = MagicMock()
+        mock_c1.list_assignments.side_effect = [[], [late_vm]]
+        mock_c1.assign.side_effect = RuntimeError("HTTP 503 Service Unavailable")
+        logs1: List[str] = []
+        with patch.object(self.engine, "build_client", return_value=mock_c1):
+            sess1 = self.engine.assign_runtime(
+                self.account,
+                "G4",
+                max_retries=1,
+                retry_backoff_sec=0.0,
+                on_log=lambda m, _l: logs1.append(m),
+            )
+        self.assertEqual(sess1.endpoint, "m-s-late-g4")
+        self.assertEqual(mock_c1.assign.call_count, 1)
+        self.assertTrue(any("延迟就绪" in m for m in logs1))
+
+        # 2. Persistent 503 on G4 automatically falls back to A100 and reuses same nbh across G4 retries
+        seen_calls: List[tuple] = []
+        a100_vm = _make_mock_assignment("m-s-fallback-a100", accelerator="A100")
+
+        def _fake_assign(nbh, variant=None, accelerator=None, shape=None):
+            seen_calls.append((str(nbh), getattr(accelerator, "value", str(accelerator))))
+            if getattr(accelerator, "value", "") == "G4":
+                raise RuntimeError("HTTP 503 Service Unavailable")
+            return a100_vm
+
+        mock_c2 = MagicMock()
+        mock_c2.list_assignments.return_value = []
+        mock_c2.assign.side_effect = _fake_assign
+        stages2: List[str] = []
+        with patch.object(self.engine, "build_client", return_value=mock_c2):
+            sess2 = self.engine.assign_runtime(
+                self.account,
+                "G4",
+                fallback_gpus=["A100", "H100"],
+                max_retries=1,
+                retry_backoff_sec=0.0,
+                on_stage=lambda s: stages2.append(s),
+            )
+        self.assertEqual(sess2.endpoint, "m-s-fallback-a100")
+        self.assertEqual(sess2.accelerator, "A100")
+        g4_nbhs = {nbh for nbh, acc in seen_calls if acc == "G4"}
+        self.assertEqual(len(g4_nbhs), 1, "All retries for G4 MUST reuse the exact same notebook_hash")
+        self.assertTrue(any("A100" in s for s in stages2))
+
+        # 3. Persistent 503 across all candidates raises crisp Chinese ColabProvisionError (no Rich box noise)
+        mock_c3 = MagicMock()
+        mock_c3.list_assignments.return_value = []
+        mock_c3.assign.side_effect = RuntimeError("╭── Traceback ──╮\n│ 503 Service Unavailable │\n╰───╯")
+        with patch.object(self.engine, "build_client", return_value=mock_c3):
+            with self.assertRaises(ColabProvisionError) as ctx3:
+                self.engine.assign_runtime(
+                    self.account,
+                    "G4",
+                    fallback_gpus=["A100"],
+                    max_retries=0,
+                    retry_backoff_sec=0.0,
+                )
+        self.assertEqual(ctx3.exception.status_code, 503)
+        self.assertEqual(ctx3.exception.tried_gpus, ["G4", "A100"])
+        self.assertIn("G4 → A100", str(ctx3.exception))
+        self.assertNotIn("╭", str(ctx3.exception))
+
+        # 4. HTTP 412 TooManyAssignmentsError aborts immediately WITHOUT trying fallback GPUs
+        mock_c4 = MagicMock()
+        mock_c4.list_assignments.return_value = []
+        mock_c4.assign.side_effect = TooManyAssignmentsError("412 Precondition Failed")
+        with patch.object(self.engine, "build_client", return_value=mock_c4):
+            with self.assertRaises(ColabProvisionError) as ctx4:
+                self.engine.assign_runtime(
+                    self.account,
+                    "G4",
+                    fallback_gpus=["A100", "H100"],
+                    max_retries=2,
+                    retry_backoff_sec=0.0,
+                )
+        self.assertEqual(ctx4.exception.status_code, 412)
+        self.assertEqual(ctx4.exception.tried_gpus, ["G4"])
+        self.assertEqual(mock_c4.assign.call_count, 1)
+
+        # 5. Cancellation mid-POST MUST immediately unassign any late-allocated endpoint (zero orphan leak!)
+        cancel_ev = threading.Event()
+        late_orphan = _make_mock_assignment("m-s-cancelled-orphan", accelerator="G4")
+
+        def _assign_then_cancel(*_args, **_kwargs):
+            cancel_ev.set()
+            return late_orphan
+
+        mock_c5 = MagicMock()
+        mock_c5.list_assignments.return_value = []
+        mock_c5.assign.side_effect = _assign_then_cancel
+        with patch.object(self.engine, "build_client", return_value=mock_c5):
+            with self.assertRaises(RuntimeError) as ctx5:
+                self.engine.assign_runtime(
+                    self.account,
+                    "G4",
+                    fallback_gpus=["A100"],
+                    cancel_event=cancel_ev,
+                )
+        self.assertIn("cancelled", str(ctx5.exception).lower())
+        mock_c5.unassign.assert_called_once_with("m-s-cancelled-orphan")
+
+    def test_ensure_default_keyring_vaulted_desktop_and_headless_linux(self) -> None:
+        fresh_db = Database(self.tmp_path / "auto_kr.db")
+        fresh_db.seed_defaults(detect_cli=False, outputs_dir=self.tmp_path / "outputs_kr")
+        fresh_vault = OAuthVault(credentials_dir=self.tmp_path / "creds_kr")
+        mgr = ColabManager(db=fresh_db, vault=fresh_vault, auto_migrate_keyring=True)
+
+        # Case A: Headless Linux (keyring unavailable) -> graceful no-op, no exception
+        with patch.object(fresh_vault, "is_keyring_available", return_value=(False, "headless linux")):
+            acc_headless = mgr.ensure_default_keyring_vaulted("acc-default")
+        assert acc_headless is not None
+        self.assertIsNone(acc_headless.token_vault_path)
+        self.assertFalse(mgr._can_use_engine(acc_headless))
+
+        # Case B: Desktop host with valid OS keyring -> read-only import upgrades acc-default to ColabEngine
+        tok_dict = _make_authorized_user_dict(email="desktop-pro@example.com")
+        fake_kr = types.SimpleNamespace(
+            get_keyring=MagicMock(return_value=types.SimpleNamespace()),
+            get_password=MagicMock(return_value=json.dumps(tok_dict)),
+            set_password=MagicMock(side_effect=AssertionError("MUST NEVER write OS keyring")),
+            delete_password=MagicMock(side_effect=AssertionError("MUST NEVER delete OS keyring")),
+        )
+        with patch.dict(sys.modules, {"keyring": fake_kr}):
+            acc_migrated = mgr.ensure_default_keyring_vaulted("acc-default")
+        assert acc_migrated is not None
+        self.assertIsNotNone(acc_migrated.token_vault_path)
+        self.assertTrue(Path(str(acc_migrated.token_vault_path)).is_file())
+        self.assertEqual(acc_migrated.email, "desktop-pro@example.com")
+        self.assertTrue(mgr._can_use_engine(acc_migrated))
+
+    async def test_emit_node_status_pushes_sse_without_polluting_log_buffer(self) -> None:
+        node = self.db.create_node(
+            {
+                "id": "node-sse-status",
+                "name": "SSE Status Node",
+                "source": "colab",
+                "status": "provisioning",
+                "stage": "正在申请 Colab G4 GPU 实例...",
+            }
+        )
+        q = self.mgr.subscribe_logs(node.id, replay_limit=10)
+        try:
+            self.mgr.emit_node_status(node)
+            evt = await asyncio.wait_for(q.get(), timeout=2.0)
+            self.assertIsInstance(evt, dict)
+            self.assertEqual(evt["type"], "status")
+            self.assertEqual(evt["status"], "provisioning")
+            self.assertEqual(self.mgr.get_node_logs(node.id), [])
+        finally:
+            self.mgr.unsubscribe_logs(node.id, q)
+
+    async def test_sync_account_reconciles_live_cloud_vm_and_deploy_reuses_it(self) -> None:
+        # 1. Node marked error after restart, yet its bound Colab endpoint is STILL LIVE on server!
+        live_ep = "gpu-g4-s-live-reuse-01"
+        orphan_ep = "gpu-l4-s-orphan-99"
+        node = self.db.create_node(
+            {
+                "id": "node-reuse-01",
+                "name": "Reuse G4 Node",
+                "source": "colab",
+                "account_id": self.account.id,
+                "recipe_id": "comfyui-base",
+                "backend_type": "comfyui",
+                "gpu_tier": "G4",
+                "status": "error",
+                "stage": "部署失败",
+                "error_message": "stale error before restart",
+                "colab_session_name": "node-reuse-01",
+                "colab_config_path": str(self.sessions_dir / "node-reuse-01.json"),
+                "colab_endpoint": live_ep,
+            }
+        )
+        live_a = _make_mock_assignment(live_ep, accelerator="G4", token="jwt-live-reuse")
+        orphan_a = _make_mock_assignment(orphan_ep, accelerator="L4", token="jwt-orphan-99")
+
+        with patch.object(
+            self.engine,
+            "get_usage",
+            return_value={"balance_cu": 2400.0, "usage_rate_cu_hr": 11.2, "active_assignments": 2},
+        ), patch.object(
+            self.engine,
+            "list_assignments",
+            return_value=[live_a, orphan_a],
+        ), patch.object(self.engine, "probe_orphan_tunnel", return_value=None):
+            acc_after = await self.mgr.sync_account(self.account.id)
+
+        self.assertEqual(acc_after.active_assignments, 2)
+        self.assertEqual([o.endpoint for o in acc_after.orphan_sessions], [orphan_ep])
+        reconciled = self.db.get_node(node.id)
+        assert reconciled is not None
+        self.assertEqual(reconciled.status, "idle")
+        self.assertIsNone(reconciled.error_message)
+        self.assertIn("运行中", reconciled.stage)
+
+        # 2. Deploying this node MUST reuse the existing live VM WITHOUT calling assign_runtime()!
+        from colab2api.schemas import NodeExecResponse
+
+        def _fake_exec(_node, _src, **_kwargs):
+            return NodeExecResponse(
+                ok=True,
+                exit_code=0,
+                stdout="PUBLIC_URL: https://reused-g4-node.trycloudflare.com\nDONE\n",
+                stderr="",
+            )
+
+        with patch.object(cm_mod, "SCRIPTS_DIR", self.scripts_dir), patch.object(
+            self.engine, "list_assignments", return_value=[live_a]
+        ), patch.object(
+            self.engine, "assign_runtime", side_effect=AssertionError("MUST NOT allocate duplicate VM!")
+        ), patch.object(self.engine, "exec_code", side_effect=_fake_exec):
+            deployed = await self.mgr.deploy_node(node.id)
+
+        self.assertEqual(deployed.status, "online")
+        self.assertEqual(deployed.colab_endpoint, live_ep)
+        self.assertEqual(deployed.public_url, "https://reused-g4-node.trycloudflare.com")
 
 
 # ===========================================================================

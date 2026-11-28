@@ -69,6 +69,134 @@ class DriveConsentTimeoutError(TimeoutError):
     """Raised when interactive Google Drive consent times out or is declined."""
 
 
+class ColabProvisionError(RuntimeError):
+    """Raised when allocating a Google Colab VM fails, carrying actionable diagnostics."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: Optional[int] = None,
+        tried_gpus: Optional[List[str]] = None,
+        retryable: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.tried_gpus = list(tried_gpus or [])
+        self.retryable = bool(retryable)
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+_RICH_BOX_LINE_RE = re.compile(r"^[\s╭╮╰╯│─━═┌┐└┘┬┴┼├┤]+$")
+
+
+def sanitize_cli_output(text: str) -> str:
+    """Strip ANSI escape codes and Rich traceback box-drawing noise from CLI/SDK output."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", str(text or ""))
+    lines: List[str] = []
+    for raw in cleaned.splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        if _RICH_BOX_LINE_RE.match(s):
+            continue
+        if s.startswith("│") and s.endswith("│"):
+            inner = s.strip("│ ").strip()
+            if inner:
+                lines.append(inner)
+            continue
+        lines.append(s)
+    return "\n".join(lines)
+
+
+def _extract_http_status(exc_or_text: Any) -> Optional[int]:
+    if isinstance(exc_or_text, Exception):
+        try:
+            from colab_cli.utils import get_status_code
+
+            code = get_status_code(exc_or_text)
+            if code is not None:
+                return int(code)
+        except Exception:
+            pass
+        resp = getattr(exc_or_text, "response", None)
+        status = getattr(resp, "status_code", None)
+        if status is not None:
+            return int(status)
+
+    low = str(exc_or_text or "").lower()
+    for code in (503, 504, 502, 412, 400, 401, 403, 429):
+        if f" {code}" in low or f"http {code}" in low or f"({code})" in low or f"status {code}" in low:
+            return code
+    if "service unavailable" in low:
+        return 503
+    if "precondition failed" in low or "too many" in low:
+        return 412
+    if "bad request" in low:
+        return 400
+    if "unauthorized" in low:
+        return 401
+    if "forbidden" in low:
+        return 403
+    return None
+
+
+def _is_retryable_assign_exc(exc: Exception, status: Optional[int]) -> bool:
+    if status == 412:
+        return False
+    if status in (502, 503, 504, 429):
+        return True
+    if isinstance(exc, (requests.exceptions.Timeout, requests.exceptions.ConnectionError, TimeoutError)):
+        return True
+    low = str(exc).lower()
+    return any(
+        tok in low
+        for tok in ("service unavailable", "readtimeout", "timed out", "temporarily unavailable", "502", "503", "504")
+    )
+
+
+def format_colab_provision_error(
+    exc_or_text: Any,
+    gpu_tier: str,
+    *,
+    tried_gpus: Optional[List[str]] = None,
+) -> str:
+    """Translate raw Colab assign exceptions/tracebacks into crisp, actionable Chinese messages."""
+    status = _extract_http_status(exc_or_text)
+    raw = sanitize_cli_output(str(exc_or_text or ""))
+    low = raw.lower()
+    tier = (gpu_tier or "GPU").strip().upper()
+    tried = [g.strip().upper() for g in (tried_gpus or [tier]) if g]
+    tried_label = " → ".join(dict.fromkeys(tried)) or tier
+
+    if status == 412 or "toomanyassignments" in low or "too many" in low or "precondition failed" in low:
+        return (
+            f"当前 Google Colab 账号同时运行的实例数量已达上限 (HTTP 412)。"
+            f"请前往「账号池」检查并释放游离会话，或先停机现有运行中节点后重试。"
+        )
+    if status in (502, 503, 504) or "service unavailable" in low or "readtimeout" in low or "timed out" in low:
+        return (
+            f"Google Colab 当前区域 {tried_label} GPU 算力池繁忙或分配超时 (HTTP {status or 503} Service Unavailable)。"
+            f"这属于 Google 云端临时无空闲卡所致，并非账号或本地配置异常。"
+            f"建议：稍后点击「启动 / 部署」重试，或在部署向导开启「503 自动降级备选 GPU」/ 切换至 A100、L4 等规格。"
+        )
+    if status == 400 or "bad request" in low:
+        return (
+            f"Google Colab 拒绝了 {tried_label} 实例规格请求 (HTTP 400 Bad Request)。"
+            f"请确认账号订阅等级支持该 GPU，且未对单规格 GPU（G4/L4/H100/TPU）强制开启 --high-mem。"
+        )
+    if status in (401, 403) or "reauth_required" in low or "invalid_grant" in low or "unauthorized" in low:
+        return (
+            f"Google Colab OAuth 凭证已失效或缺少权限 (HTTP {status or 401})。"
+            f"请前往「账号池」重新执行 OAuth 授权或重新导入凭证 JSON。"
+        )
+
+    # Fallback: keep concise last non-empty error line without traceback frames
+    tail_lines = [ln for ln in raw.splitlines() if ln and not ln.startswith(("File ", "Traceback"))]
+    summary = tail_lines[-1] if tail_lines else (raw[-300:] or "unknown error")
+    return f"Colab {tried_label} 实例分配失败: {summary[:320]}"
+
+
 @dataclass
 class _DriveConsentWaiter:
     node_id: str
@@ -179,8 +307,8 @@ def resolve_colab_runtime_options(
 ) -> Tuple[Any, Any, Optional[Any]]:
     """Map a GPU/TPU tier string + high_mem flag to `(Variant, Accelerator, Optional[Shape])`.
 
-    Enforces `HIGH_MEM_UNSUPPORTED_GPUS` (`G4`, `L4`, `V5E1`, `V6E1`): NEVER returns
-    `Shape.HIGH_RAM` for single-shape accelerators (fixing google-colab-cli 0.8.0's G4 bug).
+    Enforces `HIGH_MEM_UNSUPPORTED_GPUS` (`G4`, `L4`, `H100`, `V5E1`, `V6E1`): NEVER returns
+    `Shape.HIGH_RAM` for single-shape accelerators (fixing google-colab-cli 0.8.0's HTTP 400 bug).
     """
     from colab_cli.client import Accelerator, Shape, Variant
 
@@ -373,24 +501,326 @@ class ColabEngine:
         *,
         session_name: Optional[str] = None,
         config_path: Optional[str] = None,
+        fallback_gpus: Optional[List[str]] = None,
+        max_retries: Optional[int] = None,
+        retry_backoff_sec: Optional[float] = None,
+        cancel_event: Optional[threading.Event] = None,
+        on_log: Optional[Callable[[str, str], None]] = None,
+        on_stage: Optional[Callable[[str], None]] = None,
     ) -> Any:
-        """Allocate a Colab runtime directly via Python Client (single retry layer, G4/L4/TPU safe).
+        """Allocate a Colab runtime directly via Python Client with same-nbh reconciliation & optional GPU fallback.
 
-        NEVER passes ``Shape.HIGH_RAM`` for ``HIGH_MEM_UNSUPPORTED_GPUS`` (G4/L4/V5E1/V6E1).
+        - NEVER passes ``Shape.HIGH_RAM`` for ``HIGH_MEM_UNSUPPORTED_GPUS`` (G4/L4/H100/V5E1/V6E1).
+        - Reuses a single ``notebook_hash`` (``nbh``) per GPU tier across retries AND checks
+          ``list_assignments()`` diff after 503/timeout so late-booting VMs are never orphaned.
+        - Streams real-time retry/fallback progress via ``on_log`` / ``on_stage``.
+        - Optionally walks ``fallback_gpus`` when the primary tier returns persistent HTTP 503/timeout.
+        - Honors ``cancel_event`` immediately and unassigns any late in-flight VM if cancelled mid-POST.
         """
-        from colab_cli.client import Shape
+        from colab_cli.client import Assignment, Client, Shape, TooManyAssignmentsError
         from colab_cli.state import SessionState, StateStore
 
-        variant, accelerator, shape = resolve_colab_runtime_options(gpu, high_mem=high_mem)
-        client = self.build_client(account)
+        def _is_cancelled() -> bool:
+            return cancel_event is not None and cancel_event.is_set()
 
-        # Avoid 16x nested retries: call Client.assign() once with explicit timeout.
-        res = client.assign(
-            uuid.uuid4(),
-            variant=variant,
-            accelerator=accelerator,
-            shape=shape,
-        )
+        def _check_cancelled(allocated_obj: Optional[Any] = None) -> None:
+            if not _is_cancelled():
+                return
+            if allocated_obj is not None:
+                ep = getattr(allocated_obj, "endpoint", None)
+                if isinstance(ep, str) and ep:
+                    with contextlib.suppress(Exception):
+                        client.unassign(ep)
+            raise RuntimeError("Deployment cancelled")
+
+        def _wait_backoff(delay_sec: float) -> None:
+            if delay_sec <= 0:
+                _check_cancelled()
+                return
+            if cancel_event is not None:
+                if cancel_event.wait(timeout=delay_sec):
+                    raise RuntimeError("Deployment cancelled")
+            else:
+                time.sleep(delay_sec)
+
+        def _log(msg: str, level: str = "info") -> None:
+            if _is_cancelled():
+                return
+            if on_log is not None:
+                with contextlib.suppress(Exception):
+                    on_log(msg, level)
+
+        def _stage(msg: str) -> None:
+            if _is_cancelled():
+                return
+            if on_stage is not None:
+                with contextlib.suppress(Exception):
+                    on_stage(msg)
+
+        primary_tier = (gpu or "CPU").strip().upper()
+        candidates: List[str] = [primary_tier]
+        for fb in fallback_gpus or []:
+            cand = str(fb or "").strip().upper()
+            if cand and cand not in candidates:
+                candidates.append(cand)
+
+        _check_cancelled()
+        client = self.build_client(account)
+        use_step_api = isinstance(client, Client)
+
+        # Snapshot pre-existing server assignments so we can detect late-booted VMs after 503/timeout
+        pre_endpoints: set[str] = set()
+        try:
+            raw_pre = client.list_assignments()
+            if isinstance(raw_pre, (list, tuple, set)):
+                for item in raw_pre:
+                    ep = getattr(item, "endpoint", None)
+                    if isinstance(ep, str) and ep:
+                        pre_endpoints.add(ep)
+        except Exception:
+            pass
+
+        def _find_new_assignment_for(target_accel: Any) -> Optional[Any]:
+            try:
+                raw_post = client.list_assignments()
+                if not isinstance(raw_post, (list, tuple, set)):
+                    return None
+                target_val = getattr(target_accel, "value", str(target_accel)).upper()
+                for item in raw_post:
+                    ep = getattr(item, "endpoint", None)
+                    if not isinstance(ep, str) or not ep or ep in pre_endpoints:
+                        continue
+                    item_accel = getattr(item, "accelerator", None)
+                    item_val = getattr(item_accel, "value", str(item_accel or "")).upper()
+                    if item_val == target_val or not target_val:
+                        return item
+            except Exception:
+                return None
+            return None
+
+        res: Any = None
+        allocated_tier = primary_tier
+        allocated_variant: Any = None
+        allocated_accel: Any = None
+        allocated_shape: Any = None
+        tried_gpus: List[str] = []
+        last_exc: Optional[Exception] = None
+        last_status: Optional[int] = None
+
+        # Faster per-tier failover when fallback_gpus are configured (1 retry = 2 attempts per tier)
+        has_fallback = len(candidates) > 1
+        eff_retries = (1 if has_fallback else 2) if max_retries is None else max(0, int(max_retries))
+        eff_backoff = (5.0 if has_fallback else 8.0) if retry_backoff_sec is None else max(0.0, float(retry_backoff_sec))
+
+        for idx, tier in enumerate(candidates):
+            _check_cancelled()
+            tried_gpus.append(tier)
+            variant, accelerator, shape = resolve_colab_runtime_options(tier, high_mem=high_mem)
+            nbh = uuid.uuid4()
+            tier_res: Any = None
+
+            if idx > 0:
+                _log(
+                    f"[ColabEngine] 首选 GPU 暂时无空闲算力，自动降级尝试备选 GPU: {tier}...",
+                    "warning",
+                )
+                _stage(f"首选 GPU 繁忙，正在自动降级申请 {tier} 实例...")
+
+            if use_step_api:
+                try:
+                    assignment = client._get_assignment(nbh, variant, accelerator, shape)
+                    if isinstance(assignment, Assignment):
+                        _check_cancelled(assignment)
+                        tier_res = assignment
+                except Exception as exc:
+                    _check_cancelled()
+                    last_exc = exc
+                    last_status = _extract_http_status(exc)
+                    if last_status == 412 or isinstance(exc, TooManyAssignmentsError):
+                        raise ColabProvisionError(
+                            format_colab_provision_error(exc, tier, tried_gpus=tried_gpus),
+                            status_code=412,
+                            tried_gpus=tried_gpus,
+                            retryable=False,
+                        ) from exc
+                    if not _is_retryable_assign_exc(exc, last_status):
+                        raise ColabProvisionError(
+                            format_colab_provision_error(exc, tier, tried_gpus=tried_gpus),
+                            status_code=last_status,
+                            tried_gpus=tried_gpus,
+                            retryable=False,
+                        ) from exc
+                    # Retryable GET error — continue to next candidate if any
+                    if idx + 1 < len(candidates):
+                        continue
+                    raise ColabProvisionError(
+                        format_colab_provision_error(exc, primary_tier, tried_gpus=tried_gpus),
+                        status_code=last_status,
+                        tried_gpus=tried_gpus,
+                        retryable=True,
+                    ) from exc
+
+                if tier_res is None:
+                    for attempt in range(eff_retries + 1):
+                        _check_cancelled()
+                        _log(
+                            f"[ColabEngine] 申请 {tier} GPU 实例 (第 {attempt + 1}/{eff_retries + 1} 次尝试, nbh={str(nbh)[:8]})...",
+                            "info",
+                        )
+                        try:
+                            tier_res = client._post_assignment(
+                                nbh, assignment.token, variant, accelerator, shape
+                            )
+                            _check_cancelled(tier_res)
+                            break
+                        except Exception as exc:
+                            _check_cancelled()
+                            last_exc = exc
+                            last_status = _extract_http_status(exc)
+                            if last_status == 412 or isinstance(exc, TooManyAssignmentsError):
+                                raise ColabProvisionError(
+                                    format_colab_provision_error(exc, tier, tried_gpus=tried_gpus),
+                                    status_code=412,
+                                    tried_gpus=tried_gpus,
+                                    retryable=False,
+                                ) from exc
+
+                            retryable = _is_retryable_assign_exc(exc, last_status)
+
+                            # Reconcile uncertain POST immediately using the SAME nbh + list_assignments diff
+                            if retryable:
+                                with contextlib.suppress(Exception):
+                                    recon = client._get_assignment(nbh, variant, accelerator, shape)
+                                    if isinstance(recon, Assignment):
+                                        _check_cancelled(recon)
+                                        _log(
+                                            f"[ColabEngine] 检测到 {tier} 实例已在后台分配成功 (same-nbh 校验恢复: {recon.endpoint})",
+                                            "info",
+                                        )
+                                        tier_res = recon
+                                        break
+                                    assignment = recon  # keep fresh XSRF token
+
+                                found_late = _find_new_assignment_for(accelerator)
+                                if found_late is not None:
+                                    _check_cancelled(found_late)
+                                    _log(
+                                        f"[ColabEngine] 从云端会话列表检测到延迟就绪的 {tier} 实例 ({found_late.endpoint})，已自动接管",
+                                        "info",
+                                    )
+                                    tier_res = found_late
+                                    break
+
+                            if not retryable:
+                                raise ColabProvisionError(
+                                    format_colab_provision_error(exc, tier, tried_gpus=tried_gpus),
+                                    status_code=last_status,
+                                    tried_gpus=tried_gpus,
+                                    retryable=False,
+                                ) from exc
+
+                            if attempt >= eff_retries:
+                                _log(
+                                    f"[ColabEngine] {tier} 分配失败 (HTTP {last_status or 'timeout'}，已尝试 {eff_retries + 1} 次)",
+                                    "warning",
+                                )
+                                break
+
+                            delay = eff_backoff * (2**attempt)
+                            _log(
+                                f"[ColabEngine] {tier} 暂时繁忙 (HTTP {last_status or 'timeout'})，{delay:.0f}s 后复用 nbh={str(nbh)[:8]} 重试...",
+                                "warning",
+                            )
+                            _stage(
+                                f"Colab {tier} 暂时繁忙 (HTTP {last_status or 503})，{delay:.0f}s 后重试 ({attempt + 1}/{eff_retries})..."
+                            )
+                            _wait_backoff(delay)
+                            with contextlib.suppress(Exception):
+                                recon2 = client._get_assignment(nbh, variant, accelerator, shape)
+                                if isinstance(recon2, Assignment):
+                                    _check_cancelled(recon2)
+                                    _log(
+                                        f"[ColabEngine] 等待期间 {tier} 实例已就绪 ({recon2.endpoint})，无需重复申请",
+                                        "info",
+                                    )
+                                    tier_res = recon2
+                                    break
+                                assignment = recon2
+            else:
+                # Compatible path for mocked/custom Client objects implementing `assign(...)`
+                for attempt in range(eff_retries + 1):
+                    _check_cancelled()
+                    _log(
+                        f"[ColabEngine] 申请 {tier} GPU 实例 (第 {attempt + 1}/{eff_retries + 1} 次尝试, nbh={str(nbh)[:8]})...",
+                        "info",
+                    )
+                    try:
+                        tier_res = client.assign(
+                            nbh,
+                            variant=variant,
+                            accelerator=accelerator,
+                            shape=shape,
+                        )
+                        _check_cancelled(tier_res)
+                        break
+                    except Exception as exc:
+                        _check_cancelled()
+                        last_exc = exc
+                        last_status = _extract_http_status(exc)
+                        if last_status == 412 or isinstance(exc, TooManyAssignmentsError):
+                            raise ColabProvisionError(
+                                format_colab_provision_error(exc, tier, tried_gpus=tried_gpus),
+                                status_code=412,
+                                tried_gpus=tried_gpus,
+                                retryable=False,
+                            ) from exc
+                        retryable = _is_retryable_assign_exc(exc, last_status)
+                        if retryable:
+                            found_late = _find_new_assignment_for(accelerator)
+                            if found_late is not None:
+                                _check_cancelled(found_late)
+                                _log(
+                                    f"[ColabEngine] 从云端会话列表检测到延迟就绪的 {tier} 实例 ({found_late.endpoint})，已自动接管",
+                                    "info",
+                                )
+                                tier_res = found_late
+                                break
+                        if not retryable:
+                            raise ColabProvisionError(
+                                format_colab_provision_error(exc, tier, tried_gpus=tried_gpus),
+                                status_code=last_status,
+                                tried_gpus=tried_gpus,
+                                retryable=False,
+                            ) from exc
+                        if attempt >= eff_retries:
+                            break
+                        delay = eff_backoff * (2**attempt)
+                        _log(
+                            f"[ColabEngine] {tier} 暂时繁忙 (HTTP {last_status or 'timeout'})，{delay:.0f}s 后重试...",
+                            "warning",
+                        )
+                        _stage(
+                            f"Colab {tier} 暂时繁忙 (HTTP {last_status or 503})，{delay:.0f}s 后重试 ({attempt + 1}/{eff_retries})..."
+                        )
+                        _wait_backoff(delay)
+
+            if tier_res is not None:
+                _check_cancelled(tier_res)
+                res = tier_res
+                allocated_tier = tier
+                allocated_variant = variant
+                allocated_accel = accelerator
+                allocated_shape = shape
+                break
+
+        if res is None:
+            friendly = format_colab_provision_error(last_exc or "503 Service Unavailable", primary_tier, tried_gpus=tried_gpus)
+            raise ColabProvisionError(
+                friendly,
+                status_code=last_status or 503,
+                tried_gpus=tried_gpus,
+                retryable=True,
+            ) from last_exc
 
         proxy_info = getattr(res, "runtime_proxy_info", None)
         token = proxy_info.token if proxy_info is not None else getattr(res, "runtime_proxy_token", "")
@@ -405,9 +835,9 @@ class ColabEngine:
             url=url,
             endpoint=endpoint,
             token_expires_at=expires_at,
-            variant=variant.value,
-            accelerator=accelerator.value,
-            machine_shape=Shape.HIGH_RAM.name if shape == Shape.HIGH_RAM else Shape.STANDARD.name,
+            variant=allocated_variant.value,
+            accelerator=allocated_accel.value,
+            machine_shape=Shape.HIGH_RAM.name if allocated_shape == Shape.HIGH_RAM else Shape.STANDARD.name,
         )
         if config_path:
             Path(config_path).parent.mkdir(parents=True, exist_ok=True)

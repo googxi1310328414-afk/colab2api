@@ -19,11 +19,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Deque, Dict, List, Optional, Tuple
 
-from colab2api import SCRIPTS_DIR, SESSIONS_DIR
+from colab2api import DEFAULT_DB_PATH, SCRIPTS_DIR, SESSIONS_DIR
 from colab2api.colab_engine import (
     ColabEngine,
+    ColabProvisionError,
     RuntimePreemptedError,
+    format_colab_provision_error,
     get_colab_engine,
+    sanitize_cli_output,
 )
 from colab2api.db import Database, get_db, parse_iso_dt, utc_now_iso
 from colab2api.oauth_vault import OAuthVault, get_oauth_vault
@@ -317,17 +320,26 @@ class ColabManager:
         log_buffer_size: int = 1500,
         engine: Optional[ColabEngine] = None,
         vault: Optional[OAuthVault] = None,
+        auto_migrate_keyring: Optional[bool] = None,
     ):
         self._db = db
         self._explicit_engine = engine is not None
         self._engine = engine
-        self._vault = vault
+        if vault is not None:
+            self._vault: Optional[OAuthVault] = vault
+        elif db is not None and Path(db.db_path).resolve() != DEFAULT_DB_PATH.resolve():
+            # Keep isolated test/custom databases strictly separated from host data/credentials
+            self._vault = OAuthVault(credentials_dir=Path(db.db_path).parent / "credentials")
+        else:
+            self._vault = None
+        self._auto_migrate_keyring = (db is None) if auto_migrate_keyring is None else bool(auto_migrate_keyring)
         self.colab_bin = colab_bin or shutil.which("colab") or "colab"
         self._log_buffer_size = log_buffer_size
         self._log_lock = threading.Lock()
         self._node_logs: Dict[str, Deque[NodeLogEntry]] = {}
         self._log_subscribers: Dict[str, List[Tuple[asyncio.AbstractEventLoop, asyncio.Queue]]] = {}
         self._deploy_tasks: Dict[str, asyncio.Task] = {}
+        self._deploy_cancel_events: Dict[str, threading.Event] = {}
 
     @property
     def db(self) -> Database:
@@ -365,6 +377,66 @@ class ColabManager:
         if self._explicit_engine:
             return True
         return self._has_vault_credentials(account)
+
+    def ensure_default_keyring_vaulted(
+        self,
+        account_id: Optional[str] = None,
+    ) -> Optional[AccountRecord]:
+        """Auto-import legacy desktop OS keyring token into OAuthVault for unlinked default accounts.
+
+        - Read-only against OS keyring; NEVER mutates or deletes keyring entries.
+        - Silently no-ops on headless Linux servers where no keyring backend exists.
+        - Upgrades legacy desktop `colab auth login` users seamlessly to Python-native `ColabEngine`.
+        """
+        account = self.db.get_account(account_id) if account_id else self.db.get_default_account()
+        if account is None:
+            return None
+        provider = (account.auth_provider or "oauth2").strip().lower()
+        if provider != "oauth2":
+            return account
+
+        # If vault file already exists on disk but DB path column is blank, sync metadata cleanly
+        if self._has_vault_credentials(account):
+            if not account.token_vault_path:
+                cand = self.vault.vault_path_for(account.id)
+                if cand.is_file():
+                    updated = self.db.update_account(account.id, token_vault_path=str(cand))
+                    return updated or account
+            return account
+
+        avail, _ = self.vault.is_keyring_available()
+        if not avail:
+            return account
+
+        eff_proxy = (account.proxy_url or "").strip() or None
+        if not eff_proxy:
+            with contextlib.suppress(Exception):
+                eff_proxy = self.db.get_settings().proxy_url
+
+        try:
+            imported = self.vault.import_from_keyring(
+                account_id=account.id,
+                proxy_url=eff_proxy,
+                probe_tokeninfo=False,
+            )
+        except Exception as exc:
+            logger.debug("Optional OS keyring auto-import skipped for %s: %s", account.id, exc)
+            return account
+
+        upd_fields: Dict[str, Any] = {
+            "token_vault_path": imported.get("token_vault_path"),
+            "token_expires_at": imported.get("token_expires_at") or account.token_expires_at,
+            "token_scopes": imported.get("scopes") or account.token_scopes,
+            "status": "active",
+            "last_error": None,
+        }
+        imp_email = (imported.get("email") or "").strip()
+        if imp_email and (not account.email or account.email == "local-colab-cli"):
+            upd_fields["email"] = imp_email
+
+        updated = self.db.update_account(account.id, **upd_fields)
+        logger.info("Auto-migrated OS keyring credentials into isolated OAuthVault for account '%s'", account.id)
+        return updated or account
 
     # ------------------------------------------------------------------
     # Log Ring Buffer & Live Per-Node SSE Broadcaster
@@ -409,6 +481,28 @@ class ColabManager:
                 loop.call_soon_threadsafe(self._push_to_queue_nowait, q, entry)
 
         return entry
+
+    def emit_node_status(self, node: Optional[NodeRecord]) -> None:
+        """Push a live SSE ``status`` event to active workbench drawer subscribers (zero polling needed)."""
+        if node is None:
+            return
+        payload = {
+            "type": "status",
+            "node_id": node.id,
+            "status": node.status,
+            "stage": node.stage,
+            "gpu_tier": node.gpu_tier,
+            "public_url": node.public_url,
+            "error_message": node.error_message,
+            "pending_drive_auth_url": node.pending_drive_auth_url,
+        }
+        with self._log_lock:
+            subs = list(self._log_subscribers.get(node.id, ()))
+        for loop, q in subs:
+            if loop.is_closed():
+                continue
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._push_to_queue_nowait, q, payload)
 
     def get_node_logs(self, node_id: str, limit: int = 300) -> List[NodeLogEntry]:
         with self._log_lock:
@@ -549,6 +643,11 @@ class ColabManager:
         if not account:
             raise ValueError(f"Account not found: {account_id}")
 
+        if self._auto_migrate_keyring and not self._has_vault_credentials(account) and (account.is_default or account.id == "acc-default"):
+            migrated = await asyncio.to_thread(self.ensure_default_keyring_vaulted, account.id)
+            if migrated is not None:
+                account = migrated
+
         if self._can_use_engine(account):
             return await self._sync_account_engine(account)
 
@@ -622,11 +721,15 @@ class ColabManager:
 
         # Reconcile server assignments with tracked nodes & detect orphans / preemptions
         tracked_nodes = self.db.list_nodes(account_id=account_id)
-        tracked_by_ep = {
-            n.colab_endpoint: n
-            for n in tracked_nodes
-            if n.colab_endpoint and n.status not in ("stopped",)
-        }
+        # Match ALL nodes of this account that still reference a Colab endpoint (even if previously error/stopped)
+        tracked_by_ep: Dict[str, NodeRecord] = {}
+        for n in tracked_nodes:
+            if not n.colab_endpoint:
+                continue
+            prev = tracked_by_ep.get(n.colab_endpoint)
+            if prev is None or (prev.status == "stopped" and n.status != "stopped"):
+                tracked_by_ep[n.colab_endpoint] = n
+
         live_endpoints = set()
         orphans: List[OrphanSession] = []
 
@@ -639,18 +742,85 @@ class ColabManager:
             shape = a.machine_shape.name if hasattr(a.machine_shape, "name") else str(a.machine_shape)
             proxy_info = getattr(a, "runtime_proxy_info", None)
             p_url = getattr(proxy_info, "url", None) if proxy_info is not None else None
+            p_tok = getattr(proxy_info, "token", None) if proxy_info is not None else None
             p_exp_dt = proxy_info.expires_at() if proxy_info is not None and hasattr(proxy_info, "expires_at") else None
             p_exp_iso = _dt_to_iso(p_exp_dt)
 
             node = tracked_by_ep.get(ep)
             if node is not None:
-                # Refresh tracked node's proxy metadata while we have fresh assignments!
-                if p_url or p_exp_iso:
-                    self.db.update_node(
-                        node.id,
-                        proxy_url=p_url or node.proxy_url,
-                        proxy_token_expires_at=p_exp_iso or node.proxy_token_expires_at,
-                    )
+                # Refresh StateStore token + SQLite metadata while we have fresh server assignments
+                if p_url and p_tok:
+                    with contextlib.suppress(Exception):
+                        from colab_cli.state import SessionState
+
+                        existing_sess = self.engine.load_session_state(node)
+                        if existing_sess is not None:
+                            existing_sess.token = p_tok
+                            existing_sess.url = p_url
+                            existing_sess.endpoint = ep
+                            existing_sess.token_expires_at = p_exp_dt
+                            self.engine.save_session_state(node, existing_sess)
+                        else:
+                            self.engine.save_session_state(
+                                node,
+                                SessionState(
+                                    name=self.engine._session_name(node),
+                                    token=p_tok,
+                                    url=p_url,
+                                    endpoint=ep,
+                                    token_expires_at=p_exp_dt,
+                                    variant=variant,
+                                    accelerator=accel,
+                                    machine_shape=shape,
+                                ),
+                            )
+
+                upd_fields: Dict[str, Any] = {
+                    "gpu_tier": hardware,
+                }
+                if p_url:
+                    upd_fields["proxy_url"] = p_url
+                if p_exp_iso:
+                    upd_fields["proxy_token_expires_at"] = p_exp_iso
+
+                # If this node isn't actively deploying locally yet its cloud VM is alive, reconcile status!
+                deploy_task = self._deploy_tasks.get(node.id)
+                deploy_active = deploy_task is not None and not deploy_task.done()
+                if not deploy_active and node.status in (
+                    "error",
+                    "offline",
+                    "stopped",
+                    "provisioning",
+                    "installing",
+                    "downloading",
+                    "starting",
+                ):
+                    probed_url = node.public_url
+                    if not probed_url and p_url and p_tok:
+                        with contextlib.suppress(Exception):
+                            probed_url = await asyncio.to_thread(
+                                self.engine.probe_orphan_tunnel,
+                                account,
+                                ep,
+                                p_url,
+                                p_tok,
+                            )
+                    if probed_url:
+                        upd_fields.update(
+                            status="online",
+                            stage="已自动同步运行中云端实例",
+                            public_url=probed_url,
+                            error_message=None,
+                        )
+                    else:
+                        upd_fields.update(
+                            status="idle",
+                            stage="云端 GPU 实例运行中（点击「继续部署」直接复用，免重新申请）",
+                            error_message=None,
+                        )
+                updated_node = self.db.update_node(node.id, **upd_fields)
+                if updated_node is not None and updated_node.status != node.status:
+                    self.emit_node_status(updated_node)
             else:
                 orphans.append(
                     OrphanSession(
@@ -670,14 +840,27 @@ class ColabManager:
         # Mark any tracked active node whose endpoint vanished from server assignments as offline
         if not any(e.startswith("assignments error:") for e in errors):
             for ep, node in tracked_by_ep.items():
-                if ep not in live_endpoints and node.status in ("online", "idle"):
-                    self.db.update_node(
-                        node.id,
-                        status="offline",
-                        stage="Colab VM 已被系统回收或抢占",
-                        proxy_url=None,
-                        proxy_token_expires_at=None,
-                    )
+                deploy_task = self._deploy_tasks.get(node.id)
+                deploy_active = deploy_task is not None and not deploy_task.done()
+                if ep not in live_endpoints and not deploy_active:
+                    if node.status in ("online", "idle"):
+                        upd_off = self.db.update_node(
+                            node.id,
+                            status="offline",
+                            stage="Colab VM 已被系统回收或抢占",
+                            colab_endpoint=None,
+                            proxy_url=None,
+                            proxy_token_expires_at=None,
+                        )
+                        self.emit_node_status(upd_off)
+                    elif node.status in ("stopped", "error", "offline"):
+                        # Prune dead endpoint pointer cleanly
+                        self.db.update_node(
+                            node.id,
+                            colab_endpoint=None,
+                            proxy_url=None,
+                            proxy_token_expires_at=None,
+                        )
 
         if errors and balance_cu is None and not assignments_res:
             status = "error"
@@ -1042,6 +1225,16 @@ class ColabManager:
             raise ValueError("Only Colab-managed nodes can be deployed via ColabManager")
 
         account = self.db.get_account(node.account_id) if node.account_id else self.db.get_default_account()
+        if (
+            self._auto_migrate_keyring
+            and account is not None
+            and not self._has_vault_credentials(account)
+            and (account.is_default or account.id == "acc-default")
+        ):
+            migrated = await asyncio.to_thread(self.ensure_default_keyring_vaulted, account.id)
+            if migrated is not None:
+                account = migrated
+
         session_name = node.colab_session_name or node.id
         config_path = node.colab_config_path or str(SESSIONS_DIR / f"{node.id}.json")
         Path(config_path).parent.mkdir(parents=True, exist_ok=True)
@@ -1075,6 +1268,10 @@ class ColabManager:
             extra_config=extra_cfg,
         )
         assert node is not None
+        self.emit_node_status(node)
+
+        cancel_event = threading.Event()
+        self._deploy_cancel_events[node_id] = cancel_event
 
         try:
             if self._can_use_engine(account):
@@ -1085,6 +1282,7 @@ class ColabManager:
                     config_path=config_path,
                     extra_cfg=extra_cfg,
                     use_drive_cache=use_drive_cache,
+                    cancel_event=cancel_event,
                 )
             return await self._deploy_node_via_cli_fallback(
                 node=node,
@@ -1094,17 +1292,30 @@ class ColabManager:
                 extra_cfg=extra_cfg,
             )
         except asyncio.CancelledError:
+            cancel_event.set()
             self.append_log(node_id, "Deployment cancelled by user", level="warning", stage="stopped")
-            self.db.update_node(
+            stopped_node = self.db.update_node(
                 node_id,
                 status="stopped",
                 stage="部署已取消",
                 error_message="Deployment cancelled",
                 pending_drive_auth_url=None,
             )
+            self.emit_node_status(stopped_node)
             raise
         except Exception as exc:
-            err = str(exc)
+            if cancel_event.is_set():
+                stopped_node = self.db.update_node(
+                    node_id,
+                    status="stopped",
+                    stage="部署已取消",
+                    error_message="Deployment cancelled",
+                    pending_drive_auth_url=None,
+                )
+                assert stopped_node is not None
+                self.emit_node_status(stopped_node)
+                return stopped_node
+            err = str(exc) if isinstance(exc, ColabProvisionError) else sanitize_cli_output(str(exc))
             self.append_log(node_id, f"Deployment failed: {err}", level="error", stage="error")
             updated = self.db.update_node(
                 node_id,
@@ -1114,8 +1325,12 @@ class ColabManager:
                 pending_drive_auth_url=None,
             )
             assert updated is not None
+            self.emit_node_status(updated)
             return updated
         finally:
+            cancel_event.set()
+            if self._deploy_cancel_events.get(node_id) is cancel_event:
+                self._deploy_cancel_events.pop(node_id, None)
             cur = self._deploy_tasks.get(node_id)
             if cur is asyncio.current_task():
                 self._deploy_tasks.pop(node_id, None)
@@ -1129,27 +1344,129 @@ class ColabManager:
         config_path: str,
         extra_cfg: Dict[str, Any],
         use_drive_cache: bool,
+        cancel_event: Optional[threading.Event] = None,
     ) -> NodeRecord:
         assert account is not None
         node_id = node.id
 
-        # Stage 1: Python-native VM allocation (single retry layer inside Client.assign)
-        self.append_log(
-            node_id,
-            f"[ColabEngine] Requesting {node.gpu_tier} runtime (high_mem={node.high_mem and node.gpu_tier not in HIGH_MEM_UNSUPPORTED_GPUS})...",
-            stage="provisioning",
+        raw_fb = extra_cfg.get("fallback_gpus")
+        fallback_gpus: List[str] = (
+            [str(g).strip().upper() for g in raw_fb if str(g or "").strip()]
+            if isinstance(raw_fb, list)
+            else []
         )
-        sess = await asyncio.to_thread(
-            self.engine.assign_runtime,
-            account,
-            node.gpu_tier,
-            node.high_mem,
-            session_name=session_name,
-            config_path=config_path,
-        )
+        fb_note = f", fallback={fallback_gpus}" if fallback_gpus else ""
+
+        # Stage 1: Reuse existing live Colab VM bound to this node if still running, else allocate new VM
+        reused_sess: Optional[Any] = None
+        if node.colab_endpoint:
+            self.append_log(
+                node_id,
+                f"[ColabEngine] Checking existing bound Colab VM {node.colab_endpoint} before provisioning...",
+                stage="provisioning",
+            )
+            try:
+                live_assignments = await asyncio.to_thread(self.engine.list_assignments, account)
+                existing_a = next((a for a in live_assignments if a.endpoint == node.colab_endpoint), None)
+                if existing_a is not None:
+                    from colab_cli.state import SessionState, StateStore
+
+                    p_info = getattr(existing_a, "runtime_proxy_info", None)
+                    p_tok = getattr(p_info, "token", "") if p_info is not None else ""
+                    p_url = getattr(p_info, "url", "") if p_info is not None else ""
+                    p_exp = p_info.expires_at() if p_info is not None and hasattr(p_info, "expires_at") else None
+                    accel_val = (
+                        existing_a.accelerator.value
+                        if hasattr(existing_a.accelerator, "value")
+                        else str(existing_a.accelerator)
+                    )
+                    var_val = (
+                        existing_a.variant.name
+                        if hasattr(existing_a.variant, "name")
+                        else str(existing_a.variant)
+                    )
+                    shape_val = (
+                        existing_a.machine_shape.name
+                        if hasattr(existing_a.machine_shape, "name")
+                        else str(existing_a.machine_shape)
+                    )
+                    prev_sess = self.engine.load_session_state(node)
+                    reused_sess = SessionState(
+                        name=session_name,
+                        token=p_tok,
+                        url=p_url,
+                        endpoint=existing_a.endpoint,
+                        token_expires_at=p_exp,
+                        variant=var_val,
+                        accelerator=accel_val,
+                        machine_shape=shape_val,
+                        kernel_id=getattr(prev_sess, "kernel_id", None) if prev_sess else None,
+                        session_id=getattr(prev_sess, "session_id", None) if prev_sess else None,
+                    )
+                    Path(config_path).parent.mkdir(parents=True, exist_ok=True)
+                    StateStore(str(config_path)).add(reused_sess)
+                    self.append_log(
+                        node_id,
+                        f"[ColabEngine] 检测到已绑定的云端实例 {existing_a.endpoint} ({accel_val}) 仍在运行，直接复用（免重复申请与计费）！",
+                        stage="provisioning",
+                    )
+                else:
+                    self.append_log(
+                        node_id,
+                        f"[ColabEngine] Previously bound endpoint {node.colab_endpoint} is no longer active; allocating a fresh VM.",
+                        stage="provisioning",
+                    )
+            except Exception as exc:
+                self.append_log(
+                    node_id,
+                    f"[ColabEngine] Existing endpoint check warning ({exc}); proceeding with allocation.",
+                    level="warning",
+                    stage="provisioning",
+                )
+
+        if reused_sess is not None:
+            sess = reused_sess
+        else:
+            # Stage 1b: Python-native VM allocation with same-nbh reconciliation & optional GPU fallback
+            self.append_log(
+                node_id,
+                f"[ColabEngine] Requesting {node.gpu_tier} runtime "
+                f"(high_mem={node.high_mem and node.gpu_tier not in HIGH_MEM_UNSUPPORTED_GPUS}{fb_note})...",
+                stage="provisioning",
+            )
+
+            def _on_assign_log(msg: str, lvl: str) -> None:
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                self.append_log(node_id, msg, level=lvl, stage="provisioning")
+
+            def _on_assign_stage(stage_text: str) -> None:
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                upd = self.db.update_node(node_id, stage=stage_text)
+                self.emit_node_status(upd)
+
+            sess = await asyncio.to_thread(
+                self.engine.assign_runtime,
+                account,
+                node.gpu_tier,
+                node.high_mem,
+                session_name=session_name,
+                config_path=config_path,
+                fallback_gpus=fallback_gpus or None,
+                cancel_event=cancel_event,
+                on_log=_on_assign_log,
+                on_stage=_on_assign_stage,
+            )
+        actual_gpu = str(getattr(sess, "accelerator", "") or node.gpu_tier).strip().upper()
+        if actual_gpu == "NONE":
+            actual_gpu = "CPU"
+        fell_back = bool(actual_gpu and actual_gpu != node.gpu_tier.upper())
         now_started = utc_now_iso()
         node = self.db.update_node(
             node_id,
+            gpu_tier=actual_gpu or node.gpu_tier,
+            high_mem=bool(node.high_mem and actual_gpu not in HIGH_MEM_UNSUPPORTED_GPUS),
             colab_endpoint=sess.endpoint,
             proxy_url=sess.url,
             proxy_token_expires_at=_dt_to_iso(getattr(sess, "token_expires_at", None)),
@@ -1157,15 +1474,18 @@ class ColabManager:
             last_used_at=now_started,
         )
         assert node is not None
+        self.emit_node_status(node)
         self.append_log(
             node_id,
-            f"Colab VM allocated: endpoint={sess.endpoint}, proxy={sess.url}",
+            (f"已自动降级分配至 {node.gpu_tier} GPU！" if fell_back else "")
+            + f"Colab VM allocated: gpu={node.gpu_tier}, endpoint={sess.endpoint}, proxy={sess.url}",
             stage="provisioning",
         )
 
         # Optional Stage 1.5: Google Drive Mount (non-blocking hook, graceful SSD fallback)
         if use_drive_cache:
-            self.db.update_node(node_id, stage="正在挂载 Google Drive 权重缓存...")
+            upd_drv = self.db.update_node(node_id, stage="正在挂载 Google Drive 权重缓存...")
+            self.emit_node_status(upd_drv)
             self.append_log(node_id, "Mounting Google Drive (/content/drive) for staged weight cache...", stage="drive_mount")
 
             def _on_drive_consent(uri: str) -> None:
@@ -1175,6 +1495,7 @@ class ColabManager:
                     level="warning",
                     stage="drive_mount",
                 )
+                self.emit_node_status(self.db.get_node(node_id))
 
             def _on_drive_log(msg: str, lvl: str) -> None:
                 self.append_log(node_id, msg, level=lvl, stage="drive_mount")
@@ -1186,6 +1507,7 @@ class ColabManager:
                 on_consent_required=_on_drive_consent,
                 on_log=_on_drive_log,
             )
+            self.emit_node_status(self.db.get_node(node_id))
             if mount_res.get("mounted"):
                 self.append_log(node_id, "Google Drive mounted cleanly at /content/drive.", stage="drive_mount")
             else:
@@ -1215,11 +1537,12 @@ class ColabManager:
         for stage_name, filename, source in scripts:
             script_path = node_script_dir / filename
             script_path.write_text(source, encoding="utf-8")
-            self.db.update_node(
+            upd_stg = self.db.update_node(
                 node_id,
                 status=stage_name,
                 stage=stage_labels.get(stage_name, f"执行阶段: {stage_name}"),
             )
+            self.emit_node_status(upd_stg)
             self.append_log(node_id, f"=== Stage: {stage_name} ({filename}) ===", stage=stage_name)
 
             def _stream_out(line: str, lvl: str, _stage: str = stage_name) -> None:
@@ -1257,6 +1580,7 @@ class ColabManager:
             last_used_at=ready_ts,
             last_health_at=ready_ts,
         )
+        self.emit_node_status(updated)
         self.append_log(node_id, f"Deployment complete! Public URL: {public_url}", level="info", stage="online")
         assert updated is not None
         return updated
@@ -1279,11 +1603,12 @@ class ColabManager:
             account=account,
             colab_bin=self.colab_bin,
         )
-        # Avoid 16x nested retries by capping colab_cli's internal retries in CLI mode
-        env.setdefault("COLAB_CLI_ASSIGN_RETRIES", "0")
+        # Preserve colab_cli's internal same-nbh reconciliation (2 retries * 8s backoff)
+        env.setdefault("COLAB_CLI_ASSIGN_RETRIES", "2")
+        env.setdefault("COLAB_CLI_RETRY_BACKOFF", "8")
         env.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "120")
 
-        max_retries = 3
+        max_retries = 1
         provision_ok = False
         last_out = ""
         for attempt in range(max_retries + 1):
@@ -1304,23 +1629,28 @@ class ColabManager:
                 provision_ok = True
                 break
             if attempt < max_retries and _is_retryable_provision_error(out):
-                delay = 10 * (2**attempt)
+                delay = 12
                 self.append_log(
                     node_id,
                     f"Colab backend transient error (503/timeout); retrying in {delay}s...",
                     level="warning",
                     stage="provisioning",
                 )
-                self.db.update_node(
+                upd_retry = self.db.update_node(
                     node_id,
                     stage=f"Colab 临时繁忙，{delay}s 后自动重试申请 ({attempt + 1}/{max_retries})...",
                 )
+                self.emit_node_status(upd_retry)
                 await asyncio.sleep(delay)
             else:
                 break
 
         if not provision_ok:
-            raise RuntimeError(f"Colab VM 申请失败: {last_out[-600:] or 'unknown error'}")
+            raise ColabProvisionError(
+                format_colab_provision_error(last_out, node.gpu_tier),
+                tried_gpus=[node.gpu_tier],
+                retryable=_is_retryable_provision_error(last_out),
+            )
 
         endpoint = self._read_session_endpoint(config_path, session_name)
         now_started = utc_now_iso()
@@ -1402,7 +1732,10 @@ class ColabManager:
         if not node:
             raise ValueError(f"Node not found: {node_id}")
 
-        # Release any waiting Drive consent event first so cancel completes promptly
+        # Signal any active background deploy thread & Drive consent waiter to stop immediately
+        cancel_ev = self._deploy_cancel_events.get(node_id)
+        if cancel_ev is not None:
+            cancel_ev.set()
         with contextlib.suppress(Exception):
             self.engine.confirm_drive_consent(node_id, approved=False)
 
@@ -1836,16 +2169,43 @@ class ColabManager:
                 logger.debug("proxy_token_refresh_loop iteration error: %s", exc)
             await asyncio.sleep(interval_sec)
 
+    async def sync_all_accounts_once(self) -> List[str]:
+        """Reconcile CU balance, active cloud assignments, and orphan sessions for all accounts."""
+        synced: List[str] = []
+        for acc in self.db.list_accounts():
+            if not self._can_use_engine(acc):
+                continue
+            try:
+                await self.sync_account(acc.id)
+                synced.append(acc.id)
+            except Exception as exc:
+                logger.debug("Background sync_account failed for %s: %s", acc.id, exc)
+        return synced
+
+    async def account_sync_loop(self, interval_sec: float = 60.0) -> None:
+        """Background coroutine reconciling Google Colab cloud assignments & CU telemetry."""
+        while True:
+            try:
+                await self.sync_all_accounts_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("account_sync_loop iteration error: %s", exc)
+            await asyncio.sleep(interval_sec)
+
     # ------------------------------------------------------------------
     # Auto-Idle Watchdog (prevents accidental CU drain!)
     # ------------------------------------------------------------------
 
     async def check_idle_nodes_once(self, now: Optional[datetime] = None) -> List[str]:
-        """Inspect online Colab nodes and stop any that have exceeded `auto_idle_minutes`."""
+        """Inspect online/idle Colab nodes with live endpoints and stop any exceeding `auto_idle_minutes`."""
         current = now or datetime.now(timezone.utc)
         stopped_ids: List[str] = []
 
-        for node in self.db.list_nodes(status="online"):
+        candidates = list(self.db.list_nodes(status="online")) + [
+            n for n in self.db.list_nodes(status="idle") if n.colab_endpoint
+        ]
+        for node in candidates:
             if node.source != "colab":
                 continue
             if node.auto_idle_minutes <= 0:

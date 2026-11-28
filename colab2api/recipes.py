@@ -10,8 +10,8 @@ from colab2api.schemas import GpuOption, RecipeModelInfo, RecipeSpec
 
 
 # Accelerators that only offer a single high-RAM machine shape on Colab.
-# Passing `--high-mem` to `colab new` for G4 causes HTTP 400 from Google's backend!
-HIGH_MEM_UNSUPPORTED_GPUS = frozenset({"G4", "L4", "V5E1", "V6E1"})
+# Passing `--high-mem` (`shape=hm`) to Colab for G4, L4, H100, or TPUs causes HTTP 400!
+HIGH_MEM_UNSUPPORTED_GPUS = frozenset({"G4", "L4", "H100", "V5E1", "V6E1"})
 
 
 GPU_CATALOG: Dict[str, GpuOption] = {
@@ -48,8 +48,8 @@ GPU_CATALOG: Dict[str, GpuOption] = {
         vram_gb=80,
         ram_gb=167,
         estimated_cu_per_hr=15.0,
-        supports_high_mem=True,
-        description="Hopper 旗舰 80GB · 极致采样吞吐",
+        supports_high_mem=False,
+        description="Hopper 旗舰 80GB · 极致采样吞吐（单规格自带大内存）",
     ),
     "T4": GpuOption(
         id="T4",

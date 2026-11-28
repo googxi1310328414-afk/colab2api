@@ -524,8 +524,8 @@ class TestColabManagerCLIAndWatchdog(unittest.IsolatedAsyncioTestCase):
         self.tmp.cleanup()
 
     def test_colab_new_cmd_gpu_shapes_and_high_mem(self) -> None:
-        # G4 & L4 MUST omit --high-mem even when high_mem=True
-        for gpu in ("G4", "L4"):
+        # G4, L4 & H100 MUST omit --high-mem even when high_mem=True (Google rejects shape=hm with 400)
+        for gpu in ("G4", "L4", "H100"):
             cmd, _ = build_colab_new_cmd(
                 session_name="s1",
                 gpu_tier=gpu,
@@ -545,7 +545,7 @@ class TestColabManagerCLIAndWatchdog(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("--high-mem", cmd_tpu)
 
         # A100 & T4 honor high_mem=True and high_mem=False
-        for gpu in ("A100", "T4", "H100"):
+        for gpu in ("A100", "T4"):
             cmd_hi, _ = build_colab_new_cmd(session_name="s2", gpu_tier=gpu, high_mem=True)
             self.assertIn("--gpu", cmd_hi)
             self.assertIn("--high-mem", cmd_hi)

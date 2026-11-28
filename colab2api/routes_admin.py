@@ -109,7 +109,9 @@ async def get_dashboard(request: Request):
     total_balance_cu = round(sum(float(a.balance_cu or 0.0) for a in accounts), 2)
     total_burn_rate_cu_hr = round(sum(float(a.usage_rate_cu_hr or 0.0) for a in accounts), 2)
     orphan_sessions_count = sum(len(a.orphan_sessions or []) for a in accounts)
+    active_cloud_assignments = sum(int(a.active_assignments or 0) for a in accounts)
     online_nodes = sum(1 for n in nodes if n.status == "online")
+    idle_nodes = sum(1 for n in nodes if n.status == "idle")
 
     all_jobs = gw_router.list_jobs_view(limit=30)
     active_jobs = [
@@ -122,6 +124,8 @@ async def get_dashboard(request: Request):
         "total_balance_cu": total_balance_cu,
         "total_burn_rate_cu_hr": total_burn_rate_cu_hr,
         "online_nodes": online_nodes,
+        "idle_nodes": idle_nodes,
+        "active_cloud_assignments": active_cloud_assignments,
         "total_nodes": len(nodes),
         "active_jobs": len(active_jobs),
         "orphan_sessions_count": orphan_sessions_count,
@@ -1048,6 +1052,9 @@ async def stream_node_logs_sse(
                     entry = await asyncio.wait_for(q.get(), timeout=15.0)
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
+                    continue
+                if isinstance(entry, dict) and entry.get("type") == "status":
+                    yield f"event: status\ndata: {json.dumps(entry, ensure_ascii=False)}\n\n"
                     continue
                 item = entry.model_dump() if hasattr(entry, "model_dump") else dict(entry)
                 yield f"event: log\ndata: {json.dumps(item, ensure_ascii=False)}\n\n"

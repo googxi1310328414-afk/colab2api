@@ -23,7 +23,7 @@ const FALLBACK_GPUS = [
   { id: "G4", name: "NVIDIA RTX PRO 6000 (G4 · 96GB)", vram_gb: 96, ram_gb: 176, estimated_cu_per_hr: 13.5, supports_high_mem: false, description: "Blackwell 96GB 显存 · MiniMax-H3 BF16 全精度与高并发旗舰首选" },
   { id: "L4", name: "NVIDIA L4 (24GB)", vram_gb: 24, ram_gb: 53, estimated_cu_per_hr: 4.8, supports_high_mem: false, description: "高性价比 24GB 显存 · Qwen-Image-2.1 / FLUX.2 / vLLM 推荐" },
   { id: "A100", name: "NVIDIA A100 (80GB)", vram_gb: 80, ram_gb: 167, estimated_cu_per_hr: 11.8, supports_high_mem: true, description: "80GB HBM2e · 适合大模型高分辨率推理" },
-  { id: "H100", name: "NVIDIA H100 (80GB)", vram_gb: 80, ram_gb: 167, estimated_cu_per_hr: 15.0, supports_high_mem: true, description: "Hopper 旗舰 80GB · 极致采样吞吐" },
+  { id: "H100", name: "NVIDIA H100 (80GB)", vram_gb: 80, ram_gb: 167, estimated_cu_per_hr: 15.0, supports_high_mem: false, description: "Hopper 旗舰 80GB · 极致采样吞吐（单规格自带大内存）" },
   { id: "T4", name: "NVIDIA T4 (16GB)", vram_gb: 16, ram_gb: 51, estimated_cu_per_hr: 1.9, supports_high_mem: true, description: "经济型 16GB 显存 · 适合轻量 ComfyUI 工作流与调试" },
   { id: "CPU", name: "CPU Runtime", vram_gb: 0, ram_gb: 13, estimated_cu_per_hr: 0.1, supports_high_mem: true, description: "纯 CPU 运行时 · 仅用于低成本验证与轻量脚本" },
 ];
@@ -135,7 +135,7 @@ const STATUS_LABELS = {
   error: { text: "异常", cls: "pill-error" },
 };
 
-const HIGH_MEM_UNSUPPORTED_GPUS = new Set(["G4", "L4", "V5E1", "V6E1"]);
+const HIGH_MEM_UNSUPPORTED_GPUS = new Set(["G4", "L4", "H100", "V5E1", "V6E1"]);
 
 const TOKEN_STATUS_LABELS = {
   valid: { text: "凭证有效", cls: "pill-online" },
@@ -744,6 +744,10 @@ function computeSummaryMetrics() {
     accounts.reduce((sum, a) => sum + (Number(a.usage_rate_cu_hr) || 0), 0);
 
   const onlineNodes = k.online_nodes ?? nodes.filter((n) => n.status === "online").length;
+  const idleNodes = k.idle_nodes ?? nodes.filter((n) => n.status === "idle").length;
+  const activeCloudVms =
+    k.active_cloud_assignments ??
+    accounts.reduce((sum, a) => sum + (Number(a.active_assignments) || 0), 0);
   const totalNodes = k.total_nodes ?? nodes.length;
   const req24h = k.requests_24h ?? d.stats_24h?.total_requests ?? 0;
   const successRate = k.success_rate_24h ?? d.stats_24h?.success_rate ?? null;
@@ -760,6 +764,8 @@ function computeSummaryMetrics() {
     totalCu: hasAnyBalance ? Number(totalCu) : null,
     burnRate: Number(burnRate) || 0,
     onlineNodes: Number(onlineNodes) || 0,
+    idleNodes: Number(idleNodes) || 0,
+    activeCloudVms: Number(activeCloudVms) || 0,
     totalNodes: Number(totalNodes) || 0,
     req24h: Number(req24h) || 0,
     successRate: successRate !== null && successRate !== undefined ? Number(successRate) : null,
@@ -773,7 +779,10 @@ function renderTopTelemetry() {
   const m = computeSummaryMetrics();
   $("topCuBalance").textContent = m.totalCu !== null ? `${fmtNum(m.totalCu, 1)} CU` : "-- CU";
   $("topBurnRate").textContent = `${fmtNum(m.burnRate, 2)} CU/hr`;
-  $("topNodesOnline").textContent = `${m.onlineNodes} / ${m.totalNodes}`;
+  $("topNodesOnline").textContent =
+    m.activeCloudVms > m.onlineNodes
+      ? `${m.onlineNodes} / ${m.totalNodes} (云端 ${m.activeCloudVms})`
+      : `${m.onlineNodes} / ${m.totalNodes}`;
 
   const burning = m.burnRate > 0.001;
   $("topCuMeter").classList.toggle("burning", burning);
@@ -833,7 +842,9 @@ function renderDashboard() {
 
   $("kpiOnlineNodes").innerHTML = `${m.onlineNodes} <small>/ ${m.totalNodes}</small>`;
   const manualCount = state.nodes.filter((n) => n.source === "manual").length;
-  $("kpiNodesSub").textContent = `活跃任务 ${m.activeJobs} · 外部渠道 ${manualCount}`;
+  const cloudPart = m.activeCloudVms > 0 ? `云端存活 ${m.activeCloudVms} 台 · ` : "";
+  const idlePart = m.idleNodes > 0 ? `待续跑 ${m.idleNodes} · ` : "";
+  $("kpiNodesSub").textContent = `${cloudPart}${idlePart}活跃任务 ${m.activeJobs} · 外部渠道 ${manualCount}`;
 
   $("kpiReqCount").innerHTML = `${m.req24h} <small>req</small>`;
   const rateStr = m.successRate !== null ? `${fmtNum(m.successRate, 1)}%` : "--%";
@@ -1043,8 +1054,13 @@ function renderNodes(force = false) {
     const acc = state.accounts.find((a) => a.id === n.account_id);
     const modelsHtml = (n.models || []).map((m) => `<span class="model-chip">${escapeHtml(m)}</span>`).join("");
     const tagsList = Array.isArray(n.tags) ? n.tags : [];
+    const fbGpus = Array.isArray(n.extra_config?.fallback_gpus) ? n.extra_config.fallback_gpus : [];
     const tagsHtml = [
+      n.source === "colab" && n.colab_endpoint && n.status !== "stopped"
+        ? `<span class="tag-chip tag-wake">云端实例存活: ${escapeHtml(n.colab_endpoint)}</span>`
+        : "",
       n.drive_cache_enabled ? `<span class="tag-chip tag-drive">Drive 缓存</span>` : "",
+      fbGpus.length ? `<span class="tag-chip">503 自动降级: ${escapeHtml(fbGpus.join(" → "))}</span>` : "",
       n.wake_on_demand ? `<span class="tag-chip tag-wake">按需唤醒 Wake-on-Demand</span>` : "",
       n.tunnel_mode === "cloudflared_named" ? `<span class="tag-chip">Named Tunnel</span>` : "",
       ...tagsList.map((t) => `<span class="tag-chip">#${escapeHtml(t)}</span>`),
@@ -1107,7 +1123,7 @@ function renderNodes(force = false) {
         <div class="node-card-actions">
           <div class="node-actions-group">
             ${n.source === "colab" && ["stopped", "idle", "error", "offline"].includes(n.status)
-              ? `<button type="button" class="btn btn-xs btn-primary" data-action="deploy" data-id="${escapeHtml(n.id)}">启动 / 部署</button>`
+              ? `<button type="button" class="btn btn-xs btn-primary" data-action="deploy" data-id="${escapeHtml(n.id)}">${n.colab_endpoint ? "继续部署 / 复用实例" : "启动 / 部署"}</button>`
               : ""}
             <button type="button" class="btn btn-xs btn-secondary" data-action="logs" data-id="${escapeHtml(n.id)}">工作台</button>
             <button type="button" class="btn btn-xs btn-ghost" data-action="terminal" data-id="${escapeHtml(n.id)}">终端</button>
@@ -1444,8 +1460,63 @@ function openDeployWizard(preselectRecipe = null, preselectAccountId = null) {
   $("deployHighMem").checked = false;
 
   renderDeployWizardCards();
+  syncDeployFallbackState(true);
   updateDeployDefaultName();
   openModal("deployModal");
+}
+
+function computeFallbackGpus(recipeId, primaryGpu) {
+  const primary = String(primaryGpu || "G4").toUpperCase();
+  const rec = state.recipes.find((r) => r.id === recipeId);
+  const supported = Array.isArray(rec?.supported_gpus) && rec.supported_gpus.length
+    ? rec.supported_gpus.map((g) => String(g).toUpperCase())
+    : ["A100", "G4", "H100", "L4"];
+  // Prefer A100 before H100 when falling back from scarce G4 (80GB VRAM & lower CU/hr)
+  const preferredOrder = primary === "G4"
+    ? ["A100", "H100", "L4", "T4"]
+    : ["A100", "G4", "H100", "L4", "T4"];
+  const allowed = new Set(supported.filter((g) => g !== primary && g !== "CPU"));
+  const ordered = preferredOrder.filter((g) => allowed.has(g));
+  for (const g of allowed) {
+    if (!ordered.includes(g)) ordered.push(g);
+  }
+  return ordered.slice(0, 2);
+}
+
+function syncDeployFallbackState(autoChooseDefault = false) {
+  const chk = $("deployGpuFallback");
+  const lbl = $("deployGpuFallbackLabel");
+  const hint = $("deployGpuFallbackHint");
+  const row = $("deployGpuFallbackRow");
+  if (!chk) return;
+  const gpuId = String(state.wizardGpuTier || "G4").toUpperCase();
+  const cands = computeFallbackGpus(state.wizardRecipeId, gpuId);
+  if (!cands.length) {
+    chk.checked = false;
+    chk.disabled = true;
+    row?.classList.add("is-disabled");
+    lbl.textContent = "无备选";
+    hint.textContent = "当前配方无其他兼容 GPU 备选规格。";
+    return;
+  }
+  chk.disabled = false;
+  row?.classList.remove("is-disabled");
+  const curGpu = state.gpus.find((g) => String(g.id).toUpperCase() === gpuId);
+  const firstCand = state.gpus.find((g) => String(g.id).toUpperCase() === cands[0]);
+  if (autoChooseDefault) {
+    // Auto-enable when first fallback is cheaper or equal CU/hr (e.g. G4 13.5 -> A100 11.8)
+    chk.checked = Boolean(
+      curGpu && firstCand && Number(firstCand.estimated_cu_per_hr) <= Number(curGpu.estimated_cu_per_hr)
+    );
+  }
+  const chainText = cands
+    .map((id) => {
+      const g = state.gpus.find((x) => String(x.id).toUpperCase() === id);
+      return g ? `${id} (~${fmtNum(g.estimated_cu_per_hr, 1)} CU/hr)` : id;
+    })
+    .join(" → ");
+  lbl.textContent = chk.checked ? "已开启" : "关闭";
+  hint.textContent = `当 ${gpuId} 遇到 Google 机房临时满载 (HTTP 503) 时，自动按序尝试：${chainText}。`;
 }
 
 function syncDeployHighMemState() {
@@ -1537,6 +1608,7 @@ function renderDeployWizardCards() {
     ? `约 ${fmtNum(activeGpu.estimated_cu_per_hr, 1)} CU/hr（${activeGpu.vram_gb}GB VRAM）`
     : "-- CU/hr";
   syncDeployHighMemState();
+  syncDeployFallbackState(false);
 }
 
 function updateDeployDefaultName() {
@@ -3055,6 +3127,11 @@ function wireEvents() {
       $("deployHighMemLabel").textContent = e.target.checked ? "已开启" : "关闭";
     }
   });
+  $("deployGpuFallback")?.addEventListener("change", (e) => {
+    if (!e.target.disabled) {
+      $("deployGpuFallbackLabel").textContent = e.target.checked ? "已开启" : "关闭";
+    }
+  });
   $("deployTunnelMode").addEventListener("change", (e) => {
     $("deployNamedTunnelFields").classList.toggle("hidden", e.target.value !== "cloudflared_named");
   });
@@ -3068,6 +3145,8 @@ function wireEvents() {
       const gpuId = String(state.wizardGpuTier || "G4").toUpperCase();
       const useDriveCache = $("deployDriveCache").checked;
       const highMem = !HIGH_MEM_UNSUPPORTED_GPUS.has(gpuId) && !$("deployHighMem").disabled && $("deployHighMem").checked;
+      const useFallback = Boolean($("deployGpuFallback") && !$("deployGpuFallback").disabled && $("deployGpuFallback").checked);
+      const fallbackGpus = useFallback ? computeFallbackGpus(state.wizardRecipeId, gpuId) : [];
       const hfToken = $("deployHfToken").value.trim();
       const tunnelMode = $("deployTunnelMode").value || "cloudflared_quick";
       const cfToken = $("deployCfToken").value.trim();
@@ -3079,6 +3158,7 @@ function wireEvents() {
       }
 
       const extra_config = { use_drive_cache: useDriveCache };
+      if (fallbackGpus.length) extra_config.fallback_gpus = fallbackGpus;
       if (hfToken) extra_config.hf_token = hfToken;
       if (tunnelMode === "cloudflared_named") {
         extra_config.cloudflared_token = cfToken;

@@ -1,0 +1,242 @@
+# Colab2API
+
+> [English](./README.md) | **简体中文**
+
+**面向 Linux 服务器与无头环境的一键式 Google Colab 算力池与多协议 AI 管理网关（`OpenAI /v1` · `Gemini /v1beta` · `MCP /mcp`）**
+
+对标 `sub2api / new-api / CLIProxyAPI` 的交互与网关治理理念，将多个 Google Colab GPU 运行时（`G4` RTX PRO 6000 96GB、`L4` 24GB、`A100` 80GB、`H100` 80GB、`T4` 16GB）以及任意外部 ComfyUI / Diffusers / vLLM 节点统一编排到同一套生产级 API 网关背后——内置独立文件式多账号 OAuth2 凭证库、5 种路由调度策略、三态熔断器、可扩展配方市场 + ComfyUI 工作流 JSON 自动导入器、可选管理员密码保护，以及亮/暗双主题零构建 Web 控制台。
+
+---
+
+## 核心特性
+
+### 1. 内置与自定义模型配方（Recipe Studio）
+- **`minimax-h3`**：ComfyUI + `Comfy-Org/MiniMax-H3`（BF16 无损剪枝 / cu130 INT8 音视频联合生成 + 32kHz 原生立体声，支持文生 / 首帧图生 / 首尾帧过渡、4 步与 8 步 Turbo LoRA 及原生 20 步）。
+- **`qwen-image-2.1`**：原生 FastAPI + Diffusers（`Qwen/Qwen-Image-2.1-Turbo` 8 步与 `Qwen/Qwen-Image-2.1` 40 步），统一支持文生图、多图参考指令改图与 `n=1..4` 批量生成。
+- **`flux-2`**：FLUX.2 高画质生图配方（`flux-2` / `flux-2-dev` / `flux-2-schnell`），支持 Google Drive 权重暂存缓存与 `HF_TOKEN` 注入。
+- **`vllm-openai`**：在 Colab `L4 / A100 / G4 / H100` 一键拉起 vLLM OpenAI 兼容推理服务，通过 `POST /v1/chat/completions` 实现上游真实 SSE 流式 Token 透传。
+- **`comfyui-base`**：任意 GPU 上的纯净最新版 ComfyUI + Cloudflare Tunnel 基础环境。
+- **自定义配方 & ComfyUI 工作流 JSON 自动导入器**：支持克隆/编辑任意配方脚本，或直接上传/粘贴 ComfyUI API 格式工作流 JSON，自动扫描并绑定 `prompt / negative_prompt / seed / steps / cfg / width / height / image` 参数，一键发布为标准 `/v1/*` 可调用模型。
+
+### 2. 多协议 AI 网关
+- **OpenAI 兼容接口（`/v1/*`）**：`GET /v1/models`、`POST /v1/images/generations`、`POST /v1/images/edits`、`POST /v1/videos/generations`、`GET /v1/videos/generations/{job_id}`、`POST /v1/chat/completions`（支持流式 SSE 增量进度与 vLLM 真流式透传）。
+- **Gemini 兼容适配器（`/v1beta/*`）**：`GET /v1beta/models`、`POST /v1beta/models/{model}:generateContent`、`POST /v1beta/models/{model}:predict`（支持 `x-goog-api-key`、`?key=` 或 `Bearer` 鉴权）。
+- **原生 Streamable HTTP MCP 服务器（`/mcp`）**：纯 FastAPI 零额外依赖实现的 JSON-RPC 2.0 MCP 服务，暴露 7 个工具（`list_models`、`list_gpu_nodes`、`get_cu_balance`、`generate_image`、`generate_video`、`get_job_status`、`stop_gpu_node`），可直接接入 Claude Desktop、Cursor 与 Antigravity。
+
+### 3. 企业级调度、可靠性与防漏计费保护
+- **5 种路由调度策略**：`least-busy`（最小负载优先）、`round-robin`（轮询均衡）、`weighted-priority`（严格优先级分层 + 同层加权）、`fill-first`（紧凑装箱省 CU）、`sticky-session`（带故障回退保护的会话粘性亲和）。
+- **模型别名映射与重定向**：支持精确、前缀与通配符规则（默认内置 `dall-e-3 → qwen-image-2.1-turbo`、`sora-2 → minimax-h3`）。
+- **三态熔断器与令牌治理**：`closed / open / half_open` 指数退避熔断、批量一键测活、可选 Wake-on-Demand 按需唤醒；支持每令牌滑动窗口 RPM（`429 + Retry-After`）、令牌与节点双层并发槽位锁、有效期、CIDR IP 白名单（兼容反代 `X-Forwarded-For`）、失败任务自动退配额。
+- **异步批量任务 & Webhook 告警**：受控并发任务队列、自动重试与批量提交；支持飞书 / Slack / Discord / 通用 HMAC 签名告警。
+- **算力与连接自愈**：实时计算单元（CU）与小时消耗监控、游离 `[?]` 云端实例自动发现（一键接管或立即停机）、节点级闲置自动停机看门狗、一键紧急全停（Stop All）、Colab 代理 JWT ~1h 自动续期、无损隧道刷新（仅重启 `cloudflared`，不杀模型不丢显存），以及跨平台 Ed25519 SSH-over-WS 备用隧道。
+
+### 4. Precision Studio Web 管理控制台
+- 零构建、零 CDN 依赖，内网/离线环境同样完整可用。
+- 支持 **Mineral Light（亮色）** 与 **Obsidian Precision Dark（暗色）** 双主题切换、`Ctrl/Cmd+K` 全局命令面板、4 张零 CDN SVG 实时统计图表（24h/7d 流量、延迟、CU 消耗、模型分布）。
+- **3 标签页节点工作台抽屉**：实时 SSE 部署日志流 + 远程 Bash/Python 终端 + 远程 `/content` 文件浏览器（上传/下载/删除/日志快览）。
+- **完整运维工具链**：在线双模式演练场（MiniMax-H3 音视频监视器与 32kHz 立体声频谱条 + Qwen-Image-2.1 改图前后对比滑块 & Raw API/MCP 调试器）、审计日志滑出式 Payload 检视/cURL 生成/一键重放/导出、脱敏配置备份恢复（带 `dry_run` 差异预览），以及可选 `scrypt + HttpOnly` 管理员密码锁。
+
+---
+
+## Linux 服务器生产部署
+
+### 方式一：Docker Compose（推荐）
+
+```bash
+git clone https://github.com/googxi1310328414-afk/colab2api.git
+cd colab2api
+cp .env.example .env
+
+# 强烈建议在公网或局域网服务器上设置管理员密码：
+# 编辑 .env 设置 COLAB2API_ADMIN_PASSWORD=<强密码>
+docker compose up -d --build
+
+# 验证网关健康状态
+curl -fsS http://127.0.0.1:7860/health
+```
+
+持久化数据保存在 `./data`（SQLite 数据库、按账号隔离的 OAuth 凭证库 JSON、Ed25519 SSH 备用密钥）和 `./outputs`（生成的 MP4 / PNG 媒体文件）。
+
+### 方式二：Linux 原生运行 + `start_gateway.sh`
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install --upgrade pip
+.venv/bin/pip install -r requirements.txt
+cp .env.example .env
+
+chmod +x start_gateway.sh
+
+# 前台运行（自动探测端口并等待 GET /health 返回 200）
+./start_gateway.sh --host 0.0.0.0 --port 7860
+
+# 后台守护模式（日志写入 data/colab2api.log，PID 写入 data/colab2api.pid）
+./start_gateway.sh --daemon --port 7860
+./start_gateway.sh --status
+./start_gateway.sh --stop
+```
+
+### 方式三：`systemd` 守护进程 + Nginx HTTPS 反向代理
+
+```bash
+sudo useradd --system --create-home --shell /usr/sbin/nologin colab2api
+sudo mkdir -p /opt/colab2api
+sudo cp -r . /opt/colab2api
+sudo chown -R colab2api:colab2api /opt/colab2api
+
+sudo -u colab2api python3 -m venv /opt/colab2api/.venv
+sudo -u colab2api /opt/colab2api/.venv/bin/pip install -r /opt/colab2api/requirements.txt
+sudo -u colab2api cp /opt/colab2api/.env.example /opt/colab2api/.env
+
+sudo cp deploy/colab2api.service /etc/systemd/system/colab2api.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now colab2api
+sudo systemctl status colab2api
+```
+
+随后参考 [`deploy/nginx.conf.example`](deploy/nginx.conf.example) 配置 Nginx HTTPS 反代到 `127.0.0.1:7860`（已配好 SSE 实时日志与 vLLM 流式所需的 `proxy_buffering off`、WebSocket Upgrade、`X-Forwarded-Proto https` 以及 `client_max_body_size 50m`）。
+
+### 方式四：Windows 本地快速启动
+
+直接双击 [`start_gateway.bat`](start_gateway.bat)（自动探测 `.venv` / Miniconda / PATH 中的 Python，校验核心依赖与端口占用，等待 `GET /health` 返回 `200` 后再自动打开浏览器）。
+
+---
+
+## 无头 Linux 服务器多账号 OAuth 接入
+
+Colab2API 将每个 Google Colab 账号保存在独立的凭证文件（`data/credentials/<account_id>.json`，POSIX `0600` 权限），完全不依赖桌面环境或系统 Keyring：
+
+1. 打开 Web 控制台 → **账号池（Accounts）** → **+ 接入 Colab 账号**。
+2. 点击 **生成 Google 授权链接**（采用 Google Cloud SDK 远程回调模式 + PKCE 保护，在无头 VPS、Docker 与内网服务器上均可直接使用）。
+3. 在你本机浏览器中打开该链接并同意 Colab 授权，复制 Google 返回的授权码，粘贴回控制台 Step 2，点击 **完成授权并同步配额** 即可。
+4. 同时也支持直接**上传凭证 JSON**、挂载服务器 **ADC 文件路径**，或在本地桌面环境从系统 Keyring 一键迁移导入。
+
+---
+
+## 安全与管理员登录锁
+
+- 本地开发默认免密开放，方便快速上手。
+- **部署到局域网或公网 Linux 服务器时，强烈建议开启管理员登录锁**（二选一）：
+  - 在 `.env` 中配置 `COLAB2API_ADMIN_PASSWORD=<强密码>`；或
+  - 进入 Web 控制台 → **日志与设置（Logs & Settings）** → **控制台安全锁** 在线设置。
+- 开启后，所有 `/admin/api/*` 管理接口均需携带签名 `HttpOnly` Cookie（在 HTTPS 反代下自动附带 `Secure` 属性）或自动化脚本使用的 `X-Admin-Token` 请求头；同时 CORS 会自动收紧，不再使用通配符放行。
+
+---
+
+## 客户端接入示例
+
+### OpenAI Python SDK（生图、视频与 vLLM 流式对话）
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="https://gpu.example.com/v1",
+    api_key="sk-colab2api-default-...",
+)
+
+# 1. 调用 Qwen-Image-2.1-Turbo 或 FLUX.2 生图
+img = client.images.generate(
+    model="qwen-image-2.1-turbo",
+    prompt="极简主义清水混凝土工作室，高山晨雾，中画幅电影胶片质感",
+    size="1344x768",
+)
+print(img.data[0].url)
+
+# 2. 流式调用部署在 Colab 上的 vllm-openai 大模型节点
+stream = client.chat.completions.create(
+    model="vllm-openai",
+    messages=[{"role": "user", "content": "简明扼要地解释什么是 Speculative Decoding。"}],
+    stream=True,
+)
+for chunk in stream:
+    delta = chunk.choices[0].delta.content
+    if delta:
+        print(delta, end="", flush=True)
+```
+
+### Gemini `/v1beta` REST 接入
+
+```bash
+curl -X POST "https://gpu.example.com/v1beta/models/qwen-image-2.1-turbo:generateContent" \
+  -H "x-goog-api-key: sk-colab2api-default-..." \
+  -H "Content-Type: application/json" \
+  -d '{"contents":[{"role":"user","parts":[{"text":"阳极氧化铝合金合成器微距特写，柔和棚拍光"}]}]}'
+```
+
+### MCP 服务器接入（`/mcp` — Claude Desktop / Cursor / Antigravity）
+
+```json
+{
+  "mcpServers": {
+    "colab2api": {
+      "type": "streamable-http",
+      "url": "https://gpu.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer sk-colab2api-default-..."
+      }
+    }
+  }
+}
+```
+
+### New API / Cherry Studio 上游渠道接入
+- **渠道类型**：OpenAI 兼容（Custom / OpenAI）
+- **Base URL**：`https://<你的域名或IP>:7860/v1`
+- **API Key**：在 Colab2API「令牌与接入」中创建的 `sk-colab2api-...` 令牌
+- **模型列表**：点击自动拉取 `/v1/models`（包含所有内置、自定义与别名映射模型）
+
+---
+
+## 项目目录结构
+
+```text
+colab2api/
+├── main.py                         # FastAPI 入口、AdminAuth 与动态 CORS 中间件、/health
+├── start_gateway.sh                # Linux/macOS 启动脚本（前台与 --daemon 守护模式）
+├── start_gateway.bat               # Windows 智能启动脚本（Python 探测 + /health 就绪等待）
+├── Dockerfile                      # Python 3.12 Slim 非 root 容器镜像 + HEALTHCHECK
+├── docker-compose.yml              # 生产编排文件（持久化挂载 ./data 与 ./outputs）
+├── requirements.txt                # Linux 服务器精简 Python 依赖清单
+├── .env.example                    # 环境变量配置模板
+├── deploy/
+│   ├── colab2api.service           # systemd 安全加固服务配置
+│   └── nginx.conf.example          # Nginx HTTPS 反代示例（SSE / WebSocket 调优）
+├── colab2api/
+│   ├── db.py / schemas.py          # SQLite WAL + Schema v2 增量迁移 + Pydantic v2 模型
+│   ├── oauth_vault.py              # 独立文件式多账号 OAuth 凭证库与 PKCE 网页授权
+│   ├── colab_engine.py             # Python 原生 Colab SDK、JWT 续期、Drive Hook、远程终端/文件
+│   ├── ssh_bridge.py               # 跨平台 SSH-over-WS ProxyCommand 桥接工具
+│   ├── colab_manager.py            # 节点部署编排器、实时 SSE 日志广播与闲置自动停机看门狗
+│   ├── recipes.py                  # 内置配方（MiniMax-H3、Qwen-Image-2.1、FLUX.2、vLLM、ComfyUI）
+│   ├── recipe_studio.py            # 自定义配方增删改查、克隆与 ComfyUI 工作流 JSON 自动导入器
+│   ├── router.py / rate_limiter.py # 5 种路由策略、模型映射、三态熔断器、限流槽位与任务队列
+│   ├── routes_openai.py            # /v1/* 网关、vLLM SSE 真流式透传与自定义工作流执行
+│   ├── routes_protocols.py         # Gemini /v1beta/* 适配与纯 FastAPI Streamable HTTP /mcp
+│   ├── routes_admin.py             # 管理台 API、日志检视/重放、配置导入导出与鉴权接口
+│   ├── config_io.py                # 脱敏配置导出与 dry-run 差异预览导入
+│   ├── admin_auth.py               # scrypt + HMAC HttpOnly 会话 / X-Admin-Token 与动态 CORS
+│   └── webhooks.py                 # 飞书 / Slack / Discord / 通用 HMAC 异步告警分发器
+├── web/
+│   ├── index.html / styles.css / app.js # 零构建亮/暗双主题 Precision Studio SPA
+│   └── js/
+│       ├── charts.js               # 零 CDN 主题自适应 SVG 监控图表
+│       ├── vm_drawer.js            # 3 标签页远程工作台（SSE 日志 / 终端 / 文件浏览器）
+│       ├── routing_views.js        # 路由与映射、批量任务队列与 Webhook 告警界面
+│       ├── recipe_studio.js        # 配方市场、ComfyUI 导入器、配置备份与管理登录页
+│       ├── command_palette.js      # Ctrl/Cmd+K 全局命令面板与统一确认弹窗
+│       └── log_inspector.js        # 审计日志 Payload 检视器、cURL 生成、重放与导出
+└── tests/                          # 4 套完整自动化回归与高并发故障转移压测套件（全程 Mock 零计费）
+```
+
+---
+
+## 运行自动化测试（全程 Mock，不消耗任何 Colab 算力）
+
+```bash
+python -W error::ResourceWarning -m unittest discover -s tests -v
+```
+
+## 开源协议
+
+基于 [MIT License](./LICENSE) 开源。使用 Google Colab 算力时请遵守 Google Colab 服务条款，并在不使用节点时利用内置的「闲置自动停机」或「紧急全停」功能避免不必要的计算单元消耗。

@@ -1,5 +1,7 @@
 # Colab2API
 
+> **English** | [简体中文](./README_CN.md)
+
 **Headless-Ready Google Colab GPU Pool & Multi-Protocol AI Gateway (`OpenAI /v1` · `Gemini /v1beta` · `MCP /mcp`)**
 
 Orchestrate multiple Google Colab GPU runtimes (`G4` RTX PRO 6000 96GB, `L4` 24GB, `A100` 80GB, `H100` 80GB, `T4` 16GB) or external ComfyUI / Diffusers / vLLM endpoints behind a single production-grade gateway — complete with per-account OAuth2 credential vaults, 5 enterprise routing strategies, 3-state circuit breakers, Recipe Studio + ComfyUI Workflow JSON auto-importer, optional Admin Password Protection, and a Dual Light/Dark Precision Studio Web Console.
@@ -34,7 +36,7 @@ Orchestrate multiple Google Colab GPU runtimes (`G4` RTX PRO 6000 96GB, `L4` 24G
 ### Option 1: Docker Compose (Recommended)
 
 ```bash
-git clone <your-repo-url> colab2api
+git clone https://github.com/googxi1310328414-afk/colab2api.git
 cd colab2api
 cp .env.example .env
 

@@ -178,6 +178,7 @@ const state = {
   // Deploy wizard
   wizardRecipeId: "minimax-h3",
   wizardGpuTier: "G4",
+  wizardFallbackTouched: false,
 
   // Adopt modal
   adoptContext: null,
@@ -1458,6 +1459,7 @@ function openDeployWizard(preselectRecipe = null, preselectAccountId = null) {
   $("deployCfToken").value = "";
   $("deployCustomDomain").value = "";
   $("deployHighMem").checked = false;
+  state.wizardFallbackTouched = false;
 
   renderDeployWizardCards();
   syncDeployFallbackState(true);
@@ -1486,9 +1488,11 @@ function computeFallbackGpus(recipeId, primaryGpu) {
   const supported = Array.isArray(rec?.supported_gpus) && rec.supported_gpus.length
     ? rec.supported_gpus.map((g) => String(g).toUpperCase())
     : ["A100", "G4", "H100", "L4"];
-  // Prefer A100 before H100 when falling back from scarce G4 (80GB VRAM & lower CU/hr)
+  // Prefer A100 before H100 from scarce G4, and L4 first from budget T4
   const preferredOrder = primary === "G4"
     ? ["A100", "H100", "L4", "T4"]
+    : primary === "T4"
+    ? ["L4", "A100", "G4", "H100"]
     : ["A100", "G4", "H100", "L4", "T4"];
   const allowed = new Set(supported.filter((g) => g !== primary && g !== "CPU"));
   const ordered = preferredOrder.filter((g) => allowed.has(g));
@@ -1623,7 +1627,7 @@ function renderDeployWizardCards() {
     ? `约 ${fmtNum(activeGpu.estimated_cu_per_hr, 1)} CU/hr（${activeGpu.vram_gb}GB VRAM）`
     : "-- CU/hr";
   syncDeployHighMemState();
-  syncDeployFallbackState(false);
+  syncDeployFallbackState(!state.wizardFallbackTouched);
 }
 
 function updateDeployDefaultName() {
@@ -2528,7 +2532,7 @@ function getVideoUrl(clip) {
   return clip.video_url || clip.output_url || (clip.filename ? `/media/${clip.filename}` : "");
 }
 
-function selectH3Clip(clip) {
+function applyH3Preview(clip) {
   state.h3.currentClip = clip;
   const player = $("h3Player");
   const empty = $("h3EmptyMonitor");
@@ -2563,6 +2567,10 @@ function selectH3Clip(clip) {
   dl.href = url;
   dl.download = clip.filename || "minimax_h3.mp4";
   reuse.disabled = false;
+}
+
+function selectH3Clip(clip) {
+  applyH3Preview(clip);
   renderH3Reel(false);
 }
 
@@ -2575,27 +2583,14 @@ function renderH3Reel(autoSelectFirst = false) {
 
   if (!videos.length) {
     strip.innerHTML = `<div class="field-hint" style="padding:10px 4px;">暂无本地视频成片记录</div>`;
-    if (autoSelectFirst) selectH3Clip(null);
+    if (autoSelectFirst || state.h3.currentClip) applyH3Preview(null);
     return;
   }
 
-  if (autoSelectFirst || !state.h3.currentClip) {
-    state.h3.currentClip = videos[0];
-    // Avoid infinite recursion by updating player directly when called from initial load
-    const clip = videos[0];
-    const url = getVideoUrl(clip);
-    $("h3EmptyMonitor").classList.add("hidden");
-    const player = $("h3Player");
-    player.classList.remove("hidden");
-    if (player.getAttribute("src") !== url) player.src = url;
-    $("h3ClipSpecs").innerHTML = `
-      <span>${clip.width || 1344}×${clip.height || 768}</span>
-      <span>${clip.frames || "--"}f (${clip.duration ? Number(clip.duration).toFixed(2) : "--"}s)</span>
-      <span>${escapeHtml((clip.precision || "bf16").toUpperCase())} · ${clip.total_steps || clip.steps || 8}步</span>
-      ${clip.file_size_mb ? `<span>${clip.file_size_mb} MB</span>` : ""}`;
-    $("btnH3Download").href = url;
-    $("btnH3Download").download = clip.filename || "minimax_h3.mp4";
-    $("btnH3Reuse").disabled = false;
+  const curIdExisting = state.h3.currentClip?.id || state.h3.currentClip?.job_id;
+  const curStillExists = curIdExisting && videos.some((v) => (v.id || v.job_id) === curIdExisting);
+  if (autoSelectFirst || !curStillExists) {
+    applyH3Preview(videos[0]);
   }
 
   strip.innerHTML = "";
@@ -2608,7 +2603,7 @@ function renderH3Reel(autoSelectFirst = false) {
       <button type="button" class="reel-del" title="删除">×</button>
       <div class="reel-prompt">${escapeHtml(item.prompt || item.filename || itemId)}</div>
       <div class="reel-meta mono">
-        <span class="reel-tag">${escapeHtml((item.precision || "bf16").toUpperCase())} · ${item.total_steps || item.steps || 8}s</span>
+        <span class="reel-tag">${escapeHtml((item.precision || "bf16").toUpperCase())} · ${item.total_steps || item.steps || 8}步</span>
         <span>${item.width || 1344}×${item.height || 768} · ${item.duration ? Number(item.duration).toFixed(1) : "--"}s</span>
       </div>`;
     card.addEventListener("click", () => selectH3Clip(item));
@@ -2791,7 +2786,7 @@ function renderQwenBatchGrid(imagesList, activeUrl) {
   });
 }
 
-function selectQwenImage(job) {
+function applyQwenPreview(job) {
   state.qwen.currentImage = job;
   const img = $("qwenPreviewImg");
   const empty = $("qwenEmptyMonitor");
@@ -2801,13 +2796,17 @@ function selectQwenImage(job) {
   const toEdit = $("btnQwenToEdit");
 
   if (!job) {
+    state.qwen.batchImages = [];
+    state.qwen.compareMode = false;
     img.classList.add("hidden");
+    img.removeAttribute("src");
     $("qwenCompareWrap")?.classList.add("hidden");
     $("btnQwenCompareToggle")?.classList.add("hidden");
     $("qwenBatchResultsPanel")?.classList.add("hidden");
     empty.classList.remove("hidden");
     specs.innerHTML = "<span>尚未生成图像</span>";
     dl.href = "#";
+    dl.removeAttribute("download");
     reuse.disabled = true;
     toEdit.disabled = true;
     return;
@@ -2830,7 +2829,7 @@ function selectQwenImage(job) {
   specs.innerHTML = `
     <span>${escapeHtml(job.model || "qwen-image-2.1-turbo")}</span>
     <span>${job.width || 1024}×${job.height || 1024}</span>
-    <span>${job.total_steps || 8}步</span>
+    <span>${job.total_steps || job.steps || 8}步</span>
     ${batchImgs.length > 1 ? `<span>批量 ${batchImgs.length} 张</span>` : ""}
     ${job.elapsed_sec ? `<span>耗时 ${Number(job.elapsed_sec).toFixed(1)}s</span>` : ""}
     ${job.seed !== null && job.seed !== undefined ? `<span>Seed ${job.seed}</span>` : ""}
@@ -2839,6 +2838,10 @@ function selectQwenImage(job) {
   dl.download = job.filename || "qwen_image.png";
   reuse.disabled = false;
   toEdit.disabled = false;
+}
+
+function selectQwenImage(job) {
+  applyQwenPreview(job);
   renderQwenGallery();
 }
 
@@ -2851,20 +2854,14 @@ function renderQwenGallery() {
 
   if (!images.length) {
     strip.innerHTML = `<div class="field-hint" style="padding:10px 4px;">暂无本地图片记录，生成后将自动保存至此处</div>`;
+    applyQwenPreview(null);
     return;
   }
 
-  if (!state.qwen.currentImage) {
-    state.qwen.currentImage = images[0];
-    const url = getImageUrl(images[0]);
-    $("qwenEmptyMonitor").classList.add("hidden");
-    const img = $("qwenPreviewImg");
-    img.classList.remove("hidden");
-    img.src = url;
-    $("btnQwenDownload").href = url;
-    $("btnQwenDownload").download = images[0].filename || "qwen_image.png";
-    $("btnQwenReuse").disabled = false;
-    $("btnQwenToEdit").disabled = false;
+  const curIdExisting = state.qwen.currentImage?.id || state.qwen.currentImage?.job_id;
+  const curMatch = curIdExisting ? images.find((im) => (im.id || im.job_id) === curIdExisting) : null;
+  if (!curMatch) {
+    applyQwenPreview(images[0]);
   }
 
   strip.innerHTML = "";
@@ -3145,6 +3142,7 @@ function wireEvents() {
   });
   $("deployGpuFallback")?.addEventListener("change", (e) => {
     if (!e.target.disabled) {
+      state.wizardFallbackTouched = true;
       $("deployGpuFallbackLabel").textContent = e.target.checked ? "已开启" : "关闭";
     }
   });

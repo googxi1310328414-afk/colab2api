@@ -75,7 +75,9 @@ export function createWorkbenchDrawer(deps) {
     reconnectTimer: null,
     reconnectDelayMs: 1500,
     metaTimer: null,
-    logEntries: [], // { ts, level, stage, message, raw }
+    nodeMissing: false,
+    logEntries: [], // { ts, level, stage, message }
+    seenLogKeys: new Set(),
     logFilterLevel: "all",
     logSearch: "",
     autoScroll: true,
@@ -321,18 +323,27 @@ export function createWorkbenchDrawer(deps) {
     }
   }
 
+  function logEntryKey(entry) {
+    return `${entry.ts}|${entry.level}|${entry.stage}|${entry.message}`;
+  }
+
+  function trimLogBuffer() {
+    if (wb.logEntries.length > 2000) {
+      wb.logEntries = wb.logEntries.slice(-1500);
+      wb.seenLogKeys = new Set(wb.logEntries.map(logEntryKey));
+    }
+  }
+
   function pushLogEntry(raw) {
     const parsed = parseEntry(raw);
     if (!parsed.message && !parsed.stage) return;
-    // Prevent duplicate adjacent replay lines
-    const last = wb.logEntries[wb.logEntries.length - 1];
-    if (last && last.ts === parsed.ts && last.message === parsed.message && last.stage === parsed.stage) {
+    const key = logEntryKey(parsed);
+    if (wb.seenLogKeys.has(key)) {
       return;
     }
+    wb.seenLogKeys.add(key);
     wb.logEntries.push(parsed);
-    if (wb.logEntries.length > 2000) {
-      wb.logEntries = wb.logEntries.slice(-1500);
-    }
+    trimLogBuffer();
     renderLogs();
   }
 
@@ -349,7 +360,7 @@ export function createWorkbenchDrawer(deps) {
 
   function connectSse(nodeId) {
     stopSseOnly();
-    if (wb.nodeId !== nodeId) return;
+    if (wb.nodeId !== nodeId || wb.nodeMissing) return;
 
     if (typeof window.EventSource !== "function") {
       setSsePill("轮询模式", "pill-idle");
@@ -393,8 +404,7 @@ export function createWorkbenchDrawer(deps) {
       es.onerror = () => {
         if (wb.nodeId !== nodeId) return;
         stopSseOnly();
-        const nodesList = window.Colab2APIState?.nodes;
-        if (Array.isArray(nodesList) && nodesList.length && !getNodeById(nodeId)) {
+        if (wb.nodeMissing) {
           setSsePill("节点已删除", "pill-idle");
           return;
         }
@@ -402,7 +412,7 @@ export function createWorkbenchDrawer(deps) {
         const delay = wb.reconnectDelayMs;
         wb.reconnectDelayMs = Math.min(10000, Math.round(wb.reconnectDelayMs * 1.6));
         wb.reconnectTimer = setTimeout(() => {
-          if (wb.nodeId === nodeId) connectSse(nodeId);
+          if (wb.nodeId === nodeId && !wb.nodeMissing) connectSse(nodeId);
         }, delay);
       };
     } catch (_) {
@@ -434,17 +444,38 @@ export function createWorkbenchDrawer(deps) {
       if (includeLogs) {
         const entries = Array.isArray(data?.logs) ? data.logs : [];
         if (entries.length) {
-          wb.logEntries = entries.map(parseEntry);
+          const merged = [];
+          const seen = new Set();
+          for (const raw of entries) {
+            const p = parseEntry(raw);
+            if (!p.message && !p.stage) continue;
+            const k = logEntryKey(p);
+            if (!seen.has(k)) {
+              seen.add(k);
+              merged.push(p);
+            }
+          }
+          for (const existing of wb.logEntries) {
+            const k = logEntryKey(existing);
+            if (!seen.has(k)) {
+              seen.add(k);
+              merged.push(existing);
+            }
+          }
+          wb.logEntries = merged;
+          wb.seenLogKeys = seen;
+          trimLogBuffer();
         }
         renderLogs();
       }
     } catch (err) {
       const msg = String(err?.message || "");
       if (err?.status === 404 || msg.includes("404") || /not found/i.test(msg)) {
+        wb.nodeMissing = true;
         stopSseOnly();
-        if (wb.pollTimer) {
-          clearInterval(wb.pollTimer);
-          wb.pollTimer = null;
+        if (wb.metaTimer) {
+          clearInterval(wb.metaTimer);
+          wb.metaTimer = null;
         }
         setSsePill("节点已删除", "pill-idle");
       }
@@ -829,7 +860,9 @@ export function createWorkbenchDrawer(deps) {
   function open(nodeId, initialTab = "logs") {
     close(false);
     wb.nodeId = nodeId;
+    wb.nodeMissing = false;
     wb.logEntries = [];
+    wb.seenLogKeys = new Set();
     wb.reconnectDelayMs = 1500;
     wb.currentPath = "content";
     wb.filesLoadedForNode = null;
@@ -912,6 +945,7 @@ export function createWorkbenchDrawer(deps) {
       try {
         await apiFetch(`/admin/api/nodes/${encodeURIComponent(id)}/deploy`, { method: "POST" });
         wb.logEntries = [];
+        wb.seenLogKeys.clear();
         renderLogs();
         $("drawerErrorBar")?.classList.add("hidden");
         toast("已重新启动一键部署任务", "ok");
@@ -960,6 +994,7 @@ export function createWorkbenchDrawer(deps) {
 
     $("btnWbClearLogs")?.addEventListener("click", () => {
       wb.logEntries = [];
+      wb.seenLogKeys.clear();
       renderLogs();
     });
 

@@ -2330,6 +2330,8 @@ class GatewayRouter:
         if not node or not node.public_url:
             return None
 
+        probed_url = node.public_url.rstrip("/")
+        probe_started_at = utc_now_iso()
         auth_token = (node.extra_config or {}).get("auth_token")
         health = await fetch_node_health(
             node.public_url,
@@ -2341,15 +2343,33 @@ class GatewayRouter:
             timeout=10.0,
         )
 
+        # Guard against stale probes completing while tunnel refresh / stop / redeploy / token recovery updated the node
+        latest = self.db.get_node(node_id)
+        latest_auth = (latest.extra_config or {}).get("auth_token") if latest is not None else None
+        if (
+            latest is None
+            or latest.status in ("provisioning", "installing", "downloading", "starting", "stopping", "stopped")
+            or (latest.public_url or "").rstrip("/") != probed_url
+            or (
+                not health["online"]
+                and (
+                    (bool(latest.last_health_at) and latest.last_health_at > probe_started_at)
+                    or latest_auth != auth_token
+                )
+            )
+        ):
+            health["stale"] = True
+            return health
+
         if health["online"]:
             self.record_node_success(
                 node.id,
                 from_health_check=True,
                 health_updates={
-                    "gpu_name": health.get("gpu_name") or node.gpu_name,
-                    "vram_total_gb": health.get("vram_total_gb") or node.vram_total_gb,
+                    "gpu_name": health.get("gpu_name") or latest.gpu_name,
+                    "vram_total_gb": health.get("vram_total_gb") or latest.vram_total_gb,
                     "vram_used_gb": health.get("vram_used_gb") or 0.0,
-                    "ram_total_gb": health.get("ram_total_gb") or node.ram_total_gb,
+                    "ram_total_gb": health.get("ram_total_gb") or latest.ram_total_gb,
                     "ram_used_gb": health.get("ram_used_gb") or 0.0,
                     "queue_running": int(health.get("queue_running") or 0),
                     "queue_pending": int(health.get("queue_pending") or 0),

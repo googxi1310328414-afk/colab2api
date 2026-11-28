@@ -880,6 +880,8 @@ HEALTH_PATH = {health_path_repr}
 CF_TOKEN = {cf_token_repr}
 CUSTOM_DOMAIN = {custom_domain_repr}
 WORKER_AUTH_TOKEN = {auth_token_repr}
+if not WORKER_AUTH_TOKEN and globals().get("WORKER_TOKEN"):
+    WORKER_AUTH_TOKEN = str(globals().get("WORKER_TOKEN") or "").strip()
 
 def _http_probe(target_url, timeout=4):
     headers = {{}}
@@ -1866,12 +1868,26 @@ import urllib.request
 
 SERVER_PATH = "/content/qwen_image_server.py"
 SERVER_LOG = "/content/qwen_server.log"
+TOKEN_FILE = "/content/qwen_worker_token.txt"
 WORKER_TOKEN = {auth_token_repr}
 HF_TOKEN = {hf_token_repr}
 
 print("Writing Qwen-Image-2.1 worker server to " + SERVER_PATH + " ...", flush=True)
 with open(SERVER_PATH, "w", encoding="utf-8") as f:
     f.write({server_repr})
+
+if WORKER_TOKEN:
+    with open(TOKEN_FILE, "w", encoding="utf-8") as tf:
+        tf.write(WORKER_TOKEN + "\\n")
+    try:
+        os.chmod(TOKEN_FILE, 0o600)
+    except OSError:
+        pass
+elif os.path.exists(TOKEN_FILE):
+    try:
+        os.unlink(TOKEN_FILE)
+    except OSError:
+        pass
 
 subprocess.run("pkill -f '[q]wen_image_server.py' || true", shell=True)
 subprocess.run("pkill -f '[c]loudflared tunnel' || true", shell=True)
@@ -1950,8 +1966,22 @@ import urllib.request
 
 SERVER_PATH = "/content/qwen_image_server.py"
 SERVER_LOG = "/content/qwen_server.log"
+TOKEN_FILE = "/content/qwen_worker_token.txt"
 WORKER_TOKEN = {auth_token_repr}
 HF_TOKEN = {hf_token_repr}
+
+if WORKER_TOKEN:
+    with open(TOKEN_FILE, "w", encoding="utf-8") as tf:
+        tf.write(WORKER_TOKEN + "\\n")
+    try:
+        os.chmod(TOKEN_FILE, 0o600)
+    except OSError:
+        pass
+elif os.path.isfile(TOKEN_FILE):
+    try:
+        WORKER_TOKEN = open(TOKEN_FILE, "r", encoding="utf-8").read().strip()
+    except OSError:
+        pass
 
 
 def _is_qwen_healthy():
@@ -2522,6 +2552,7 @@ import urllib.request
 
 SERVER_PATH = "/content/flux2_server.py"
 SERVER_LOG = "/content/flux2_server.log"
+TOKEN_FILE = "/content/flux2_worker_token.txt"
 WORKER_TOKEN = {auth_token_repr}
 HF_TOKEN = {hf_token_repr}
 HF_REPO_DEV = {repo_dev_repr}
@@ -2530,7 +2561,20 @@ HF_REPO_SCHNELL = {repo_schnell_repr}
 with open(SERVER_PATH, "w", encoding="utf-8") as f:
     f.write({server_repr})
 
-subprocess.run("pkill -f 'flux2_server.py' || true", shell=True)
+if WORKER_TOKEN:
+    with open(TOKEN_FILE, "w", encoding="utf-8") as tf:
+        tf.write(WORKER_TOKEN + "\\n")
+    try:
+        os.chmod(TOKEN_FILE, 0o600)
+    except OSError:
+        pass
+elif os.path.exists(TOKEN_FILE):
+    try:
+        os.unlink(TOKEN_FILE)
+    except OSError:
+        pass
+
+subprocess.run("pkill -f '[f]lux2_server.py' || true", shell=True)
 subprocess.run("pkill -f '[c]loudflared tunnel' || true", shell=True)
 time.sleep(2)
 
@@ -2611,10 +2655,24 @@ import urllib.request
 
 SERVER_PATH = "/content/flux2_server.py"
 SERVER_LOG = "/content/flux2_server.log"
+TOKEN_FILE = "/content/flux2_worker_token.txt"
 WORKER_TOKEN = {auth_token_repr}
 HF_TOKEN = {hf_token_repr}
 HF_REPO_DEV = {repo_dev_repr}
 HF_REPO_SCHNELL = {repo_schnell_repr}
+
+if WORKER_TOKEN:
+    with open(TOKEN_FILE, "w", encoding="utf-8") as tf:
+        tf.write(WORKER_TOKEN + "\\n")
+    try:
+        os.chmod(TOKEN_FILE, 0o600)
+    except OSError:
+        pass
+elif os.path.isfile(TOKEN_FILE):
+    try:
+        WORKER_TOKEN = open(TOKEN_FILE, "r", encoding="utf-8").read().strip()
+    except OSError:
+        pass
 
 
 def _is_flux2_healthy():
@@ -2903,12 +2961,26 @@ GPU_MEM_UTIL = {gpu_util}
 DTYPE = {dtype_repr}
 TP_SIZE = {tp_size}
 VLLM_LOG = "/content/vllm_server.log"
+TOKEN_FILE = "/content/vllm_worker_token.txt"
+
+if WORKER_TOKEN:
+    with open(TOKEN_FILE, "w", encoding="utf-8") as tf:
+        tf.write(WORKER_TOKEN + "\\n")
+    try:
+        os.chmod(TOKEN_FILE, 0o600)
+    except OSError:
+        pass
+elif os.path.exists(TOKEN_FILE):
+    try:
+        os.unlink(TOKEN_FILE)
+    except OSError:
+        pass
 
 slug = MODEL_ID.replace("/", "__")
 local_repo = os.path.join("/content/vllm_models", slug)
 model_arg = local_repo if os.path.isfile(os.path.join(local_repo, "config.json")) else MODEL_ID
 
-subprocess.run("pkill -f 'vllm.entrypoints.openai.api_server' || true", shell=True)
+subprocess.run("pkill -f '[v]llm.entrypoints.openai.api_server' || true", shell=True)
 subprocess.run("pkill -f '[c]loudflared tunnel' || true", shell=True)
 time.sleep(2)
 
@@ -3024,6 +3096,20 @@ GPU_MEM_UTIL = {gpu_util}
 DTYPE = {dtype_repr}
 TP_SIZE = {tp_size}
 VLLM_LOG = "/content/vllm_server.log"
+TOKEN_FILE = "/content/vllm_worker_token.txt"
+
+if WORKER_TOKEN:
+    with open(TOKEN_FILE, "w", encoding="utf-8") as tf:
+        tf.write(WORKER_TOKEN + "\\n")
+    try:
+        os.chmod(TOKEN_FILE, 0o600)
+    except OSError:
+        pass
+elif os.path.isfile(TOKEN_FILE):
+    try:
+        WORKER_TOKEN = open(TOKEN_FILE, "r", encoding="utf-8").read().strip()
+    except OSError:
+        pass
 
 
 def _is_vllm_healthy():

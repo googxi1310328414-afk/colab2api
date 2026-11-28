@@ -54,7 +54,7 @@ const CATEGORY_LABELS = {
 
 const BACKEND_LABELS = {
   comfyui: "ComfyUI",
-  qwen_http: "Qwen Diffusers HTTP",
+  qwen_http: "Diffusers HTTP",
   flux_http: "FLUX.2 HTTP",
   openai_http: "vLLM OpenAI HTTP",
 };

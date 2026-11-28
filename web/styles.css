@@ -4200,6 +4200,29 @@ code {
   .studio-switcher { width: 100%; overflow-x: auto; }
 }
 
+@media (max-width: 520px) {
+  .topbar { padding: 0 10px; gap: 6px; }
+  .topbar-left { gap: 8px; flex: 1; min-width: 0; }
+  .topbar-right { gap: 4px; }
+  .page-subtitle { display: none; }
+  .page-title { font-size: 14px; }
+  .cmd-trigger-btn,
+  .theme-toggle-btn {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    justify-content: center;
+  }
+  .topbar-actions { gap: 4px; }
+  .topbar-actions .btn {
+    height: 28px;
+    padding: 0 7px;
+    gap: 0;
+  }
+  .topbar-actions .btn svg { display: none; }
+  .topbar-actions .btn span { font-size: 11px; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

@@ -2021,6 +2021,252 @@ class TestE2EAcceptanceRegressions(unittest.TestCase):
             rf_src.encode("ascii")
             self.assertNotIn("pkill -f 'cloudflared tunnel'", rf_src, f"{rid}/{rf_name} unsafe pkill")
 
+    def test_adopt_orphan_recovers_worker_auth_token_and_recipe_url(self) -> None:
+        from colab2api.colab_engine import ColabEngine
+        from colab2api.colab_manager import ColabManager
+        from colab2api.recipes import get_recipe_scripts, get_refresh_tunnel_script
+        from colab2api.schemas import AccountCreate, AdoptSessionRequest
+
+        # 1. Start & refresh scripts persist 0o600 worker token file and refresh scripts fall back to it
+        for rid, expected_tok_file in (
+            ("qwen-image-2.1", "/content/qwen_worker_token.txt"),
+            ("flux-2", "/content/flux2_worker_token.txt"),
+            ("vllm-openai", "/content/vllm_worker_token.txt"),
+        ):
+            scripts = get_recipe_scripts(rid, extra_config={"auth_token": "tok-abc123"})
+            start_src = next(src for stage, _, src in scripts if stage == "starting")
+            self.assertIn(expected_tok_file, start_src)
+            self.assertIn("0o600", start_src)
+
+            _, rf_src = get_refresh_tunnel_script(rid, extra_config={})
+            self.assertIn(expected_tok_file, rf_src)
+            self.assertIn('globals().get("WORKER_TOKEN")', rf_src)
+
+        # 2. probe_orphan_tunnel & probe_orphan_auth_token prioritize recipe-specific files
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(Path(td) / "adopt_tok.db")
+            vault = OAuthVault(credentials_dir=Path(td) / "creds")
+            vpath = vault.save_credentials("acc-adopt", _make_authorized_user_dict(email="adopt@example.com"))
+            acc = db.create_account(
+                AccountCreate(name="Adopt Acc", email="adopt@example.com"),
+                account_id="acc-adopt",
+                token_vault_path=str(vpath),
+                token_expires_at=(datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            )
+            engine = ColabEngine(vault=vault, db=db, ssh_dir=Path(td) / "ssh")
+            mgr = ColabManager(db=db, engine=engine, vault=vault, auto_migrate_keyring=False)
+
+            remote_files = {
+                "content/comfyui_public_url.txt": "https://wrong-comfy.trycloudflare.com\n",
+                "content/qwen_public_url.txt": "https://right-qwen.trycloudflare.com\n",
+                "content/qwen_worker_token.txt": "secret-qwen-bearer-xyz\n",
+                "content/flux2_public_url.txt": "https://right-flux2.trycloudflare.com\n",
+                "content/vllm_public_url.txt": "https://right-vllm.trycloudflare.com\n",
+            }
+            fake_contents = MagicMock()
+
+            def _fake_download(remote_path: str, local_path: str) -> None:
+                if remote_path not in remote_files:
+                    raise FileNotFoundError(remote_path)
+                Path(local_path).write_text(remote_files[remote_path], encoding="utf-8")
+
+            fake_contents.download.side_effect = _fake_download
+
+            with patch("colab_cli.contents.ContentsClient", return_value=fake_contents):
+                q_url = engine.probe_orphan_tunnel(
+                    acc, "m-s-qwen01", "https://proxy.colab.dev", "jwt-1", recipe_id="qwen-image-2.1"
+                )
+                f_url = engine.probe_orphan_tunnel(
+                    acc, "m-s-flux01", "https://proxy.colab.dev", "jwt-1", recipe_id="flux-2"
+                )
+                v_url = engine.probe_orphan_tunnel(
+                    acc, "m-s-vllm01", "https://proxy.colab.dev", "jwt-1", recipe_id="vllm-openai"
+                )
+                q_tok = engine.probe_orphan_auth_token(
+                    acc, "m-s-qwen01", "https://proxy.colab.dev", "jwt-1", recipe_id="qwen-image-2.1"
+                )
+
+            self.assertEqual(q_url, "https://right-qwen.trycloudflare.com")
+            self.assertEqual(f_url, "https://right-flux2.trycloudflare.com")
+            self.assertEqual(v_url, "https://right-vllm.trycloudflare.com")
+            self.assertEqual(q_tok, "secret-qwen-bearer-xyz")
+
+            # 3. adopt_orphan_session persists recovered auth_token and initializes closed circuit
+            fake_assign = _make_mock_assignment("m-s-qwen01", accelerator="L4")
+            with patch.object(engine, "list_assignments", return_value=[fake_assign]), patch(
+                "colab_cli.contents.ContentsClient", return_value=fake_contents
+            ), patch.object(mgr, "_reset_router_circuit") as m_reset:
+                adopted = asyncio.run(
+                    mgr.adopt_orphan_session(
+                        acc.id,
+                        AdoptSessionRequest(endpoint="m-s-qwen01", recipe_id="qwen-image-2.1"),
+                    )
+                )
+
+            self.assertEqual(adopted.status, "online")
+            self.assertEqual(adopted.public_url, "https://right-qwen.trycloudflare.com")
+            self.assertEqual(adopted.extra_config.get("auth_token"), "secret-qwen-bearer-xyz")
+            self.assertEqual(adopted.circuit_state, "closed")
+            self.assertEqual(adopted.consecutive_failures, 0)
+            self.assertIsNone(adopted.cooldown_until)
+            m_reset.assert_called_once_with(adopted.id)
+
+    def test_refresh_tunnel_guards_health_race_and_resets_circuit_breaker(self) -> None:
+        from colab2api.colab_engine import ColabEngine
+        from colab2api.colab_manager import ColabManager
+        from colab2api.router import GatewayRouter
+        from colab2api.schemas import AccountCreate, NodeExecResponse
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(Path(td) / "refresh_race.db")
+            vault = OAuthVault(credentials_dir=Path(td) / "creds")
+            vpath = vault.save_credentials("acc-rf", _make_authorized_user_dict(email="rf@example.com"))
+            acc = db.create_account(
+                AccountCreate(name="Refresh Acc", email="rf@example.com"),
+                account_id="acc-rf",
+                token_vault_path=str(vpath),
+                token_expires_at=(datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            )
+            engine = ColabEngine(vault=vault, db=db, ssh_dir=Path(td) / "ssh")
+            mgr = ColabManager(db=db, engine=engine, vault=vault, auto_migrate_keyring=False)
+            gw_router = GatewayRouter(db=db, outputs_dir=Path(td) / "outputs")
+
+            future_cd = (datetime.now(timezone.utc) + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            node = db.create_node(
+                {
+                    "id": "node-rf-01",
+                    "name": "Qwen L4",
+                    "source": "colab",
+                    "account_id": acc.id,
+                    "recipe_id": "qwen-image-2.1",
+                    "backend_type": "qwen_http",
+                    "gpu_tier": "L4",
+                    "status": "online",
+                    "public_url": "https://old-tunnel.trycloudflare.com",
+                    "colab_endpoint": "m-s-rf01",
+                    "colab_session_name": "node-rf-01",
+                    "colab_config_path": str(Path(td) / "node-rf-01.json"),
+                    "models": ["qwen-image-2.1"],
+                    "circuit_state": "open",
+                    "cooldown_until": future_cd,
+                    "consecutive_failures": 3,
+                    "extra_config": {"auth_token": "tok-rf-01"},
+                }
+            )
+            # While open, router must exclude node
+            self.assertEqual(gw_router.select_candidates("qwen-image-2.1"), [])
+
+            observed_status_during_exec: List[str] = []
+
+            def _fake_exec_code(*_args, **_kwargs):
+                cur = db.get_node(node.id)
+                assert cur is not None
+                observed_status_during_exec.append(cur.status)
+                return NodeExecResponse(
+                    ok=True,
+                    stdout="PUBLIC_URL=https://new-tunnel.trycloudflare.com\nREFRESH_TUNNEL_DONE\n",
+                    stderr="",
+                    exit_code=0,
+                    duration_ms=120,
+                )
+
+            async def _run_scenario() -> None:
+                # 1. Simulate in-flight health probe starting BEFORE refresh_tunnel and finishing DURING/AFTER
+                probe_gate = asyncio.Event()
+                probe_started = asyncio.Event()
+
+                async def _slow_fail_probe(*_a, **_kw):
+                    probe_started.set()
+                    await probe_gate.wait()
+                    return {"online": False, "error": "HTTP 530 old tunnel killed", "latency_ms": 50}
+
+                with patch("colab2api.router.fetch_node_health", side_effect=_slow_fail_probe), patch(
+                    "colab2api.router.get_router", return_value=gw_router
+                ), patch.object(engine, "exec_code", side_effect=_fake_exec_code):
+                    stale_probe_task = asyncio.create_task(gw_router.check_node_health(node.id))
+                    await probe_started.wait()
+
+                    # Run refresh_tunnel while stale probe is still in flight
+                    refreshed = await mgr.refresh_tunnel(node.id)
+                    self.assertEqual(observed_status_during_exec, ["starting"])
+                    self.assertEqual(refreshed.status, "online")
+                    self.assertEqual(refreshed.public_url, "https://new-tunnel.trycloudflare.com")
+                    self.assertEqual(refreshed.circuit_state, "closed")
+                    self.assertEqual(refreshed.consecutive_failures, 0)
+                    self.assertIsNone(refreshed.cooldown_until)
+
+                    # Release stale probe from old tunnel; must be marked stale and ignored
+                    probe_gate.set()
+                    stale_res = await stale_probe_task
+                    assert stale_res is not None
+                    self.assertTrue(stale_res.get("stale"))
+
+                after = db.get_node(node.id)
+                assert after is not None
+                self.assertEqual(after.status, "online")
+                self.assertEqual(after.circuit_state, "closed")
+                self.assertEqual(after.consecutive_failures, 0)
+                cands = gw_router.select_candidates("qwen-image-2.1")
+                self.assertEqual([c.id for c in cands], [node.id])
+
+            asyncio.run(_run_scenario())
+
+    def test_exec_on_node_retries_transient_ws_disconnect(self) -> None:
+        from colab2api.colab_engine import ColabEngine
+        from colab2api.colab_manager import ColabManager
+        from colab2api.schemas import AccountCreate
+        from colab_cli.state import SessionState
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(Path(td) / "exec_retry.db")
+            acc = db.create_account(AccountCreate(name="exec-retry", email="er@example.com"))
+            node = db.create_node(
+                {
+                    "id": "node-exec-retry",
+                    "name": "exec-retry-node",
+                    "source": "colab",
+                    "account_id": acc.id,
+                    "recipe_id": "qwen-image-2.1",
+                    "gpu_tier": "L4",
+                    "colab_endpoint": "m-s-exec01",
+                    "colab_session_name": "node-exec-retry",
+                    "colab_config_path": str(Path(td) / "sess.json"),
+                }
+            )
+            engine = ColabEngine(db=db)
+            mgr = ColabManager(db=db, engine=engine, auto_migrate_keyring=False)
+
+            fake_sess = SessionState(
+                name="node-exec-retry",
+                token="tok-1",
+                url="https://8080-m-s-exec01.prod.r.colab.dev",
+                endpoint="m-s-exec01",
+                kernel_id="stale-k",
+                session_id="stale-s",
+            )
+            engine.ensure_valid_session = MagicMock(return_value=fake_sess)  # type: ignore[method-assign]
+            engine.save_session_state = MagicMock()  # type: ignore[method-assign]
+
+            calls = {"n": 0}
+            fake_runtime = MagicMock()
+
+            def _flaky_exec(*_a, **_kw):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise RuntimeError("Connection was lost.")
+                return [{"output_type": "stream", "name": "stdout", "text": "EXEC_RECOVERED\n"}]
+
+            fake_runtime.execute_code.side_effect = _flaky_exec
+
+            with patch("colab_cli.runtime.ColabRuntime", return_value=fake_runtime), patch(
+                "colab2api.colab_engine.time.sleep", return_value=None
+            ):
+                res = asyncio.run(mgr.exec_on_node(node.id, "print('ok')", shell=False))
+
+            self.assertTrue(res.ok)
+            self.assertIn("EXEC_RECOVERED", res.stdout)
+            self.assertEqual(calls["n"], 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

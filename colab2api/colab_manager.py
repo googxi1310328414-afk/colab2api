@@ -482,6 +482,17 @@ class ColabManager:
 
         return entry
 
+    def _reset_router_circuit(self, node_id: str) -> None:
+        """Reset circuit breaker state in GatewayRouter (in-memory + DB) when a node recovers."""
+        try:
+            from colab2api.router import get_router
+
+            gw_router = get_router()
+            if gw_router.db.get_node(node_id) is not None:
+                gw_router.reset_node_circuit(node_id)
+        except Exception as exc:
+            logger.debug("Router circuit reset skipped for %s: %s", node_id, exc)
+
     def emit_node_status(self, node: Optional[NodeRecord]) -> None:
         """Push a live SSE ``status`` event to active workbench drawer subscribers (zero polling needed)."""
         if node is None:
@@ -804,12 +815,36 @@ class ColabManager:
                                 ep,
                                 p_url,
                                 p_tok,
+                                recipe_id=node.recipe_id,
                             )
+                    if (
+                        node.backend_type in ("qwen_http", "openai_http")
+                        and not (node.extra_config or {}).get("auth_token")
+                        and p_url
+                        and p_tok
+                    ):
+                        probed_tok: Optional[str] = None
+                        with contextlib.suppress(Exception):
+                            probed_tok = await asyncio.to_thread(
+                                self.engine.probe_orphan_auth_token,
+                                account,
+                                ep,
+                                p_url,
+                                p_tok,
+                                recipe_id=node.recipe_id,
+                            )
+                        if probed_tok:
+                            merged_extra = dict(node.extra_config or {})
+                            merged_extra["auth_token"] = probed_tok
+                            upd_fields["extra_config"] = merged_extra
                     if probed_url:
                         upd_fields.update(
                             status="online",
                             stage="已自动同步运行中云端实例",
                             public_url=probed_url,
+                            circuit_state="closed",
+                            cooldown_until=None,
+                            consecutive_failures=0,
                             error_message=None,
                         )
                     else:
@@ -819,6 +854,8 @@ class ColabManager:
                             error_message=None,
                         )
                 updated_node = self.db.update_node(node.id, **upd_fields)
+                if updated_node is not None and upd_fields.get("status") == "online":
+                    self._reset_router_circuit(updated_node.id)
                 if updated_node is not None and updated_node.status != node.status:
                     self.emit_node_status(updated_node)
             else:
@@ -1009,8 +1046,23 @@ class ColabManager:
             probed_url: Optional[str] = None
             if not req.public_url:
                 probed_url = self.engine.probe_orphan_tunnel(
-                    account, target.endpoint, proxy_info.url, proxy_info.token
+                    account,
+                    target.endpoint,
+                    proxy_info.url,
+                    proxy_info.token,
+                    recipe_id=recipe.id,
                 )
+
+            probed_auth_token: Optional[str] = None
+            if recipe.backend_type in ("qwen_http", "openai_http"):
+                with contextlib.suppress(Exception):
+                    probed_auth_token = self.engine.probe_orphan_auth_token(
+                        account,
+                        target.endpoint,
+                        proxy_info.url,
+                        proxy_info.token,
+                        recipe_id=recipe.id,
+                    )
 
             return {
                 "accelerator": accel_val,
@@ -1019,6 +1071,7 @@ class ColabManager:
                 "proxy_url": proxy_info.url,
                 "proxy_token_expires_at": _dt_to_iso(expires_dt),
                 "probed_public_url": probed_url,
+                "probed_auth_token": probed_auth_token,
             }
 
         node_id = f"node-{uuid.uuid4().hex[:8]}"
@@ -1033,6 +1086,9 @@ class ColabManager:
             if req.public_url
             else info.get("probed_public_url")
         )
+        extra_config: Dict[str, Any] = {}
+        if info.get("probed_auth_token"):
+            extra_config["auth_token"] = info["probed_auth_token"]
 
         node = self.db.create_node(
             {
@@ -1053,15 +1109,21 @@ class ColabManager:
                 "colab_config_path": config_path,
                 "colab_endpoint": req.endpoint,
                 "models": list(recipe.models),
+                "circuit_state": "closed",
+                "cooldown_until": None,
+                "consecutive_failures": 0,
+                "extra_config": extra_config,
                 "auto_idle_minutes": req.auto_idle_minutes,
                 "started_at": now,
                 "last_used_at": now,
             }
         )
+        self._reset_router_circuit(node.id)
         self.append_log(
             node.id,
             f"Adopted orphan Colab assignment {req.endpoint} ({gpu_tier}) into {config_path}"
-            + (f" (auto-recovered tunnel: {public_url})" if info.get("probed_public_url") else ""),
+            + (f" (auto-recovered tunnel: {public_url})" if info.get("probed_public_url") else "")
+            + (" (auto-recovered worker auth token)" if info.get("probed_auth_token") else ""),
             stage="adopted",
         )
 
@@ -1576,12 +1638,15 @@ class ColabManager:
             status="online",
             stage="在线就绪",
             public_url=public_url,
+            circuit_state="closed",
+            cooldown_until=None,
             consecutive_failures=0,
             error_message=None,
             pending_drive_auth_url=None,
             last_used_at=ready_ts,
             last_health_at=ready_ts,
         )
+        self._reset_router_circuit(node_id)
         self.emit_node_status(updated)
         self.append_log(node_id, f"Deployment complete! Public URL: {public_url}", level="info", stage="online")
         assert updated is not None
@@ -1715,11 +1780,15 @@ class ColabManager:
             status="online",
             stage="在线就绪",
             public_url=public_url,
+            circuit_state="closed",
+            cooldown_until=None,
             consecutive_failures=0,
             error_message=None,
             last_used_at=ready_ts,
             last_health_at=ready_ts,
         )
+        self._reset_router_circuit(node_id)
+        self.emit_node_status(updated)
         self.append_log(node_id, f"Deployment complete! Public URL: {public_url}", level="info", stage="online")
         assert updated is not None
         return updated
@@ -1924,50 +1993,68 @@ class ColabManager:
         script_path = node_script_dir / filename
         script_path.write_text(source, encoding="utf-8")
 
-        self.db.update_node(node_id, stage="正在无损刷新 Cloudflare 隧道...")
+        prev_status = node.status
+        upd_start = self.db.update_node(
+            node_id,
+            status="starting",
+            stage="正在无损刷新 Cloudflare 隧道...",
+            error_message=None,
+        )
+        self.emit_node_status(upd_start)
         self.append_log(node_id, f"Refreshing tunnel non-destructively via {filename}...", stage="refresh_tunnel")
 
-        if account is not None and self._can_use_engine(account):
-            def _stream_out(line: str, lvl: str) -> None:
-                self.append_log(node_id, line, level=lvl, stage="refresh_tunnel")
+        try:
+            if account is not None and self._can_use_engine(account):
+                def _stream_out(line: str, lvl: str) -> None:
+                    self.append_log(node_id, line, level=lvl, stage="refresh_tunnel")
 
-            exec_res = await asyncio.to_thread(
-                self.engine.exec_code,
-                node,
-                source,
-                account=account,
-                shell=False,
-                timeout=180.0,
-                on_output=_stream_out,
-                max_retries=2,
-            )
-            combined = (exec_res.stdout or "") + "\n" + (exec_res.stderr or "")
-            new_url = extract_tunnel_url(combined)
-            if not exec_res.ok or not new_url:
-                err = f"刷新隧道失败: {(exec_res.traceback or combined)[-400:]}"
-                self.append_log(node_id, err, level="error", stage="refresh_tunnel")
-                raise RuntimeError(err)
-        else:
-            if not config_path or not Path(config_path).exists():
-                raise RuntimeError("Colab session config not found; deploy the node first")
+                exec_res = await asyncio.to_thread(
+                    self.engine.exec_code,
+                    node,
+                    source,
+                    account=account,
+                    shell=False,
+                    timeout=180.0,
+                    on_output=_stream_out,
+                    max_retries=2,
+                )
+                combined = (exec_res.stdout or "") + "\n" + (exec_res.stderr or "")
+                new_url = extract_tunnel_url(combined)
+                if not exec_res.ok or not new_url:
+                    err = f"刷新隧道失败: {(exec_res.traceback or combined)[-400:]}"
+                    self.append_log(node_id, err, level="error", stage="refresh_tunnel")
+                    raise RuntimeError(err)
+            else:
+                if not config_path or not Path(config_path).exists():
+                    raise RuntimeError("Colab session config not found; deploy the node first")
 
-            base_cmd, env = build_colab_base_cmd(
-                colab_bin=self.colab_bin,
-                account=account,
-                config_path=config_path,
+                base_cmd, env = build_colab_base_cmd(
+                    colab_bin=self.colab_bin,
+                    account=account,
+                    config_path=config_path,
+                )
+                rc, out = await self.run_cli(
+                    base_cmd + ["exec", "-s", session_name, "--timeout", "180", "-f", str(script_path)],
+                    env,
+                    node_id=node_id,
+                    stage="refresh_tunnel",
+                    timeout=240.0,
+                )
+                new_url = extract_tunnel_url(out)
+                if rc != 0 or not new_url:
+                    err = f"刷新隧道失败 (exit {rc}): {out[-400:]}"
+                    self.append_log(node_id, err, level="error", stage="refresh_tunnel")
+                    raise RuntimeError(err)
+        except Exception as exc:
+            fallback_status = "offline" if prev_status == "online" else prev_status
+            upd_fail = self.db.update_node(
+                node_id,
+                status=fallback_status,
+                stage="刷新隧道失败",
+                error_message=str(exc)[:1000],
             )
-            rc, out = await self.run_cli(
-                base_cmd + ["exec", "-s", session_name, "--timeout", "180", "-f", str(script_path)],
-                env,
-                node_id=node_id,
-                stage="refresh_tunnel",
-                timeout=240.0,
-            )
-            new_url = extract_tunnel_url(out)
-            if rc != 0 or not new_url:
-                err = f"刷新隧道失败 (exit {rc}): {out[-400:]}"
-                self.append_log(node_id, err, level="error", stage="refresh_tunnel")
-                raise RuntimeError(err)
+            self.emit_node_status(upd_fail)
+            raise
 
         now = utc_now_iso()
         updated = self.db.update_node(
@@ -1975,10 +2062,13 @@ class ColabManager:
             status="online",
             stage="在线就绪",
             public_url=new_url,
+            circuit_state="closed",
+            cooldown_until=None,
             consecutive_failures=0,
             error_message=None,
             last_health_at=now,
         )
+        self._reset_router_circuit(node_id)
         self.append_log(node_id, f"Tunnel refreshed (non-destructive): {new_url}", stage="online")
         self.emit_node_status(updated)
         assert updated is not None
@@ -2023,6 +2113,7 @@ class ColabManager:
         shell: bool = False,
         timeout: int = 120,
         env: Optional[Dict[str, str]] = None,
+        max_retries: int = 2,
     ) -> NodeExecResponse:
         node, account = self._require_colab_node(node_id)
         self.append_log(
@@ -2038,6 +2129,7 @@ class ColabManager:
             shell=shell,
             timeout=float(timeout),
             env=env,
+            max_retries=max(0, int(max_retries)),
         )
         return res
 

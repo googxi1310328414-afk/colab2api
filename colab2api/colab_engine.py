@@ -1804,14 +1804,52 @@ class ColabEngine:
             raise SessionNotFoundError(f"Node '{node.id}' has no active Colab endpoint")
         return build_colab_connect_url(endpoint, host=host)
 
-    def probe_orphan_tunnel(
+    _RECIPE_URL_FILES: Dict[str, Tuple[str, ...]] = {
+        "qwen-image-2.1": ("content/qwen_public_url.txt",),
+        "flux-2": ("content/flux2_public_url.txt",),
+        "vllm-openai": ("content/vllm_public_url.txt",),
+        "minimax-h3": ("content/comfyui_public_url.txt",),
+        "comfyui-base": ("content/comfyui_public_url.txt",),
+    }
+    _ALL_URL_FILES: Tuple[str, ...] = (
+        "content/comfyui_public_url.txt",
+        "content/qwen_public_url.txt",
+        "content/flux2_public_url.txt",
+        "content/vllm_public_url.txt",
+        "content/custom_public_url.txt",
+    )
+    _RECIPE_TOKEN_FILES: Dict[str, Tuple[str, ...]] = {
+        "qwen-image-2.1": ("content/qwen_worker_token.txt",),
+        "flux-2": ("content/flux2_worker_token.txt",),
+        "vllm-openai": ("content/vllm_worker_token.txt",),
+    }
+    _ALL_TOKEN_FILES: Tuple[str, ...] = (
+        "content/qwen_worker_token.txt",
+        "content/flux2_worker_token.txt",
+        "content/vllm_worker_token.txt",
+        "content/worker_token.txt",
+    )
+
+    def _ordered_probe_paths(
         self,
-        account: Optional[AccountRecord],
+        recipe_id: Optional[str],
+        recipe_map: Dict[str, Tuple[str, ...]],
+        all_paths: Tuple[str, ...],
+    ) -> List[str]:
+        rid = (recipe_id or "").strip().lower()
+        ordered: List[str] = list(recipe_map.get(rid, ()))
+        for p in all_paths:
+            if p not in ordered:
+                ordered.append(p)
+        return ordered
+
+    def _download_small_remote_text(
+        self,
         endpoint: str,
         proxy_url: str,
         proxy_token: str,
+        candidate_paths: List[str],
     ) -> Optional[str]:
-        """Probe `/content/comfyui_public_url.txt` and `/content/qwen_public_url.txt` via ContentsClient."""
         from colab_cli.contents import ContentsClient
         from colab_cli.state import SessionState
 
@@ -1825,7 +1863,53 @@ class ColabEngine:
             endpoint=endpoint,
         )
         client = ContentsClient(sess)
-        for remote_path in ("content/comfyui_public_url.txt", "content/qwen_public_url.txt"):
+        for remote_path in candidate_paths:
+            tmp_path: Optional[str] = None
+            try:
+                with tempfile.NamedTemporaryFile(delete=False) as tf:
+                    tmp_path = tf.name
+                client.download(remote_path, tmp_path)
+                text = Path(tmp_path).read_text(encoding="utf-8", errors="replace").strip()
+                if text:
+                    return text
+            except FileNotFoundError:
+                continue
+            except Exception as exc:
+                logger.debug("Orphan probe %s on %s failed: %s", remote_path, endpoint, exc)
+                continue
+            finally:
+                if tmp_path:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp_path)
+        return None
+
+    def probe_orphan_tunnel(
+        self,
+        account: Optional[AccountRecord],
+        endpoint: str,
+        proxy_url: str,
+        proxy_token: str,
+        *,
+        recipe_id: Optional[str] = None,
+    ) -> Optional[str]:
+        """Probe recipe-prioritized `/content/*_public_url.txt` files via ContentsClient."""
+        candidates = self._ordered_probe_paths(
+            recipe_id, self._RECIPE_URL_FILES, self._ALL_URL_FILES
+        )
+        from colab_cli.contents import ContentsClient
+        from colab_cli.state import SessionState
+
+        if not proxy_url or not proxy_token:
+            return None
+
+        sess = SessionState(
+            name=f"probe-{endpoint[:8]}",
+            token=proxy_token,
+            url=proxy_url,
+            endpoint=endpoint,
+        )
+        client = ContentsClient(sess)
+        for remote_path in candidates:
             tmp_path: Optional[str] = None
             try:
                 with tempfile.NamedTemporaryFile(delete=False) as tf:
@@ -1845,6 +1929,25 @@ class ColabEngine:
                     with contextlib.suppress(OSError):
                         os.unlink(tmp_path)
         return None
+
+    def probe_orphan_auth_token(
+        self,
+        account: Optional[AccountRecord],
+        endpoint: str,
+        proxy_url: str,
+        proxy_token: str,
+        *,
+        recipe_id: Optional[str] = None,
+    ) -> Optional[str]:
+        """Probe persisted 0o600 worker bearer token files (`/content/*_worker_token.txt`) via ContentsClient."""
+        candidates = self._ordered_probe_paths(
+            recipe_id, self._RECIPE_TOKEN_FILES, self._ALL_TOKEN_FILES
+        )
+        raw = self._download_small_remote_text(endpoint, proxy_url, proxy_token, candidates)
+        if not raw:
+            return None
+        first_line = raw.splitlines()[0].strip()
+        return first_line or None
 
     # ------------------------------------------------------------------
     # Ed25519 SSH Key Management & SSH-over-WS Tunnel Info

@@ -720,15 +720,51 @@ os.environ["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
 
 
 def run(cmd, check=True, cwd=None):
+    import select
+    import time as _t
+
     print("\\n>>> " + cmd, flush=True)
-    r = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True)
-    if r.stdout:
-        print(r.stdout[-3500:], flush=True)
-    if r.stderr:
-        print(r.stderr[-1500:], flush=True)
-    if check and r.returncode != 0:
-        raise RuntimeError("Command failed (%s): %s" % (r.returncode, cmd))
-    return r
+    proc = subprocess.Popen(
+        cmd,
+        shell=True,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    tail = []
+    last_emit = _t.monotonic()
+    assert proc.stdout is not None
+    while True:
+        ready, _, _ = select.select([proc.stdout], [], [], 10.0)
+        if ready:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            s = line.rstrip("\\r\\n")
+            if s:
+                tail.append(s)
+                if len(tail) > 80:
+                    tail = tail[-80:]
+                print(s, flush=True)
+                last_emit = _t.monotonic()
+        else:
+            if proc.poll() is not None:
+                rem = proc.stdout.read()
+                if rem:
+                    for s in rem.splitlines():
+                        if s.strip():
+                            tail.append(s)
+                            print(s, flush=True)
+                break
+            if _t.monotonic() - last_emit >= 10.0:
+                print("  ... still running ...", flush=True)
+                last_emit = _t.monotonic()
+    rc = proc.wait()
+    if check and rc != 0:
+        raise RuntimeError("Command failed (%s): %s" % (rc, cmd))
+    return rc
 
 
 print("=== Checking pre-installed CUDA/PyTorch environment ===", flush=True)
@@ -775,12 +811,22 @@ for pkg in ["torchvision", "torchaudio"]:
         run(installer + " --index-url https://download.pytorch.org/whl/cu130 " + pkg)
 
 cf_path = "/usr/local/bin/cloudflared"
-if not os.path.exists(cf_path):
+cf_ok = (
+    os.path.exists(cf_path)
+    and os.path.getsize(cf_path) > 1_000_000
+    and subprocess.run(cf_path + " --version", shell=True, capture_output=True).returncode == 0
+)
+if not cf_ok:
+    tmp_cf = "/tmp/cloudflared.%d" % os.getpid()
     run(
         "curl -fsSL -o "
-        + cf_path
+        + tmp_cf
         + " https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
         + " && chmod +x "
+        + tmp_cf
+        + " && mv -f "
+        + tmp_cf
+        + " "
         + cf_path
     )
 run("cloudflared --version")
@@ -843,7 +889,7 @@ def _http_probe(target_url, timeout=4):
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.status, resp.read().decode("utf-8", errors="replace")
 
-subprocess.run("pkill -f 'cloudflared tunnel' || true", shell=True)
+subprocess.run("pkill -f '[c]loudflared tunnel' || true", shell=True)
 time.sleep(1.5)
 
 public_url = None
@@ -947,12 +993,14 @@ import shutil
 import subprocess
 import time
 
-os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 HF_TOKEN = {hf_token_repr}
 if HF_TOKEN:
     os.environ["HF_TOKEN"] = HF_TOKEN
     os.environ["HUGGING_FACE_HUB_TOKEN"] = HF_TOKEN
+else:
+    os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 
 from huggingface_hub import hf_hub_download
 
@@ -1054,8 +1102,8 @@ import urllib.request
 COMFY_DIR = "/content/ComfyUI"
 COMFY_LOG = "/content/comfyui.log"
 
-subprocess.run("pkill -f 'ComfyUI/main.py' || true", shell=True)
-subprocess.run("pkill -f 'cloudflared tunnel' || true", shell=True)
+subprocess.run("pkill -f '[C]omfyUI/main.py' || true", shell=True)
+subprocess.run("pkill -f '[c]loudflared tunnel' || true", shell=True)
 time.sleep(2)
 
 with open(COMFY_LOG, "w", encoding="utf-8") as log_f:
@@ -1165,15 +1213,51 @@ os.environ["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
 
 
 def run(cmd, check=True, cwd=None):
+    import select
+    import time as _t
+
     print("\\n>>> " + cmd, flush=True)
-    r = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True)
-    if r.stdout:
-        print(r.stdout[-3500:], flush=True)
-    if r.stderr:
-        print(r.stderr[-1500:], flush=True)
-    if check and r.returncode != 0:
-        raise RuntimeError("Command failed (%s): %s" % (r.returncode, cmd))
-    return r
+    proc = subprocess.Popen(
+        cmd,
+        shell=True,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    tail = []
+    last_emit = _t.monotonic()
+    assert proc.stdout is not None
+    while True:
+        ready, _, _ = select.select([proc.stdout], [], [], 10.0)
+        if ready:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            s = line.rstrip("\\r\\n")
+            if s:
+                tail.append(s)
+                if len(tail) > 80:
+                    tail = tail[-80:]
+                print(s, flush=True)
+                last_emit = _t.monotonic()
+        else:
+            if proc.poll() is not None:
+                rem = proc.stdout.read()
+                if rem:
+                    for s in rem.splitlines():
+                        if s.strip():
+                            tail.append(s)
+                            print(s, flush=True)
+                break
+            if _t.monotonic() - last_emit >= 10.0:
+                print("  ... still running ...", flush=True)
+                last_emit = _t.monotonic()
+    rc = proc.wait()
+    if check and rc != 0:
+        raise RuntimeError("Command failed (%s): %s" % (rc, cmd))
+    return rc
 
 
 print("=== Checking pre-installed PyTorch & GPU ===", flush=True)
@@ -1184,22 +1268,41 @@ if torch.cuda.is_available():
     print("GPU:", props.name, "VRAM GB:", round(props.total_memory / (1024**3), 1), flush=True)
 
 has_uv = subprocess.run("which uv", shell=True, capture_output=True).returncode == 0
-installer = "uv pip install --system" if has_uv else (sys.executable + " -m pip install -q")
-print("Using installer:", installer, flush=True)
-
-run(
-    installer
-    + " --upgrade git+https://github.com/huggingface/diffusers.git"
-    + " transformers accelerate safetensors pillow fastapi uvicorn huggingface_hub hf_transfer psutil"
-)
+if has_uv:
+    print("Using installer: uv pip install --system (preserving Colab torch/CUDA)", flush=True)
+    run(
+        "uv pip install --system"
+        " --upgrade-package diffusers --upgrade-package transformers"
+        " --upgrade-package accelerate --upgrade-package huggingface_hub"
+        " git+https://github.com/huggingface/diffusers.git"
+        " transformers accelerate safetensors pillow fastapi uvicorn huggingface_hub psutil"
+    )
+else:
+    print("Using installer: pip install -q --upgrade-strategy only-if-needed", flush=True)
+    run(
+        sys.executable
+        + " -m pip install -q --upgrade --upgrade-strategy only-if-needed"
+        + " git+https://github.com/huggingface/diffusers.git"
+        + " transformers accelerate safetensors pillow fastapi uvicorn huggingface_hub psutil"
+    )
 
 cf_path = "/usr/local/bin/cloudflared"
-if not os.path.exists(cf_path):
+cf_ok = (
+    os.path.exists(cf_path)
+    and os.path.getsize(cf_path) > 1_000_000
+    and subprocess.run(cf_path + " --version", shell=True, capture_output=True).returncode == 0
+)
+if not cf_ok:
+    tmp_cf = "/tmp/cloudflared.%d" % os.getpid()
     run(
         "curl -fsSL -o "
-        + cf_path
+        + tmp_cf
         + " https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
         + " && chmod +x "
+        + tmp_cf
+        + " && mv -f "
+        + tmp_cf
+        + " "
         + cf_path
     )
 run("cloudflared --version")
@@ -1224,12 +1327,14 @@ import shutil
 import subprocess
 import time
 
-os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 HF_TOKEN = {hf_token_repr}
 if HF_TOKEN:
     os.environ["HF_TOKEN"] = HF_TOKEN
     os.environ["HUGGING_FACE_HUB_TOKEN"] = HF_TOKEN
+else:
+    os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 
 from huggingface_hub import snapshot_download
 
@@ -1288,7 +1393,7 @@ for repo_id in REPOS:
     local_path = snapshot_download(
         repo_id=repo_id,
         local_dir=local_repo,
-        token=(HF_TOKEN if HF_TOKEN else None),
+        token=(HF_TOKEN if HF_TOKEN else False),
     )
     print("[OK] %s cached at %s in %.1fs" % (repo_id, local_path, time.time() - t0), flush=True)
 
@@ -1315,7 +1420,10 @@ QWEN_IMAGE_SERVER_SOURCE = '''"""Remote FastAPI + Diffusers worker server for Qw
 
 import asyncio
 import base64
+from contextlib import asynccontextmanager
+import gc
 import hmac
+import inspect
 import io
 import os
 import random
@@ -1330,8 +1438,10 @@ from fastapi.responses import JSONResponse
 from PIL import Image
 from pydantic import BaseModel, Field
 
-os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+if not os.environ.get("HF_TOKEN"):
+    os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 
 WORKER_AUTH_TOKEN = os.environ.get("COLAB2API_WORKER_TOKEN", "").strip()
 LOCAL_MODELS_ROOT = "/content/qwen_models"
@@ -1342,7 +1452,25 @@ MODEL_REPO_MAP = {
     "qwen-image-2.1": "Qwen/Qwen-Image-2.1",
 }
 
-app = FastAPI(title="Colab2API Qwen-Image-2.1 Worker", version="1.1.0")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    if os.environ.get("PREWARM_QWEN", "1") == "1":
+        async def _bg_prewarm():
+            global _prewarming
+            _prewarming = True
+            try:
+                async with _pipe_lock:
+                    await asyncio.to_thread(_load_pipeline_sync, "Qwen/Qwen-Image-2.1-Turbo")
+            except Exception as exc:
+                print("[worker] Background prewarm warning:", exc, flush=True)
+            finally:
+                _prewarming = False
+
+        asyncio.create_task(_bg_prewarm())
+    yield
+
+
+app = FastAPI(title="Colab2API Qwen-Image-2.1 Worker", version="1.2.0", lifespan=_lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -1375,6 +1503,8 @@ async def _bearer_auth_guard(request: Request, call_next):
 _pipe_lock = asyncio.Lock()
 _loaded_repo: Optional[str] = None
 _pipe: Any = None
+_pipe_offload_mode: str = "none"
+_prewarming: bool = False
 _queue_running = 0
 _queue_pending = 0
 
@@ -1393,14 +1523,16 @@ def _resolve_model_source(repo_id: str) -> str:
     return repo_id
 
 
-def _load_pipeline_sync(repo_id: str) -> Any:
-    global _pipe, _loaded_repo
-    if _pipe is not None and _loaded_repo == repo_id:
+def _load_pipeline_sync(repo_id: str, *, force_sequential: bool = False) -> Any:
+    global _pipe, _loaded_repo, _pipe_offload_mode
+    if _pipe is not None and _loaded_repo == repo_id and (not force_sequential or _pipe_offload_mode == "sequential"):
         return _pipe
 
     if _pipe is not None:
         del _pipe
         _pipe = None
+        _pipe_offload_mode = "none"
+        gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -1416,23 +1548,70 @@ def _load_pipeline_sync(repo_id: str) -> Any:
 
     vram_gb = _get_vram_gb()
     if torch.cuda.is_available():
-        if vram_gb >= 44.0:
+        if force_sequential and hasattr(pipe, "enable_sequential_cpu_offload"):
+            pipe.enable_sequential_cpu_offload()
+            _pipe_offload_mode = "sequential"
+        elif vram_gb >= 44.0:
             pipe = pipe.to("cuda")
+            _pipe_offload_mode = "cuda"
         else:
             if hasattr(pipe, "enable_model_cpu_offload"):
                 pipe.enable_model_cpu_offload()
+                _pipe_offload_mode = "model_offload"
+            elif hasattr(pipe, "enable_sequential_cpu_offload"):
+                pipe.enable_sequential_cpu_offload()
+                _pipe_offload_mode = "sequential"
             else:
                 pipe = pipe.to("cuda")
+                _pipe_offload_mode = "cuda"
         if hasattr(pipe, "enable_vae_tiling"):
             try:
                 pipe.enable_vae_tiling()
             except Exception:
                 pass
+        if hasattr(pipe, "enable_vae_slicing"):
+            try:
+                pipe.enable_vae_slicing()
+            except Exception:
+                pass
 
     _pipe = pipe
     _loaded_repo = repo_id
-    print("[worker] Pipeline ready: %s (VRAM=%.1fGB)" % (repo_id, vram_gb), flush=True)
+    print(
+        "[worker] Pipeline ready: %s (VRAM=%.1fGB, mode=%s)" % (repo_id, vram_gb, _pipe_offload_mode),
+        flush=True,
+    )
     return _pipe
+
+
+def _invoke_qwen_pipe(pipe: Any, raw_kwargs: Dict[str, Any], *, is_turbo: bool, steps: Optional[int], cfg_scale: Optional[float]) -> Any:
+    """Filter kwargs against actual QwenImage21Pipeline.__call__ signature safely."""
+    try:
+        params = inspect.signature(pipe.__call__).parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except Exception:
+        params = {}
+        accepts_var_kw = True
+
+    kwargs: Dict[str, Any] = {}
+    for k, v in raw_kwargs.items():
+        if v is None:
+            continue
+        if accepts_var_kw or k in params:
+            kwargs[k] = v
+
+    # Respect built-in 8-step turbo sample_sigmas unless custom step count was requested
+    if steps is not None and (not is_turbo or int(steps) != 8):
+        if accepts_var_kw or "num_inference_steps" in params:
+            kwargs["num_inference_steps"] = int(steps)
+
+    if cfg_scale is not None:
+        if "true_cfg_scale" in params:
+            kwargs["true_cfg_scale"] = float(cfg_scale)
+        elif "guidance_scale" in params:
+            kwargs["guidance_scale"] = float(cfg_scale)
+
+    return pipe(**kwargs)
 
 
 class GenerateRequest(BaseModel):
@@ -1479,6 +1658,8 @@ async def health():
         "service": "qwen-image-2.1",
         "auth_enabled": bool(WORKER_AUTH_TOKEN),
         "loaded_model": _loaded_repo,
+        "prewarming": _prewarming,
+        "offload_mode": _pipe_offload_mode,
         "cuda": torch.cuda.is_available(),
         "queue_running": _queue_running,
         "queue_pending": _queue_pending,
@@ -1534,29 +1715,28 @@ async def generate(req: GenerateRequest):
             try:
                 def _run():
                     pipe = _load_pipeline_sync(repo_id)
+                    is_turbo = "turbo" in repo_id.lower()
                     base_seed = req.seed if req.seed >= 0 else random.randint(0, 2**32 - 1)
                     results = []
                     for idx in range(max(1, min(4, req.n))):
                         cur_seed = base_seed + idx
-                        gen_dev = "cuda" if torch.cuda.is_available() else "cpu"
+                        gen_dev = "cuda" if (torch.cuda.is_available() and _pipe_offload_mode == "cuda") else "cpu"
                         generator = torch.Generator(device=gen_dev).manual_seed(cur_seed)
-                        kwargs: Dict[str, Any] = {
+                        raw_kwargs: Dict[str, Any] = {
                             "prompt": req.prompt,
                             "width": req.width,
                             "height": req.height,
-                            "num_inference_steps": req.steps,
                             "generator": generator,
                         }
-                        if req.cfg_scale is not None:
-                            kwargs["true_cfg_scale"] = req.cfg_scale
                         if req.negative_prompt:
-                            kwargs["negative_prompt"] = req.negative_prompt
+                            raw_kwargs["negative_prompt"] = req.negative_prompt
                         try:
-                            out = pipe(**kwargs)
-                        except TypeError:
-                            kwargs.pop("true_cfg_scale", None)
-                            kwargs["guidance_scale"] = req.cfg_scale
-                            out = pipe(**kwargs)
+                            out = _invoke_qwen_pipe(pipe, raw_kwargs, is_turbo=is_turbo, steps=req.steps, cfg_scale=req.cfg_scale)
+                        except torch.cuda.OutOfMemoryError:
+                            print("[worker] CUDA OOM in %s mode; retrying with sequential CPU offload..." % _pipe_offload_mode, flush=True)
+                            pipe = _load_pipeline_sync(repo_id, force_sequential=True)
+                            raw_kwargs["generator"] = torch.Generator(device="cpu").manual_seed(cur_seed)
+                            out = _invoke_qwen_pipe(pipe, raw_kwargs, is_turbo=is_turbo, steps=req.steps, cfg_scale=req.cfg_scale)
                         img = out.images[0]
                         results.append(
                             {
@@ -1566,6 +1746,8 @@ async def generate(req: GenerateRequest):
                                 "height": img.height,
                             }
                         )
+                        if torch.cuda.is_available() and _pipe_offload_mode != "cuda":
+                            torch.cuda.empty_cache()
                     return results
 
                 images = await asyncio.to_thread(_run)
@@ -1596,31 +1778,31 @@ async def edit_image(req: EditRequest):
             try:
                 def _run():
                     pipe = _load_pipeline_sync(repo_id)
+                    is_turbo = "turbo" in repo_id.lower()
                     pil_images = [_b64_to_pil(b) for b in req.images_b64]
                     base_seed = req.seed if req.seed >= 0 else random.randint(0, 2**32 - 1)
                     results = []
                     for idx in range(max(1, min(4, req.n))):
                         cur_seed = base_seed + idx
-                        gen_dev = "cuda" if torch.cuda.is_available() else "cpu"
+                        gen_dev = "cuda" if (torch.cuda.is_available() and _pipe_offload_mode == "cuda") else "cpu"
                         generator = torch.Generator(device=gen_dev).manual_seed(cur_seed)
-                        kwargs: Dict[str, Any] = {
+                        raw_kwargs: Dict[str, Any] = {
                             "prompt": req.prompt,
                             "image": pil_images[0] if len(pil_images) == 1 else pil_images,
-                            "num_inference_steps": req.steps,
                             "generator": generator,
+                            "use_kv_cache": True,
                         }
                         if req.width:
-                            kwargs["width"] = req.width
+                            raw_kwargs["width"] = req.width
                         if req.height:
-                            kwargs["height"] = req.height
-                        if req.cfg_scale is not None:
-                            kwargs["true_cfg_scale"] = req.cfg_scale
+                            raw_kwargs["height"] = req.height
                         try:
-                            out = pipe(**kwargs)
-                        except TypeError:
-                            kwargs.pop("true_cfg_scale", None)
-                            kwargs["guidance_scale"] = req.cfg_scale
-                            out = pipe(**kwargs)
+                            out = _invoke_qwen_pipe(pipe, raw_kwargs, is_turbo=is_turbo, steps=req.steps, cfg_scale=req.cfg_scale)
+                        except torch.cuda.OutOfMemoryError:
+                            print("[worker] CUDA OOM during edit in %s mode; retrying with sequential CPU offload..." % _pipe_offload_mode, flush=True)
+                            pipe = _load_pipeline_sync(repo_id, force_sequential=True)
+                            raw_kwargs["generator"] = torch.Generator(device="cpu").manual_seed(cur_seed)
+                            out = _invoke_qwen_pipe(pipe, raw_kwargs, is_turbo=is_turbo, steps=req.steps, cfg_scale=req.cfg_scale)
                         img = out.images[0]
                         results.append(
                             {
@@ -1630,6 +1812,8 @@ async def edit_image(req: EditRequest):
                                 "height": img.height,
                             }
                         )
+                        if torch.cuda.is_available() and _pipe_offload_mode != "cuda":
+                            torch.cuda.empty_cache()
                     return results
 
                 images = await asyncio.to_thread(_run)
@@ -1648,12 +1832,6 @@ async def edit_image(req: EditRequest):
 if __name__ == "__main__":
     import uvicorn
 
-    # Pre-warm default turbo pipeline if PREWARM_QWEN=1
-    if os.environ.get("PREWARM_QWEN", "0") == "1":
-        try:
-            _load_pipeline_sync("Qwen/Qwen-Image-2.1-Turbo")
-        except Exception as exc:
-            print("[worker] Prewarm warning:", exc, flush=True)
     uvicorn.run(app, host="0.0.0.0", port=8189, log_level="info")
 '''
 
@@ -1691,11 +1869,12 @@ SERVER_LOG = "/content/qwen_server.log"
 WORKER_TOKEN = {auth_token_repr}
 HF_TOKEN = {hf_token_repr}
 
+print("Writing Qwen-Image-2.1 worker server to " + SERVER_PATH + " ...", flush=True)
 with open(SERVER_PATH, "w", encoding="utf-8") as f:
     f.write({server_repr})
 
-subprocess.run("pkill -f 'qwen_image_server.py' || true", shell=True)
-subprocess.run("pkill -f 'cloudflared tunnel' || true", shell=True)
+subprocess.run("pkill -f '[q]wen_image_server.py' || true", shell=True)
+subprocess.run("pkill -f '[c]loudflared tunnel' || true", shell=True)
 time.sleep(2)
 
 srv_env = os.environ.copy()
@@ -1717,7 +1896,7 @@ with open(SERVER_LOG, "w", encoding="utf-8") as log_f:
 print("Started Qwen-Image-2.1 server, waiting for http://127.0.0.1:8189/health ...", flush=True)
 
 ok_local = False
-for _ in range(60):
+for _i in range(60):
     try:
         headers = {{"Authorization": "Bearer " + WORKER_TOKEN}} if WORKER_TOKEN else {{}}
         req = urllib.request.Request("http://127.0.0.1:8189/health", headers=headers)
@@ -1727,6 +1906,8 @@ for _ in range(60):
                 ok_local = True
                 break
     except Exception:
+        if _i > 0 and _i % 5 == 0:
+            print("  waiting for local Qwen worker (%ds)..." % (_i * 2), flush=True)
         time.sleep(2)
 
 if not ok_local:
@@ -1830,15 +2011,51 @@ os.environ["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
 
 
 def run(cmd, check=True, cwd=None):
+    import select
+    import time as _t
+
     print("\\n>>> " + cmd, flush=True)
-    r = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True)
-    if r.stdout:
-        print(r.stdout[-3500:], flush=True)
-    if r.stderr:
-        print(r.stderr[-1500:], flush=True)
-    if check and r.returncode != 0:
-        raise RuntimeError("Command failed (%s): %s" % (r.returncode, cmd))
-    return r
+    proc = subprocess.Popen(
+        cmd,
+        shell=True,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    tail = []
+    last_emit = _t.monotonic()
+    assert proc.stdout is not None
+    while True:
+        ready, _, _ = select.select([proc.stdout], [], [], 10.0)
+        if ready:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            s = line.rstrip("\\r\\n")
+            if s:
+                tail.append(s)
+                if len(tail) > 80:
+                    tail = tail[-80:]
+                print(s, flush=True)
+                last_emit = _t.monotonic()
+        else:
+            if proc.poll() is not None:
+                rem = proc.stdout.read()
+                if rem:
+                    for s in rem.splitlines():
+                        if s.strip():
+                            tail.append(s)
+                            print(s, flush=True)
+                break
+            if _t.monotonic() - last_emit >= 10.0:
+                print("  ... still running ...", flush=True)
+                last_emit = _t.monotonic()
+    rc = proc.wait()
+    if check and rc != 0:
+        raise RuntimeError("Command failed (%s): %s" % (rc, cmd))
+    return rc
 
 
 print("=== Checking PyTorch & GPU for FLUX.2 ===", flush=True)
@@ -1849,23 +2066,43 @@ if torch.cuda.is_available():
     print("GPU:", props.name, "VRAM GB:", round(props.total_memory / (1024**3), 1), flush=True)
 
 has_uv = subprocess.run("which uv", shell=True, capture_output=True).returncode == 0
-installer = "uv pip install --system" if has_uv else (sys.executable + " -m pip install -q")
-print("Using installer:", installer, flush=True)
-
-run(
-    installer
-    + " --upgrade git+https://github.com/huggingface/diffusers.git"
-    + " transformers accelerate safetensors sentencepiece protobuf pillow"
-    + " fastapi uvicorn huggingface_hub hf_transfer psutil"
-)
+if has_uv:
+    print("Using installer: uv pip install --system (preserving Colab torch/CUDA)", flush=True)
+    run(
+        "uv pip install --system"
+        " --upgrade-package diffusers --upgrade-package transformers"
+        " --upgrade-package accelerate --upgrade-package huggingface_hub"
+        " git+https://github.com/huggingface/diffusers.git"
+        " transformers accelerate safetensors sentencepiece protobuf pillow"
+        " fastapi uvicorn huggingface_hub psutil"
+    )
+else:
+    print("Using installer: pip install -q --upgrade-strategy only-if-needed", flush=True)
+    run(
+        sys.executable
+        + " -m pip install -q --upgrade --upgrade-strategy only-if-needed"
+        + " git+https://github.com/huggingface/diffusers.git"
+        + " transformers accelerate safetensors sentencepiece protobuf pillow"
+        + " fastapi uvicorn huggingface_hub psutil"
+    )
 
 cf_path = "/usr/local/bin/cloudflared"
-if not os.path.exists(cf_path):
+cf_ok = (
+    os.path.exists(cf_path)
+    and os.path.getsize(cf_path) > 1_000_000
+    and subprocess.run(cf_path + " --version", shell=True, capture_output=True).returncode == 0
+)
+if not cf_ok:
+    tmp_cf = "/tmp/cloudflared.%d" % os.getpid()
     run(
         "curl -fsSL -o "
-        + cf_path
+        + tmp_cf
         + " https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
         + " && chmod +x "
+        + tmp_cf
+        + " && mv -f "
+        + tmp_cf
+        + " "
         + cf_path
     )
 run("cloudflared --version")
@@ -1892,12 +2129,14 @@ import shutil
 import subprocess
 import time
 
-os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 HF_TOKEN = {hf_token_repr}
 if HF_TOKEN:
     os.environ["HF_TOKEN"] = HF_TOKEN
     os.environ["HUGGING_FACE_HUB_TOKEN"] = HF_TOKEN
+else:
+    os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 
 from huggingface_hub import snapshot_download
 
@@ -1956,7 +2195,7 @@ for repo_id in REPOS:
     local_path = snapshot_download(
         repo_id=repo_id,
         local_dir=local_repo,
-        token=(HF_TOKEN if HF_TOKEN else None),
+        token=(HF_TOKEN if HF_TOKEN else False),
     )
     print("[OK] %s cached at %s in %.1fs" % (repo_id, local_path, time.time() - t0), flush=True)
 
@@ -1983,7 +2222,10 @@ FLUX2_SERVER_SOURCE = '''"""Remote FastAPI + Diffusers worker server for FLUX.2 
 
 import asyncio
 import base64
+from contextlib import asynccontextmanager
+import gc
 import hmac
+import inspect
 import io
 import os
 import random
@@ -1998,8 +2240,10 @@ from fastapi.responses import JSONResponse
 from PIL import Image
 from pydantic import BaseModel
 
-os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+if not os.environ.get("HF_TOKEN"):
+    os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 
 WORKER_AUTH_TOKEN = os.environ.get("COLAB2API_WORKER_TOKEN", "").strip()
 LOCAL_MODELS_ROOT = "/content/flux2_models"
@@ -2287,7 +2531,7 @@ with open(SERVER_PATH, "w", encoding="utf-8") as f:
     f.write({server_repr})
 
 subprocess.run("pkill -f 'flux2_server.py' || true", shell=True)
-subprocess.run("pkill -f 'cloudflared tunnel' || true", shell=True)
+subprocess.run("pkill -f '[c]loudflared tunnel' || true", shell=True)
 time.sleep(2)
 
 srv_env = os.environ.copy()
@@ -2437,15 +2681,51 @@ os.environ["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
 
 
 def run(cmd, check=True, cwd=None):
+    import select
+    import time as _t
+
     print("\\n>>> " + cmd, flush=True)
-    r = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True)
-    if r.stdout:
-        print(r.stdout[-3500:], flush=True)
-    if r.stderr:
-        print(r.stderr[-1500:], flush=True)
-    if check and r.returncode != 0:
-        raise RuntimeError("Command failed (%s): %s" % (r.returncode, cmd))
-    return r
+    proc = subprocess.Popen(
+        cmd,
+        shell=True,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    tail = []
+    last_emit = _t.monotonic()
+    assert proc.stdout is not None
+    while True:
+        ready, _, _ = select.select([proc.stdout], [], [], 10.0)
+        if ready:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            s = line.rstrip("\\r\\n")
+            if s:
+                tail.append(s)
+                if len(tail) > 80:
+                    tail = tail[-80:]
+                print(s, flush=True)
+                last_emit = _t.monotonic()
+        else:
+            if proc.poll() is not None:
+                rem = proc.stdout.read()
+                if rem:
+                    for s in rem.splitlines():
+                        if s.strip():
+                            tail.append(s)
+                            print(s, flush=True)
+                break
+            if _t.monotonic() - last_emit >= 10.0:
+                print("  ... still running ...", flush=True)
+                last_emit = _t.monotonic()
+    rc = proc.wait()
+    if check and rc != 0:
+        raise RuntimeError("Command failed (%s): %s" % (rc, cmd))
+    return rc
 
 
 print("=== Checking PyTorch & GPU for vLLM ===", flush=True)
@@ -2462,12 +2742,22 @@ print("Using installer:", installer, flush=True)
 run(installer + " vllm huggingface_hub hf_transfer psutil")
 
 cf_path = "/usr/local/bin/cloudflared"
-if not os.path.exists(cf_path):
+cf_ok = (
+    os.path.exists(cf_path)
+    and os.path.getsize(cf_path) > 1_000_000
+    and subprocess.run(cf_path + " --version", shell=True, capture_output=True).returncode == 0
+)
+if not cf_ok:
+    tmp_cf = "/tmp/cloudflared.%d" % os.getpid()
     run(
         "curl -fsSL -o "
-        + cf_path
+        + tmp_cf
         + " https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
         + " && chmod +x "
+        + tmp_cf
+        + " && mv -f "
+        + tmp_cf
+        + " "
         + cf_path
     )
 run("cloudflared --version")
@@ -2489,12 +2779,14 @@ import shutil
 import subprocess
 import time
 
-os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 HF_TOKEN = {hf_token_repr}
 if HF_TOKEN:
     os.environ["HF_TOKEN"] = HF_TOKEN
     os.environ["HUGGING_FACE_HUB_TOKEN"] = HF_TOKEN
+else:
+    os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 
 from huggingface_hub import snapshot_download
 
@@ -2542,7 +2834,7 @@ else:
     local_path = snapshot_download(
         repo_id=MODEL_ID,
         local_dir=local_repo,
-        token=(HF_TOKEN if HF_TOKEN else None),
+        token=(HF_TOKEN if HF_TOKEN else False),
     )
     print("[OK] %s cached at %s in %.1fs" % (MODEL_ID, local_path, time.time() - t0), flush=True)
     cache_sub = os.path.join(local_repo, ".cache")
@@ -2617,7 +2909,7 @@ local_repo = os.path.join("/content/vllm_models", slug)
 model_arg = local_repo if os.path.isfile(os.path.join(local_repo, "config.json")) else MODEL_ID
 
 subprocess.run("pkill -f 'vllm.entrypoints.openai.api_server' || true", shell=True)
-subprocess.run("pkill -f 'cloudflared tunnel' || true", shell=True)
+subprocess.run("pkill -f '[c]loudflared tunnel' || true", shell=True)
 time.sleep(2)
 
 cmd = [

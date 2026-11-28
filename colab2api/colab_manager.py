@@ -1556,14 +1556,16 @@ class ColabManager:
                 shell=False,
                 timeout=0,  # idle timeout disabled during long downloads/installs
                 on_output=_stream_out,
+                max_retries=2,
+                cancel_event=cancel_event,
             )
             combined = (exec_res.stdout or "") + "\n" + (exec_res.stderr or "")
             found_url = extract_tunnel_url(combined)
             if found_url:
                 public_url = found_url
             if not exec_res.ok:
-                detail = exec_res.traceback or exec_res.stderr or exec_res.stdout
-                raise RuntimeError(f"阶段 {stage_name} 执行失败: {(detail or 'unknown error')[-600:]}")
+                detail = sanitize_cli_output(exec_res.traceback or exec_res.stderr or exec_res.stdout or "unknown error")
+                raise RuntimeError(f"阶段 {stage_name} 执行失败: {detail[-600:]}")
 
         if not public_url:
             raise RuntimeError("服务已启动，但未能从远程日志提取 Cloudflare 隧道公网地址")
@@ -1858,6 +1860,7 @@ class ColabManager:
             consecutive_failures=0,
         )
         self.append_log(node_id, f"Node stopped ({reason}).", stage="stopped")
+        self.emit_node_status(updated)
         assert updated is not None
         return updated
 
@@ -1867,7 +1870,7 @@ class ColabManager:
         reason: str = "emergency_stop_all",
         include_orphans: bool = True,
     ) -> Dict[str, Any]:
-        """Emergency Stop All: terminate every running Colab node and any orphan assignments."""
+        """Emergency Stop All: terminate every running Colab node and any live cloud orphan assignments."""
         stopped_nodes: List[str] = []
         unassigned_orphans: List[str] = []
         errors: List[str] = []
@@ -1885,6 +1888,9 @@ class ColabManager:
                 errors.append(f"node {node.id}: {exc}")
 
         if include_orphans:
+            # Refresh live cloud assignments first so newly created untracked orphans are never missed
+            with contextlib.suppress(Exception):
+                await self.sync_all_accounts_once()
             for acc in self.db.list_accounts():
                 for orphan in list(acc.orphan_sessions):
                     try:
@@ -1933,6 +1939,7 @@ class ColabManager:
                 shell=False,
                 timeout=180.0,
                 on_output=_stream_out,
+                max_retries=2,
             )
             combined = (exec_res.stdout or "") + "\n" + (exec_res.stderr or "")
             new_url = extract_tunnel_url(combined)
@@ -1973,6 +1980,7 @@ class ColabManager:
             last_health_at=now,
         )
         self.append_log(node_id, f"Tunnel refreshed (non-destructive): {new_url}", stage="online")
+        self.emit_node_status(updated)
         assert updated is not None
         return updated
 

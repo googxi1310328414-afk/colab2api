@@ -393,6 +393,11 @@ export function createWorkbenchDrawer(deps) {
       es.onerror = () => {
         if (wb.nodeId !== nodeId) return;
         stopSseOnly();
+        const nodesList = window.Colab2APIState?.nodes;
+        if (Array.isArray(nodesList) && nodesList.length && !getNodeById(nodeId)) {
+          setSsePill("节点已删除", "pill-idle");
+          return;
+        }
         setSsePill("重连中…", "pill-busy");
         const delay = wb.reconnectDelayMs;
         wb.reconnectDelayMs = Math.min(10000, Math.round(wb.reconnectDelayMs * 1.6));
@@ -434,9 +439,18 @@ export function createWorkbenchDrawer(deps) {
         renderLogs();
       }
     } catch (err) {
+      const msg = String(err?.message || "");
+      if (err?.status === 404 || msg.includes("404") || /not found/i.test(msg)) {
+        stopSseOnly();
+        if (wb.pollTimer) {
+          clearInterval(wb.pollTimer);
+          wb.pollTimer = null;
+        }
+        setSsePill("节点已删除", "pill-idle");
+      }
       if (includeLogs && !wb.logEntries.length) {
         const term = $("drawerTerminal");
-        if (term) term.innerHTML = `<div class="wb-log-empty text-danger">日志拉取失败：${escapeHtml(err.message)}</div>`;
+        if (term) term.innerHTML = `<div class="wb-log-empty text-danger">日志拉取失败：${escapeHtml(msg)}</div>`;
       }
     }
   }

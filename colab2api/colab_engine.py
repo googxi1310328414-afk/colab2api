@@ -155,11 +155,140 @@ def _is_retryable_assign_exc(exc: Exception, status: Optional[int]) -> bool:
     )
 
 
+def _create_keepalive_runtime(
+    url: str,
+    token: str,
+    *,
+    session_name: Optional[str] = None,
+    kernel_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+    on_kernel_started: Optional[Callable[[str], None]] = None,
+    on_session_started: Optional[Callable[[str], None]] = None,
+    ping_interval: float = 15.0,
+) -> Any:
+    """Create a ``ColabRuntime`` whose WebSocket sends keepalive pings every 15s (not 60s)."""
+    import jupyter_kernel_client
+    from colab_cli.runtime import ColabRuntime
+
+    if not isinstance(ColabRuntime, type) or not hasattr(ColabRuntime, "_apply_ws_hook"):
+        return ColabRuntime(
+            url,
+            token,
+            session_name=session_name,
+            kernel_id=kernel_id,
+            session_id=session_id,
+            on_kernel_started=on_kernel_started,
+            on_session_started=on_session_started,
+        )
+
+    class _KeepaliveColabRuntime(ColabRuntime):
+        @property
+        def kernel_client(self):  # type: ignore[override]
+            if not self._kernel_client:
+                retries = 3
+                backoff = 2
+                last_err: Optional[Exception] = None
+                for i in range(retries):
+                    try:
+                        client_kwargs: Dict[str, Any] = {
+                            "subprotocol": jupyter_kernel_client.JupyterSubprotocol.DEFAULT,
+                            "extra_params": {"colab-runtime-proxy-token": self.token},
+                            "ping_interval": ping_interval,
+                        }
+                        if self.session_id:
+                            client_kwargs["session"] = self.session_id
+
+                        if hasattr(jupyter_kernel_client, "ColabKernelClient"):
+                            client_cls = jupyter_kernel_client.ColabKernelClient
+                            token_kw = "proxy_token"
+                        elif hasattr(jupyter_kernel_client, "KernelClient"):
+                            client_cls = jupyter_kernel_client.KernelClient
+                            token_kw = "token"
+                        else:
+                            client_cls = jupyter_kernel_client.JupyterKernelClient
+                            token_kw = "token"
+
+                        self._kernel_client = client_cls(
+                            server_url=self.url,
+                            **{token_kw: self.token},
+                            kernel_id=self.kernel_id,
+                            client_kwargs=client_kwargs,
+                            headers={
+                                "X-Colab-Client-Agent": "colab-cli",
+                                "X-Colab-Runtime-Proxy-Token": self.token,
+                            },
+                        )
+                        self._kernel_client._own_kernel = False
+                        self._kernel_client.start()
+                        self._apply_ws_hook()
+
+                        if not self.kernel_id and self._kernel_client.id:
+                            self.kernel_id = self._kernel_client.id
+                            if self.on_kernel_started:
+                                self.on_kernel_started(self.kernel_id)
+                        if (
+                            not self.session_id
+                            and self._kernel_client._manager.client.session.session
+                        ):
+                            self.session_id = self._kernel_client._manager.client.session.session
+                            if self.on_session_started:
+                                self.on_session_started(self.session_id)
+                        break
+                    except (
+                        requests.exceptions.ReadTimeout,
+                        requests.exceptions.ConnectTimeout,
+                    ) as exc:
+                        last_err = exc
+                        if i < retries - 1:
+                            time.sleep(backoff ** (i + 1))
+                        else:
+                            raise last_err
+            return self._kernel_client
+
+    return _KeepaliveColabRuntime(
+        url,
+        token,
+        session_name=session_name,
+        kernel_id=kernel_id,
+        session_id=session_id,
+        on_kernel_started=on_kernel_started,
+        on_session_started=on_session_started,
+    )
+
+
+def _is_transient_runtime_error(exc: Exception) -> bool:
+    """Return True for transient Jupyter WebSocket / transport / dead-kernel disconnects."""
+    if isinstance(exc, RuntimePreemptedError):
+        return False
+    if isinstance(exc, (requests.exceptions.Timeout, requests.exceptions.ConnectionError, TimeoutError, ConnectionError)):
+        return True
+    low = str(exc or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "connection was lost",
+            "kernel dead",
+            "kernel restarting",
+            "connection reset",
+            "broken pipe",
+            "websocket",
+            "timed out",
+            "readtimeout",
+            "connecttimeout",
+            "no attribute 'sock'",
+            "remote end closed",
+            "bad gateway",
+            "service unavailable",
+        )
+    )
+
+
 def format_colab_provision_error(
     exc_or_text: Any,
     gpu_tier: str,
     *,
     tried_gpus: Optional[List[str]] = None,
+    active_assignments_count: int = 0,
 ) -> str:
     """Translate raw Colab assign exceptions/tracebacks into crisp, actionable Chinese messages."""
     status = _extract_http_status(exc_or_text)
@@ -175,6 +304,13 @@ def format_colab_provision_error(
             f"请前往「账号池」检查并释放游离会话，或先停机现有运行中节点后重试。"
         )
     if status in (502, 503, 504) or "service unavailable" in low or "readtimeout" in low or "timed out" in low:
+        if active_assignments_count >= 1:
+            return (
+                f"检测到当前 Google 账号已有 {active_assignments_count} 台运行中的云端实例，"
+                f"同时申请 {tried_label} 返回 HTTP {status or 503} (Service Unavailable)。"
+                f"Google Colab 在机房繁忙时会动态限制单个账号同时持有多个高阶 GPU。"
+                f"建议：前往「账号池」接入第二个 Google 账号进行多号并发扩容，或先停机现有实例后再申请。"
+            )
         return (
             f"Google Colab 当前区域 {tried_label} GPU 算力池繁忙或分配超时 (HTTP {status or 503} Service Unavailable)。"
             f"这属于 Google 云端临时无空闲卡所致，并非账号或本地配置异常。"
@@ -814,7 +950,12 @@ class ColabEngine:
                 break
 
         if res is None:
-            friendly = format_colab_provision_error(last_exc or "503 Service Unavailable", primary_tier, tried_gpus=tried_gpus)
+            friendly = format_colab_provision_error(
+                last_exc or "503 Service Unavailable",
+                primary_tier,
+                tried_gpus=tried_gpus,
+                active_assignments_count=len(pre_endpoints),
+            )
             raise ColabProvisionError(
                 friendly,
                 status_code=last_status or 503,
@@ -1323,6 +1464,8 @@ class ColabEngine:
         timeout: float = 120.0,
         env: Optional[Dict[str, str]] = None,
         on_output: Optional[Callable[[str, str], None]] = None,
+        max_retries: int = 0,
+        cancel_event: Optional[threading.Event] = None,
     ) -> NodeExecResponse:
         """Execute Python or bash shell code on a Colab node via ``ColabRuntime``."""
         from colab_cli.runtime import ColabRuntime
@@ -1344,7 +1487,7 @@ class ColabEngine:
                 sess.session_id = sid
                 self.save_session_state(node, sess)
 
-            runtime = ColabRuntime(
+            runtime = _create_keepalive_runtime(
                 sess.url,
                 sess.token,
                 session_name=sess.name,
@@ -1386,7 +1529,8 @@ class ColabEngine:
                     timeout=timeout if timeout and timeout > 0 else None,
                 )
             finally:
-                runtime.stop()
+                with contextlib.suppress(Exception):
+                    runtime.stop()
 
             for out in outputs or []:
                 otype = out.get("output_type")
@@ -1437,7 +1581,38 @@ class ColabEngine:
                 elapsed_ms=elapsed_ms,
             )
 
-        return self._run_with_jwt_retry(node, account, _do_exec)
+        total_retries = max(0, int(max_retries))
+        for attempt in range(total_retries + 1):
+            try:
+                return self._run_with_jwt_retry(node, account, _do_exec)
+            except Exception as exc:
+                if attempt >= total_retries or not _is_transient_runtime_error(exc):
+                    raise
+                if cancel_event is not None and cancel_event.is_set():
+                    raise
+                warn_msg = (
+                    f"[ColabEngine] 远程执行连接中断 ({exc})，刷新代理通道后自动重试 ({attempt + 1}/{total_retries})..."
+                )
+                logger.warning("Node %s %s", node.id, warn_msg)
+                if on_output is not None:
+                    with contextlib.suppress(Exception):
+                        on_output(warn_msg, "warning")
+                # Force-refresh proxy JWT (also detects VM preemption immediately) and cleanly terminate stale kernel
+                fresh_sess = self.ensure_valid_session(node, account=account, force_refresh=True)
+                old_kid = getattr(fresh_sess, "kernel_id", None)
+                if old_kid:
+                    with contextlib.suppress(Exception):
+                        ColabRuntime(fresh_sess.url, fresh_sess.token, kernel_id=old_kid).stop(shutdown_kernel=True)
+                fresh_sess.kernel_id = None
+                fresh_sess.session_id = None
+                self.save_session_state(node, fresh_sess)
+                delay = min(6.0, 2.5 * (attempt + 1))
+                if cancel_event is not None:
+                    if cancel_event.wait(delay):
+                        raise
+                else:
+                    time.sleep(delay)
+        raise RuntimeError("Unreachable retry exhaustion in exec_code")
 
     def list_files(
         self,
@@ -1597,7 +1772,7 @@ class ColabEngine:
                 sess.session_id = sid
                 self.save_session_state(node, sess)
 
-            runtime = ColabRuntime(
+            runtime = _create_keepalive_runtime(
                 sess.url,
                 sess.token,
                 session_name=sess.name,

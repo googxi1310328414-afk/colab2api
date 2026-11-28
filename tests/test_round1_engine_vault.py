@@ -1828,5 +1828,199 @@ class TestRound1AdminAPIsAndSecurity(unittest.TestCase):
         self.assertIn("live-streamed-line-2", body_text)
 
 
+class TestE2EAcceptanceRegressions(unittest.TestCase):
+    """Regression tests for real-world E2E acceptance fixes (Phase 1 G4 + Phase 2 L4)."""
+
+    def test_format_provision_error_single_account_concurrency_guidance(self) -> None:
+        from colab2api.colab_engine import format_colab_provision_error
+
+        msg_concurrent = format_colab_provision_error(
+            "HTTP 503 Service Unavailable",
+            "G4",
+            tried_gpus=["G4"],
+            active_assignments_count=1,
+        )
+        self.assertIn("已有 1 台运行中的云端实例", msg_concurrent)
+        self.assertIn("账号池", msg_concurrent)
+
+        msg_idle = format_colab_provision_error(
+            "HTTP 503 Service Unavailable",
+            "G4",
+            tried_gpus=["G4"],
+            active_assignments_count=0,
+        )
+        self.assertNotIn("已有 1 台运行中", msg_idle)
+        self.assertIn("HTTP 503", msg_idle)
+
+    def test_update_step_metrics_ignores_warmup_and_stays_monotonic(self) -> None:
+        from colab2api.comfy_client import update_step_metrics
+
+        job: Dict[str, Any] = {"total_steps": 4, "step": 0, "progress_pct": 10, "stage": ""}
+        tracker: Dict[str, Any] = {}
+        # ComfyUI 0.46.0 initial warmup event (0/1) must NOT clobber total_steps=4
+        update_step_metrics(job, 0, 1, "SamplerCustomAdvanced", tracker)
+        self.assertEqual(job["total_steps"], 4)
+        self.assertEqual(job["step"], 0)
+
+        # Sampling progression must stay monotonically increasing and <= 88% (leaving room for VAE decode 92%..100%)
+        update_step_metrics(job, 2, 4, "SamplerCustomAdvanced", tracker)
+        self.assertEqual(job["total_steps"], 4)
+        self.assertEqual(job["step"], 2)
+        p_half = job["progress_pct"]
+        self.assertGreater(p_half, 10)
+        self.assertLessEqual(p_half, 88)
+
+        update_step_metrics(job, 4, 4, "SamplerCustomAdvanced", tracker)
+        self.assertEqual(job["progress_pct"], 88)
+
+        # Once VAE decode advances progress to 92%, a late progress callback must never regress backwards
+        job["progress_pct"] = 92
+        update_step_metrics(job, 4, 4, "SamplerCustomAdvanced", tracker)
+        self.assertEqual(job["progress_pct"], 92)
+
+    def test_stop_all_nodes_syncs_before_sweeping_orphans(self) -> None:
+        from colab2api.colab_manager import ColabManager
+        from colab2api.schemas import AccountCreate, OrphanSession
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(Path(td) / "test.db")
+            acc = db.create_account(AccountCreate(name="test-acc", email="u@example.com"))
+            mgr = ColabManager(db=db, auto_migrate_keyring=False)
+
+            synced_called = {"count": 0}
+            unassigned: list[str] = []
+
+            async def _fake_sync():
+                synced_called["count"] += 1
+                db.update_account(
+                    acc.id,
+                    active_assignments=1,
+                    orphan_sessions=[
+                        OrphanSession(
+                            endpoint="m-s-late-orphan",
+                            accelerator="L4",
+                            hardware_label="L4",
+                            variant="GPU",
+                            machine_shape="STANDARD",
+                            account_id=acc.id,
+                            is_orphan=True,
+                        )
+                    ],
+                )
+                return []
+
+            async def _fake_unassign(account_id: str, endpoint: str):
+                unassigned.append(f"{account_id}:{endpoint}")
+                return {"ok": True}
+
+            mgr.sync_all_accounts_once = _fake_sync  # type: ignore[method-assign]
+            mgr.unassign_orphan_session = _fake_unassign  # type: ignore[method-assign]
+
+            res = asyncio.run(mgr.stop_all_nodes(include_orphans=True))
+            self.assertTrue(res["ok"])
+            self.assertEqual(synced_called["count"], 1)
+            self.assertEqual(res["unassigned_orphans"], ["m-s-late-orphan"])
+            self.assertEqual(unassigned, [f"{acc.id}:m-s-late-orphan"])
+
+    def test_exec_code_retries_transient_connection_lost_and_recovers(self) -> None:
+        from colab2api.colab_engine import ColabEngine, _is_transient_runtime_error
+        from colab2api.schemas import AccountCreate
+
+        self.assertTrue(_is_transient_runtime_error(RuntimeError("Connection was lost.")))
+        self.assertTrue(_is_transient_runtime_error(RuntimeError("Kernel dead before the code finished.")))
+        self.assertFalse(_is_transient_runtime_error(ValueError("bad argument")))
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(Path(td) / "test.db")
+            acc = db.create_account(AccountCreate(name="retry-acc", email="r@example.com"))
+            cfg_path = str(Path(td) / "sess.json")
+            node = db.create_node(
+                {
+                    "id": "node-retry-01",
+                    "name": "retry-node",
+                    "source": "colab",
+                    "account_id": acc.id,
+                    "recipe_id": "qwen-image-2.1",
+                    "gpu_tier": "L4",
+                    "colab_endpoint": "m-s-retry-01",
+                    "colab_session_name": "retry-node",
+                    "colab_config_path": cfg_path,
+                }
+            )
+            engine = ColabEngine(db=db)
+
+            from colab_cli.state import SessionState
+
+            fake_sess = SessionState(
+                name="retry-node",
+                token="tok-1",
+                url="https://8080-m-s-retry-01.prod.r.colab.dev",
+                endpoint="m-s-retry-01",
+                kernel_id="old-kernel-id",
+                session_id="old-session-id",
+            )
+            engine.ensure_valid_session = MagicMock(return_value=fake_sess)  # type: ignore[method-assign]
+            engine.save_session_state = MagicMock()  # type: ignore[method-assign]
+
+            attempts = {"n": 0}
+            fake_runtime = MagicMock()
+
+            def _exec_side_effect(*args, **kwargs):
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise RuntimeError("Connection was lost.")
+                return [{"output_type": "stream", "name": "stdout", "text": "RECOVERED_OK\n"}]
+
+            fake_runtime.execute_code.side_effect = _exec_side_effect
+
+            with patch("colab_cli.runtime.ColabRuntime", return_value=fake_runtime), patch(
+                "colab2api.colab_engine.time.sleep", return_value=None
+            ):
+                resp = engine.exec_code(node, "print('hi')", account=acc, max_retries=2)
+
+            self.assertTrue(resp.ok)
+            self.assertIn("RECOVERED_OK", resp.stdout)
+            self.assertEqual(attempts["n"], 2)
+            # Stale kernel_id was cleared before retry
+            self.assertIsNone(fake_sess.kernel_id)
+            self.assertIsNone(fake_sess.session_id)
+
+    def test_all_recipe_scripts_ast_ascii_and_production_guards(self) -> None:
+        import ast
+        from colab2api.recipes import (
+            QWEN_IMAGE_SERVER_SOURCE,
+            RECIPES,
+            get_recipe_scripts,
+            get_refresh_tunnel_script,
+        )
+
+        # Remote Qwen server parses cleanly and includes lifespan background prewarm + OOM sequential offload fallback
+        ast.parse(QWEN_IMAGE_SERVER_SOURCE)
+        self.assertIn("lifespan=_lifespan", QWEN_IMAGE_SERVER_SOURCE)
+        self.assertIn("OutOfMemoryError", QWEN_IMAGE_SERVER_SOURCE)
+        self.assertIn("enable_sequential_cpu_offload", QWEN_IMAGE_SERVER_SOURCE)
+        self.assertNotIn("HF_HUB_ENABLE_HF_TRANSFER", QWEN_IMAGE_SERVER_SOURCE)
+
+        for rid in RECIPES:
+            scripts = get_recipe_scripts(rid, gpu_tier="L4")
+            for stage, fname, src in scripts:
+                ast.parse(src)
+                src.encode("ascii")  # Pure ASCII required for Windows cp936 compatibility
+                self.assertNotIn("HF_HUB_ENABLE_HF_TRANSFER", src, f"{rid}/{fname} still uses deprecated HF_TRANSFER")
+                self.assertNotIn("pkill -f 'cloudflared tunnel'", src, f"{rid}/{fname} unsafe pkill self-match")
+                if stage == "installing" and rid in ("qwen-image-2.1", "flux-2"):
+                    self.assertIn("--upgrade-package diffusers", src)
+                    self.assertIn("tmp_cf = \"/tmp/cloudflared.%d\"", src)
+                if stage == "downloading" and rid in ("qwen-image-2.1", "flux-2", "vllm-openai"):
+                    self.assertIn("HF_XET_HIGH_PERFORMANCE", src)
+                    self.assertIn("HF_HUB_DISABLE_IMPLICIT_TOKEN", src)
+                    self.assertIn("token=(HF_TOKEN if HF_TOKEN else False)", src)
+
+            rf_name, rf_src = get_refresh_tunnel_script(rid)
+            ast.parse(rf_src)
+            rf_src.encode("ascii")
+            self.assertNotIn("pkill -f 'cloudflared tunnel'", rf_src, f"{rid}/{rf_name} unsafe pkill")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

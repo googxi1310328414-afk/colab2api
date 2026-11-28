@@ -1461,8 +1461,23 @@ function openDeployWizard(preselectRecipe = null, preselectAccountId = null) {
 
   renderDeployWizardCards();
   syncDeployFallbackState(true);
+  updateDeployAccountHint();
   updateDeployDefaultName();
   openModal("deployModal");
+}
+
+function updateDeployAccountHint() {
+  const hint = $("deployAccountConcurrencyHint");
+  const sel = $("deployAccountSelect");
+  if (!hint || !sel) return;
+  const acc = state.accounts.find((a) => a.id === sel.value);
+  const active = Number(acc?.active_assignments || 0);
+  if (active >= 1) {
+    hint.textContent = `提示：当前所选账号已有 ${active} 台云端运行中实例。Google Colab 在机房繁忙时常将单账号高阶 GPU（G4/A100/H100）并发限制为 1 台（可能返回 HTTP 503）；如需多卡并发，建议在「账号池」接入第二个 Google 账号，或先停机现有实例。`;
+    hint.classList.remove("hidden");
+  } else {
+    hint.classList.add("hidden");
+  }
 }
 
 function computeFallbackGpus(recipeId, primaryGpu) {
@@ -3119,6 +3134,7 @@ function wireEvents() {
   });
 
   // Deploy Wizard option toggles
+  $("deployAccountSelect")?.addEventListener("change", () => updateDeployAccountHint());
   $("deployDriveCache").addEventListener("change", (e) => {
     $("deployDriveCacheLabel").textContent = e.target.checked ? "已开启" : "关闭";
   });

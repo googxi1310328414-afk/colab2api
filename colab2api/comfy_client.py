@@ -172,12 +172,25 @@ def update_step_metrics(
 ) -> None:
     """Update live step progress, EMA sec/step, ETA, and stage label in-place."""
     now = time.time()
-    job["step"] = val
-    job["total_steps"] = max(1, mx)
-    pct = min(100, round((val / max(1, mx)) * 100))
-    job["progress_pct"] = pct
+    prev_total = int(job.get("total_steps") or 0)
+    prev_pct = int(job.get("progress_pct") or 0)
 
-    if node_cls == "SamplerCustomAdvanced" or mx >= 4:
+    # ComfyUI 0.46 emits an initial warmup progress_state(value=0, max=1) while loading weights
+    # before real sampling begins; preserve the configured total_steps instead of clobbering to 0/1.
+    if node_cls == "SamplerCustomAdvanced" and val == 0 and mx <= 1 and prev_total > 1:
+        job["stage"] = "加载扩散权重并准备采样..."
+        job["progress_pct"] = max(prev_pct, 5)
+        return
+
+    eff_mx = max(1, mx)
+    job["step"] = val
+    job["total_steps"] = eff_mx
+
+    if node_cls == "SamplerCustomAdvanced" or eff_mx >= 4:
+        # Map sampling progress cleanly into 10%..88% so VAE decode (92%..100%) stays monotonic
+        raw_ratio = min(1.0, max(0.0, val / float(eff_mx)))
+        mapped_pct = max(prev_pct, min(88, 10 + round(raw_ratio * 78))) if val > 0 else max(prev_pct, 8)
+        job["progress_pct"] = mapped_pct
         if val > 0:
             prev_val = step_tracker.get("last_step", 0)
             prev_ts = step_tracker.get("last_ts")
@@ -193,12 +206,15 @@ def update_step_metrics(
             sps = step_tracker.get("sec_per_step")
             if sps:
                 job["sec_per_step"] = round(sps, 1)
-                job["eta_sec"] = round(max(0, mx - val) * sps, 1)
+                job["eta_sec"] = round(max(0, eff_mx - val) * sps, 1)
         label = NODE_STAGE_LABELS.get(node_cls, "音视频联合扩散采样")
-        job["stage"] = f"{label} · 第 {val}/{mx} 步 ({pct}%)"
+        step_pct = min(100, round(raw_ratio * 100))
+        job["stage"] = f"{label} · 第 {val}/{eff_mx} 步 ({step_pct}%)"
     else:
+        pct = min(100, max(prev_pct, round((val / eff_mx) * 100)))
+        job["progress_pct"] = pct
         label = NODE_STAGE_LABELS.get(node_cls, node_cls or "执行中")
-        job["stage"] = f"{label} ({val}/{mx})"
+        job["stage"] = f"{label} ({val}/{eff_mx})"
 
 
 def _parse_system_stats(payload: Dict[str, Any]) -> Dict[str, Any]:

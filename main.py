@@ -14,7 +14,7 @@ from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from colab2api import BASE_DIR
+from colab2api import BASE_DIR, __version__
 from colab2api.admin_auth import (
     AdminAuthMiddleware,
     DynamicCORSMiddleware,
@@ -31,7 +31,7 @@ from colab2api.routes_admin import admin_router, media_router
 from colab2api.routes_openai import router as openai_router
 from colab2api.routes_protocols import router as protocols_router
 
-APP_VERSION = "3.0.0"
+APP_VERSION = __version__
 
 WEB_DIR = BASE_DIR / "web"
 WEB_DIR.mkdir(parents=True, exist_ok=True)

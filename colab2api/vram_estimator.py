@@ -1597,3 +1597,152 @@ def validate_vram_guardrail(
         return True, None, details
 
     return True, None, details
+
+
+def apply_safer_vram_limits(
+    extra_config: Optional[Dict[str, Any]],
+    gpu_tier: str = "L4",
+    modality: str = "text",
+    runtime_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Compute strictly tighter, safer anti-OOM runtime limits for hot worker restart on the same Colab VM."""
+    cfg = dict(extra_config or {})
+    cur = dict(cfg.get("vram_limits") or {}) if isinstance(cfg.get("vram_limits"), dict) else {}
+    tier = (gpu_tier or "L4").strip().upper()
+    rid = (runtime_id or cfg.get("hub_runtime_id") or cfg.get("runtime_id") or "").strip().lower()
+    fam = str(cur.get("runtime_family") or "").strip().lower()
+    mod = (modality or cfg.get("hub_modality") or "text").strip().lower()
+
+    if not fam:
+        if rid == "hub-llm-ollama" or cfg.get("hub_source") == "ollama":
+            fam = "ollama"
+        elif rid in ("hub-llm-vllm", "vllm-openai") or mod in ("text", "llm", "chat"):
+            fam = "vllm"
+        elif rid == "hub-video-diffusers" or mod == "video":
+            fam = "diffusers_video"
+        else:
+            fam = "diffusers_image"
+
+    changes: List[str] = []
+
+    if fam == "ollama":
+        cur_ctx = int(cur.get("num_ctx") or cfg.get("num_ctx") or cfg.get("context_length") or 8192)
+        if cur_ctx > 2048:
+            new_ctx = max(1024, int((cur_ctx // 2) // 512) * 512)
+        else:
+            new_ctx = max(1024, cur_ctx - 512)
+        if new_ctx != cur_ctx:
+            changes.append(f"num_ctx {cur_ctx} -> {new_ctx}")
+        cur_par = int(cur.get("num_parallel") or cfg.get("num_parallel") or 1)
+        if cur_par > 1:
+            changes.append(f"num_parallel {cur_par} -> 1")
+        new_offload = "sequential" if tier == "T4" else "model"
+        return {
+            "runtime_family": "ollama",
+            "num_ctx": int(new_ctx),
+            "num_parallel": 1,
+            "max_loaded_models": 1,
+            "offload_mode": new_offload,
+            "tightened": True,
+            "changes": changes or [f"num_ctx clamped at {new_ctx}, num_parallel=1"],
+        }
+
+    if fam == "vllm":
+        cur_util = float(cur.get("gpu_memory_utilization") or cfg.get("gpu_memory_utilization") or 0.90)
+        new_util = round(max(0.70, min(cur_util - 0.06, 0.84)), 2)
+        if new_util < cur_util:
+            changes.append(f"gpu_memory_utilization {cur_util:.2f} -> {new_util:.2f}")
+        cur_len = int(cur.get("max_model_len") or cfg.get("max_model_len") or cfg.get("context_length") or 8192)
+        if cur_len > 2048:
+            new_len = max(1024, int((cur_len // 2) // 512) * 512)
+        else:
+            new_len = max(1024, cur_len - 512)
+        if new_len != cur_len:
+            changes.append(f"max_model_len {cur_len} -> {new_len}")
+        if not bool(cur.get("enforce_eager", False)):
+            changes.append("enforce_eager -> True")
+        dtype = "float16" if tier == "T4" else str(cur.get("dtype") or cfg.get("dtype") or "auto")
+        quant = cur.get("quantization") or cfg.get("quantization")
+        if tier == "T4" and str(quant or "").lower() == "fp8":
+            quant = None
+            changes.append("dropped unsupported fp8 on T4")
+        return {
+            "runtime_family": "vllm",
+            "gpu_memory_utilization": new_util,
+            "max_model_len": int(new_len),
+            "enforce_eager": True,
+            "dtype": dtype,
+            "quantization": quant,
+            "tensor_parallel_size": 1,
+            "tightened": True,
+            "changes": changes or [f"gpu_memory_utilization={new_util}, max_model_len={new_len}, enforce_eager=True"],
+        }
+
+    if fam == "diffusers_video":
+        cur_off = str(cur.get("offload_mode") or cfg.get("offload_mode") or "auto").strip().lower()
+        new_off = "sequential" if cur_off in ("model", "sequential", "auto") else "model"
+        if tier in ("T4", "L4"):
+            new_off = "sequential"
+        if new_off != cur_off:
+            changes.append(f"offload_mode {cur_off} -> {new_off}")
+        cur_w = int(cur.get("max_width") or cfg.get("max_resolution") or 720)
+        cur_h = int(cur.get("max_height") or cfg.get("max_resolution") or 720)
+        new_w = _snap_dim(max(384, int(cur_w * 0.75)), low=256, high=1280, step=16)
+        new_h = _snap_dim(max(384, int(cur_h * 0.75)), low=256, high=1280, step=16)
+        if cur_w > 384 and new_w >= cur_w:
+            new_w = _snap_dim(cur_w - 64, low=256, high=1280, step=16)
+        if cur_h > 384 and new_h >= cur_h:
+            new_h = _snap_dim(cur_h - 64, low=256, high=1280, step=16)
+        if new_w != cur_w or new_h != cur_h:
+            changes.append(f"max_res {cur_w}x{cur_h} -> {new_w}x{new_h}")
+        cur_f = int(cur.get("max_frames") or cfg.get("max_frames") or 49)
+        raw_f = max(13, int(cur_f * 0.75))
+        new_f = max(13, ((raw_f - 1) // 4) * 4 + 1)
+        if cur_f > 13 and new_f >= cur_f:
+            new_f = max(13, cur_f - 4)
+        if new_f != cur_f:
+            changes.append(f"max_frames {cur_f} -> {new_f}")
+        dtype = "float16" if tier == "T4" else str(cur.get("dtype") or "bfloat16")
+        return {
+            "runtime_family": "diffusers_video",
+            "offload_mode": new_off,
+            "max_width": new_w,
+            "max_height": new_h,
+            "max_frames": int(new_f),
+            "vae_tiling": True,
+            "vae_slicing": True,
+            "dtype": dtype,
+            "tightened": True,
+            "changes": changes or [f"offload={new_off}, {new_w}x{new_h}x{new_f}f, vae_tiling+slicing"],
+        }
+
+    # diffusers_image
+    cur_off = str(cur.get("offload_mode") or cfg.get("offload_mode") or "auto").strip().lower()
+    if cur_off in ("none", "cuda"):
+        new_off = "model" if tier in ("A100", "H100", "G4") else "sequential"
+    else:
+        new_off = "sequential"
+    if new_off != cur_off:
+        changes.append(f"offload_mode {cur_off} -> {new_off}")
+    cur_w = int(cur.get("max_width") or cfg.get("max_resolution") or 1024)
+    cur_h = int(cur.get("max_height") or cfg.get("max_resolution") or 1024)
+    new_w = _snap_dim(max(512, int(cur_w * 0.75)), low=512, high=2048, step=16)
+    new_h = _snap_dim(max(512, int(cur_h * 0.75)), low=512, high=2048, step=16)
+    if cur_w > 512 and new_w >= cur_w:
+        new_w = _snap_dim(cur_w - 64, low=512, high=2048, step=16)
+    if cur_h > 512 and new_h >= cur_h:
+        new_h = _snap_dim(cur_h - 64, low=512, high=2048, step=16)
+    if new_w != cur_w or new_h != cur_h:
+        changes.append(f"max_res {cur_w}x{cur_h} -> {new_w}x{new_h}")
+    dtype = "float16" if tier == "T4" else str(cur.get("dtype") or "bfloat16")
+    return {
+        "runtime_family": "diffusers_image",
+        "offload_mode": new_off,
+        "max_width": new_w,
+        "max_height": new_h,
+        "vae_tiling": True,
+        "vae_slicing": True,
+        "dtype": dtype,
+        "tightened": True,
+        "changes": changes or [f"offload={new_off}, {new_w}x{new_h}, vae_tiling+slicing"],
+    }

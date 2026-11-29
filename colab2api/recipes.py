@@ -3567,6 +3567,37 @@ print("Refreshing Cloudflare tunnel non-destructively on port {int(port or 8188)
 """
 
 
+def _normalize_hf_endpoint(raw: Any) -> str:
+    ep = str(raw or "").strip().rstrip("/")
+    if not ep:
+        return ""
+    if not ep.startswith(("http://", "https://")):
+        ep = "https://" + ep
+    return ep
+
+
+def _inject_hf_endpoint_prefix(script: str, hf_endpoint: str) -> str:
+    """Safely inject `os.environ['HF_ENDPOINT']` at the top of non-Hub recipe scripts (pure ASCII)."""
+    ep = _normalize_hf_endpoint(hf_endpoint)
+    if not ep or not script or 'os.environ["HF_ENDPOINT"]' in script or "os.environ['HF_ENDPOINT']" in script:
+        return script
+    inject_lines = [
+        "import os as _c2a_os",
+        f"_c2a_os.environ['HF_ENDPOINT'] = {ascii(ep)}",
+    ]
+    lines = script.splitlines(keepends=True)
+    insert_idx = 0
+    # Preserve leading shebang, encoding comments, docstrings, or `from __future__` imports
+    while insert_idx < len(lines):
+        stripped = lines[insert_idx].strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("from __future__ "):
+            insert_idx += 1
+            continue
+        break
+    prefix = "\n".join(inject_lines) + "\n"
+    return "".join(lines[:insert_idx]) + prefix + "".join(lines[insert_idx:])
+
+
 def get_recipe_scripts(
     recipe_id: str,
     *,
@@ -3574,6 +3605,26 @@ def get_recipe_scripts(
     extra_config: Optional[Dict[str, Any]] = None,
 ) -> List[Tuple[str, str, str]]:
     """Return ordered `(stage, filename, script_source)` steps for deploying a recipe."""
+    cfg = extra_config or {}
+    hf_ep = _normalize_hf_endpoint(cfg.get("hf_endpoint"))
+    steps = _build_recipe_scripts(recipe_id, gpu_tier=gpu_tier, extra_config=cfg)
+    if not hf_ep:
+        return steps
+    out: List[Tuple[str, str, str]] = []
+    for stage, fname, src in steps:
+        if stage in ("downloading", "starting"):
+            src = _inject_hf_endpoint_prefix(src, hf_ep)
+        out.append((stage, fname, src))
+    return out
+
+
+def _build_recipe_scripts(
+    recipe_id: str,
+    *,
+    gpu_tier: str = "G4",
+    extra_config: Optional[Dict[str, Any]] = None,
+) -> List[Tuple[str, str, str]]:
+    """Internal builder for recipe deployment scripts."""
     cfg = extra_config or {}
     opts = _extract_recipe_runtime_opts(cfg)
     tier = (gpu_tier or "G4").upper()
@@ -3906,3 +3957,35 @@ def get_refresh_tunnel_script(
             auth_token=opts["auth_token"],
         ),
     )
+
+
+def get_hot_restart_script(
+    recipe_id: str,
+    *,
+    gpu_tier: str = "L4",
+    extra_config: Optional[Dict[str, Any]] = None,
+    auth_token: Optional[str] = None,
+) -> Tuple[str, str]:
+    """Return `(filename, script_source)` to hot-restart ONLY the remote worker + tunnel on the same Colab VM."""
+    cfg = dict(extra_config or {})
+    if auth_token and not cfg.get("auth_token"):
+        cfg["auth_token"] = auth_token
+    tier = (gpu_tier or "L4").strip().upper()
+    try:
+        from colab2api import hub_runtimes
+
+        if hub_runtimes.is_hub_runtime(recipe_id):
+            return hub_runtimes.get_hub_hot_restart_script(
+                recipe_id,
+                gpu_tier=tier,
+                extra_config=cfg,
+                auth_token=auth_token or cfg.get("auth_token"),
+            )
+    except Exception:
+        pass
+
+    steps = get_recipe_scripts(recipe_id, gpu_tier=tier, extra_config=cfg)
+    for stage, fname, src in reversed(steps):
+        if stage == "starting":
+            return f"hot_restart_{fname}", src
+    return get_refresh_tunnel_script(recipe_id, extra_config=cfg)

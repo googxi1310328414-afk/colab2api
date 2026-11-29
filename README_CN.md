@@ -4,13 +4,24 @@
 
 **面向 Linux 服务器与无头环境的一键式 Google Colab 算力池与多协议 AI 管理网关（`OpenAI /v1` · `Gemini /v1beta` · `MCP /mcp`）**
 
-对标 `sub2api / new-api / CLIProxyAPI` 的交互与网关治理理念，将多个 Google Colab GPU 运行时（`G4` RTX PRO 6000 96GB、`L4` 24GB、`A100` 80GB、`H100` 80GB、`T4` 16GB）以及任意外部 ComfyUI / Diffusers / vLLM 节点统一编排到同一套生产级 API 网关背后——内置独立文件式多账号 OAuth2 凭证库、5 种路由调度策略、三态熔断器、可扩展配方市场 + ComfyUI 工作流 JSON 自动导入器、可选管理员密码保护，以及亮/暗双主题零构建 Web 控制台。
+对标 `sub2api / new-api / CLIProxyAPI` 的交互与网关治理理念，将多个 Google Colab GPU 运行时（`G4` RTX PRO 6000 96GB、`L4` 24GB、`A100` 80GB、`H100` 80GB、`T4` 16GB）以及任意外部 ComfyUI / Diffusers / vLLM / Ollama 节点统一编排到同一套生产级 API 网关背后——内置独立四站点**开源模型广场（Model Hub）**与防 OOM / 磁盘护栏及自愈体系、独立文件式多账号 OAuth2 凭证库、5 种路由调度策略、三态熔断器、可扩展配方市场 + ComfyUI 工作流 JSON 自动导入器、可选管理员密码保护，以及亮/暗双主题零构建 Web 控制台。
 
 ---
 
 ## 核心特性
 
-### 1. 内置与自定义模型配方（Recipe Studio）
+### 1. 开源模型广场（Open-Source Model Hub · 独立视图）
+- **四站点实时检索 & 链接直达解析**：内置 **Hugging Face**、**ModelScope 魔搭**、**Civitai**、**Ollama** 四大开源模型站点检索，支持粘贴任意模型链接或仓库 ID 即时解析（`POST /admin/api/hub/inspect`）、按目标 GPU 显存预算筛选（`fits_gpu`），以及独立收藏夹 `hub_bookmarks`（随配置备份一起导入导出，部署直建临时节点，绝不污染配方市场）。
+- **三模态云端推理引擎**：
+  - **文本 LLM**：`hub-llm-vllm`（vLLM OpenAI SSE 真流式）与 `hub-llm-ollama`（GGUF 量化模型，对 `T4 16GB` 友好）。
+  - **图像 Image**：`hub-image-diffusers`（Diffusers 自动 FP16/BF16、CPU Offload 与 **LoRA 底座模型自动配对**）。
+  - **视频 Video**：`hub-video-diffusers`（`video_http` 支持 Wan / CogVideoX / LTX-Video / HunyuanVideo，网关层自动钳制安全分辨率与帧数）。
+- **多层防 OOM、磁盘护栏与推理自愈**：
+  - **5 档 Colab GPU 显存兼容矩阵**（`T4` / `L4` / `A100` / `H100` / `G4`）、智能版本/量化选择器（GGUF / FP8 / INT4 / Ollama Tag），显存超限硬拦截（需专家显式勾选 `allow_vram_overflow` 才允许强行覆盖）。
+  - **深度兼容性预检**（`fp8_compute_cap`、`t4_bf16_auto_fp16`、`host_ram_offload`、`disk_space`、`gated_auth`、`lora_base_model`）、195 GB Colab SSD 容量与远端 `ENOSPC` 预检、冷启动耗时与 CU 成本预估条，以及全局 **`HF_ENDPOINT`** 镜像加速配置。
+  - **运行时显存高水位限流**（`vram_high_watermark_pct`，默认 `92%` 自动将节点有效并发钳制为 `1`）、按模态自适应的**推理冒烟自检**（`POST /admin/api/nodes/{id}/smoke-test`，实测延迟与 VRAM 增量），以及 Worker **OOM 自愈降级**遥测 + 一键**应用安全显存上限并热重启**（`POST /admin/api/nodes/{id}/apply-safe-limits`，同一台 Colab VM 原地热重启不重开机器）。
+
+### 2. 内置与自定义模型配方（Recipe Studio）
 - **`minimax-h3`**：ComfyUI + `Comfy-Org/MiniMax-H3`（BF16 无损剪枝 / cu130 INT8 音视频联合生成 + 32kHz 原生立体声，支持文生 / 首帧图生 / 首尾帧过渡、4 步与 8 步 Turbo LoRA 及原生 20 步）。
 - **`qwen-image-2.1`**：原生 FastAPI + Diffusers（`Qwen/Qwen-Image-2.1-Turbo` 8 步与 `Qwen/Qwen-Image-2.1` 40 步），统一支持文生图、多图参考指令改图与 `n=1..4` 批量生成。
 - **`flux-2`**：FLUX.2 高画质生图配方（`flux-2` / `flux-2-dev` / `flux-2-schnell`），支持 Google Drive 权重暂存缓存与 `HF_TOKEN` 注入。
@@ -18,23 +29,23 @@
 - **`comfyui-base`**：任意 GPU 上的纯净最新版 ComfyUI + Cloudflare Tunnel 基础环境。
 - **自定义配方 & ComfyUI 工作流 JSON 自动导入器**：支持克隆/编辑任意配方脚本，或直接上传/粘贴 ComfyUI API 格式工作流 JSON，自动扫描并绑定 `prompt / negative_prompt / seed / steps / cfg / width / height / image` 参数，一键发布为标准 `/v1/*` 可调用模型。
 
-### 2. 多协议 AI 网关
-- **OpenAI 兼容接口（`/v1/*`）**：`GET /v1/models`、`POST /v1/images/generations`、`POST /v1/images/edits`、`POST /v1/videos/generations`、`GET /v1/videos/generations/{job_id}`、`POST /v1/chat/completions`（支持流式 SSE 增量进度与 vLLM 真流式透传）。
+### 3. 多协议 AI 网关
+- **OpenAI 兼容接口（`/v1/*`）**：`GET /v1/models`、`POST /v1/images/generations`、`POST /v1/images/edits`、`POST /v1/videos/generations`、`GET /v1/videos/generations/{job_id}`、`POST /v1/chat/completions`（支持流式 SSE 增量进度与 vLLM / Ollama 真流式透传）。
 - **Gemini 兼容适配器（`/v1beta/*`）**：`GET /v1beta/models`、`POST /v1beta/models/{model}:generateContent`、`POST /v1beta/models/{model}:predict`（支持 `x-goog-api-key`、`?key=` 或 `Bearer` 鉴权）。
-- **原生 Streamable HTTP MCP 服务器（`/mcp`）**：纯 FastAPI 零额外依赖实现的 JSON-RPC 2.0 MCP 服务，暴露 7 个工具（`list_models`、`list_gpu_nodes`、`get_cu_balance`、`generate_image`、`generate_video`、`get_job_status`、`stop_gpu_node`），可直接接入 Claude Desktop、Cursor 与 Antigravity。
+- **原生 Streamable HTTP MCP 服务器（`/mcp`）**：纯 FastAPI 零额外依赖实现的 JSON-RPC 2.0 MCP 服务，暴露 **10 个工具**（`list_models`、`list_gpu_nodes`、`get_cu_balance`、`generate_image`、`generate_video`、`get_job_status`、`stop_gpu_node`、`search_model_hub`、`estimate_model_vram`、`deploy_hub_model`），可直接接入 Claude Desktop、Cursor 与 Antigravity。
 
-### 3. 企业级调度、可靠性与防漏计费保护
+### 4. 企业级调度、可靠性与防漏计费保护
 - **5 种路由调度策略**：`least-busy`（最小负载优先）、`round-robin`（轮询均衡）、`weighted-priority`（严格优先级分层 + 同层加权）、`fill-first`（紧凑装箱省 CU）、`sticky-session`（带故障回退保护的会话粘性亲和）。
 - **模型别名映射与重定向**：支持精确、前缀与通配符规则（默认内置 `dall-e-3 → qwen-image-2.1-turbo`、`sora-2 → minimax-h3`）。
 - **三态熔断器与令牌治理**：`closed / open / half_open` 指数退避熔断、批量一键测活、可选 Wake-on-Demand 按需唤醒；支持每令牌滑动窗口 RPM（`429 + Retry-After`）、令牌与节点双层并发槽位锁、有效期、CIDR IP 白名单（兼容反代 `X-Forwarded-For`）、失败任务自动退配额。
 - **异步批量任务 & Webhook 告警**：受控并发任务队列、自动重试与批量提交；支持飞书 / Slack / Discord / 通用 HMAC 签名告警。
 - **算力与连接自愈**：实时计算单元（CU）与小时消耗监控、游离 `[?]` 云端实例自动发现（一键接管或立即停机）、节点级闲置自动停机看门狗、一键紧急全停（Stop All）、Colab 代理 JWT ~1h 自动续期、无损隧道刷新（仅重启 `cloudflared`，不杀模型不丢显存），以及跨平台 Ed25519 SSH-over-WS 备用隧道。
 
-### 4. Precision Studio Web 管理控制台
+### 5. Precision Studio Web 管理控制台
 - 零构建、零 CDN 依赖，内网/离线环境同样完整可用。
 - 支持 **Mineral Light（亮色）** 与 **Obsidian Precision Dark（暗色）** 双主题切换、`Ctrl/Cmd+K` 全局命令面板、4 张零 CDN SVG 实时统计图表（24h/7d 流量、延迟、CU 消耗、模型分布）。
-- **3 标签页节点工作台抽屉**：实时 SSE 部署日志流 + 远程 Bash/Python 终端 + 远程 `/content` 文件浏览器（上传/下载/删除/日志快览）。
-- **完整运维工具链**：在线双模式演练场（MiniMax-H3 音视频监视器与 32kHz 立体声频谱条 + Qwen-Image-2.1 改图前后对比滑块 & Raw API/MCP 调试器）、审计日志滑出式 Payload 检视/cURL 生成/一键重放/导出、脱敏配置备份恢复（带 `dry_run` 差异预览），以及可选 `scrypt + HttpOnly` 管理员密码锁。
+- **3 标签页节点工作台抽屉**：实时 SSE 部署日志流 + 远程 Bash/Python 终端 + 远程 `/content` 文件浏览器（上传/下载/删除/日志快览），内置一键**推理冒烟自检**与 **OOM 自愈安全上限热重启**。
+- **三模态演练场与完整运维工具链**：视频生成监视器（MiniMax-H3 + Hub Video）+ 图像生图改图前后对比滑块 + **LLM 流式对话（SSE Chat）** + Raw API/MCP 调试器；审计日志滑出式 Payload 检视/cURL 生成/一键重放/导出、脱敏配置备份恢复（含 `hub_bookmarks` 与 `hf_endpoint`，带 `dry_run` 差异预览），以及可选 `scrypt + HttpOnly` 管理员密码锁。
 
 ---
 
@@ -213,23 +224,27 @@ colab2api/
 │   ├── colab_manager.py            # 节点部署编排器、实时 SSE 日志广播与闲置自动停机看门狗
 │   ├── recipes.py                  # 内置配方（MiniMax-H3、Qwen-Image-2.1、FLUX.2、vLLM、ComfyUI）
 │   ├── recipe_studio.py            # 自定义配方增删改查、克隆与 ComfyUI 工作流 JSON 自动导入器
+│   ├── vram_estimator.py           # 三模态显存/磁盘/冷启动/CU 评估、兼容预检与安全上限缩放器
+│   ├── model_hub.py                # 四站点开源模型实时检索与 URL 解析（HF / 魔搭 / Civitai / Ollama）
+│   ├── hub_runtimes.py             # 三模态临时模型广场运行时（vLLM / Ollama / Diffusers 图像与视频）
 │   ├── router.py / rate_limiter.py # 5 种路由策略、模型映射、三态熔断器、限流槽位与任务队列
-│   ├── routes_openai.py            # /v1/* 网关、vLLM SSE 真流式透传与自定义工作流执行
-│   ├── routes_protocols.py         # Gemini /v1beta/* 适配与纯 FastAPI Streamable HTTP /mcp
-│   ├── routes_admin.py             # 管理台 API、日志检视/重放、配置导入导出与鉴权接口
-│   ├── config_io.py                # 脱敏配置导出与 dry-run 差异预览导入
+│   ├── routes_openai.py            # /v1/* 网关、vLLM SSE 真流式透传、video_http 与自定义工作流执行
+│   ├── routes_protocols.py         # Gemini /v1beta/* 适配与纯 FastAPI Streamable HTTP /mcp（10 工具）
+│   ├── routes_admin.py             # 管理台 API、模型广场接口、冒烟自检、安全上限热重启与鉴权
+│   ├── config_io.py                # 脱敏配置导出（含模型广场收藏与 HF_ENDPOINT）与 dry-run 差异预览导入
 │   ├── admin_auth.py               # scrypt + HMAC HttpOnly 会话 / X-Admin-Token 与动态 CORS
 │   └── webhooks.py                 # 飞书 / Slack / Discord / 通用 HMAC 异步告警分发器
 ├── web/
 │   ├── index.html / styles.css / app.js # 零构建亮/暗双主题 Precision Studio SPA
 │   └── js/
 │       ├── charts.js               # 零 CDN 主题自适应 SVG 监控图表
-│       ├── vm_drawer.js            # 3 标签页远程工作台（SSE 日志 / 终端 / 文件浏览器）
+│       ├── vm_drawer.js            # 3 标签页远程工作台（SSE 日志 / 终端 / 文件 + 冒烟自检 / OOM 自愈）
+│       ├── model_hub.js            # 独立四站点开源模型广场与防 OOM 显存评估部署弹窗
 │       ├── routing_views.js        # 路由与映射、批量任务队列与 Webhook 告警界面
 │       ├── recipe_studio.js        # 配方市场、ComfyUI 导入器、配置备份与管理登录页
 │       ├── command_palette.js      # Ctrl/Cmd+K 全局命令面板与统一确认弹窗
 │       └── log_inspector.js        # 审计日志 Payload 检视器、cURL 生成、重放与导出
-└── tests/                          # 4 套完整自动化回归与高并发故障转移压测套件（全程 Mock 零计费）
+└── tests/                          # 完整自动化回归、安全默认项、模型广场与高并发压测套件（全程 Mock 零计费）
 ```
 
 ---

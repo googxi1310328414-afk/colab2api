@@ -1639,6 +1639,244 @@ async def probe_node_health(node_id: str):
     }
 
 
+@admin_router.post("/nodes/{node_id}/smoke-test")
+async def smoke_test_node(node_id: str):
+    """Run a fast modality-aware real inference self-test and report latency, VRAM delta & OOM telemetry."""
+    from colab2api.comfy_client import (
+        call_qwen_generate,
+        fetch_node_health,
+        make_httpx_client,
+        resolve_node_http_proxy,
+    )
+    from colab2api.routes_openai import _resolve_upstream_openai_model
+
+    db = get_db()
+    node = db.get_node(node_id)
+    if not node:
+        raise HTTPException(status_code=404, detail=f"Node '{node_id}' not found")
+    if not node.public_url:
+        raise HTTPException(
+            status_code=400,
+            detail="节点尚未上线或缺少公网隧道地址 (public_url)，无法执行推理冒烟自检",
+        )
+
+    extra = dict(node.extra_config or {})
+    auth_token = extra.get("auth_token")
+    proxy = resolve_node_http_proxy(node, db)
+    btype = (node.backend_type or "comfyui").strip().lower()
+    modality = str(extra.get("hub_modality") or "").strip().lower()
+    if modality not in ("text", "image", "video"):
+        if btype == "openai_http":
+            modality = "text"
+        elif btype == "qwen_http":
+            modality = "image"
+        else:
+            modality = "video"
+
+    target_model = str(
+        extra.get("served_model_name")
+        or (node.models[0] if node.models else "")
+        or node.recipe_id
+        or "default"
+    ).strip()
+
+    health_before = await fetch_node_health(
+        node.public_url,
+        backend_type=node.backend_type,
+        recipe_id=node.recipe_id,
+        auth_token=auth_token,
+        proxy_override=proxy,
+        extra_config=extra,
+        timeout=15.0,
+    )
+    vram_before_gb = round(
+        float(health_before.get("vram_used_gb") or node.vram_used_gb or 0.0),
+        3,
+    )
+
+    ok = False
+    detail = ""
+    sample_output: Any = None
+    t0 = time.perf_counter()
+
+    try:
+        if btype == "openai_http":
+            upstream_model = _resolve_upstream_openai_model(get_router(), target_model, node)
+            url = node.public_url.rstrip("/")
+            async with make_httpx_client(
+                url,
+                timeout=90.0,
+                auth_token=auth_token,
+                proxy_override=proxy,
+                extra_config=extra,
+            ) as client:
+                resp = await client.post(
+                    f"{url}/v1/chat/completions",
+                    json={
+                        "model": upstream_model,
+                        "messages": [{"role": "user", "content": "Reply OK"}],
+                        "max_tokens": 16,
+                        "temperature": 0.0,
+                        "stream": False,
+                    },
+                )
+            if resp.status_code != 200:
+                raise RuntimeError(f"Upstream /v1/chat/completions HTTP {resp.status_code}: {resp.text[:240]}")
+            data = resp.json()
+            choices = data.get("choices") or []
+            reply_text = ""
+            finish_reason = None
+            if choices and isinstance(choices[0], dict):
+                msg_obj = choices[0].get("message") or {}
+                reply_text = str(
+                    msg_obj.get("content")
+                    or msg_obj.get("reasoning_content")
+                    or choices[0].get("text")
+                    or ""
+                ).strip()
+                finish_reason = choices[0].get("finish_reason")
+            sample_output = {
+                "text": reply_text[:240],
+                "finish_reason": finish_reason,
+                "usage": data.get("usage"),
+            }
+            detail = f"LLM 推理自检通过 · 回复: {(reply_text[:80] or 'OK')}"
+            ok = True
+        elif btype == "qwen_http":
+            ml_low = target_model.lower()
+            smoke_cfg = 0.0 if any(t in ml_low for t in ("sdxl-turbo", "sd-turbo", "schnell")) else None
+            imgs = await call_qwen_generate(
+                node.public_url,
+                prompt="A minimal white cube on a clean gray studio desk",
+                model=target_model,
+                width=512,
+                height=512,
+                steps=4,
+                seed=42,
+                n=1,
+                cfg_scale=smoke_cfg,
+                auth_token=auth_token,
+                proxy_override=proxy,
+                extra_config=extra,
+                timeout=180.0,
+            )
+            if not imgs or len(imgs[0]) < 32:
+                raise RuntimeError("Worker returned empty image output during smoke test")
+            kb = round(len(imgs[0]) / 1024.0, 1)
+            sample_output = {
+                "bytes": len(imgs[0]),
+                "width": 512,
+                "height": 512,
+                "steps": 4,
+                "format": "png",
+                "image_count": len(imgs),
+            }
+            detail = f"图像推理自检通过 · 512x512 4步 PNG ({kb} KB)"
+            ok = True
+        else:
+            # video_http / comfyui: fast health + system_stats + queue readiness probe
+            probe = await fetch_node_health(
+                node.public_url,
+                backend_type=node.backend_type,
+                recipe_id=node.recipe_id,
+                auth_token=auth_token,
+                proxy_override=proxy,
+                extra_config=extra,
+                timeout=20.0,
+            )
+            if not probe.get("online"):
+                raise RuntimeError(probe.get("error") or "Worker health/queue probe failed")
+            sample_output = {
+                "status": "ready",
+                "gpu_name": probe.get("gpu_name"),
+                "queue_running": int(probe.get("queue_running") or 0),
+                "queue_pending": int(probe.get("queue_pending") or 0),
+                "comfyui_version": probe.get("comfyui_version"),
+            }
+            detail = (
+                f"视频/工作流节点就绪自检通过 · 队列 "
+                f"{sample_output['queue_running']} 运行 / {sample_output['queue_pending']} 排队"
+            )
+            ok = True
+    except Exception as exc:
+        ok = False
+        detail = f"冒烟自检失败: {exc}"
+
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+    health_after: Optional[Dict[str, Any]] = None
+    try:
+        health_after = await get_router().check_node_health(node_id)
+    except Exception:
+        health_after = None
+
+    effective_after = health_after if isinstance(health_after, dict) else health_before
+    vram_after_gb = round(
+        float(effective_after.get("vram_used_gb") or vram_before_gb),
+        3,
+    )
+    vram_delta_gb = round(vram_after_gb - vram_before_gb, 3)
+
+    refreshed = db.get_node(node_id) or node
+    serialized = _serialize_node(refreshed)
+    return {
+        "ok": ok,
+        "node_id": node_id,
+        "node_name": refreshed.name,
+        "backend_type": refreshed.backend_type,
+        "modality": modality,
+        "model": target_model,
+        "latency_ms": latency_ms,
+        "vram_before_gb": vram_before_gb,
+        "vram_after_gb": vram_after_gb,
+        "vram_delta_gb": vram_delta_gb,
+        "degraded_mode": bool(
+            effective_after.get("degraded_mode")
+            if effective_after.get("has_oom_telemetry")
+            else serialized.get("degraded_mode", False)
+        ),
+        "oom_count": int(
+            effective_after.get("oom_count")
+            if effective_after.get("has_oom_telemetry")
+            else serialized.get("oom_count", 0)
+        ),
+        "offload_mode": effective_after.get("offload_mode") or serialized.get("offload_mode"),
+        "active_limits": (
+            effective_after.get("active_limits")
+            if effective_after.get("has_oom_telemetry") and effective_after.get("active_limits")
+            else serialized.get("active_limits") or {}
+        ),
+        "detail": detail,
+        "sample_output": sample_output,
+        "node": serialized,
+    }
+
+
+@admin_router.post("/nodes/{node_id}/apply-safe-limits")
+async def apply_node_safe_limits(node_id: str):
+    """Apply tighter anti-OOM VRAM limits, hot-restart ONLY the remote worker on the same VM, and reset breaker."""
+    from colab2api.colab_manager import get_colab_manager
+
+    if not get_db().get_node(node_id):
+        raise HTTPException(status_code=404, detail=f"Node '{node_id}' not found")
+    try:
+        res = await _maybe_await(get_colab_manager().apply_safe_limits(node_id))
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"应用安全显存上限并热重启失败: {exc}")
+
+    refreshed = res.get("node") if isinstance(res, dict) and hasattr(res.get("node"), "model_dump") else get_db().get_node(node_id)
+    return {
+        "ok": True,
+        "node": _serialize_node(refreshed) if refreshed else None,
+        "vram_limits": res.get("vram_limits") if isinstance(res, dict) else {},
+        "changes": res.get("changes") if isinstance(res, dict) else [],
+        "restarted_remote": bool(res.get("restarted_remote")) if isinstance(res, dict) else False,
+        "public_url": refreshed.public_url if refreshed else None,
+    }
+
+
 @admin_router.post("/nodes/{node_id}/reset-circuit")
 async def reset_node_circuit(node_id: str):
     """Manually close a node's circuit breaker and clear cooldown/failure counters."""
@@ -2895,6 +3133,14 @@ async def update_settings(payload: SettingsUpdate):
                 detail="vram_high_watermark_pct must be between 50.0 and 99.9",
             )
         payload = payload.model_copy(update={"vram_high_watermark_pct": round(wm, 1)})
+    if payload.hf_endpoint is not None:
+        ep = str(payload.hf_endpoint or "").strip().rstrip("/")
+        if ep:
+            if any(ch.isspace() for ch in ep):
+                raise HTTPException(status_code=400, detail="hf_endpoint 不能包含空白字符")
+            if not ep.startswith(("http://", "https://")):
+                ep = "https://" + ep
+        payload = payload.model_copy(update={"hf_endpoint": ep})
     updated = get_db().update_settings(payload).model_dump()
     updated["detected_system_proxy"] = get_configured_proxy() or get_system_proxy()
     return updated

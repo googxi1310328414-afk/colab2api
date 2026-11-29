@@ -174,6 +174,7 @@ const state = {
   settings: null,
   nodeFilter: "all",
   selectedNodeIds: new Set(),
+  nodeSmokeResults: new Map(),
 
   // Analytics charts
   analyticsRange: "24h",
@@ -653,6 +654,11 @@ async function loadNodes() {
     renderNodes();
     renderTopTelemetry();
     updatePlaygroundNodeBanner();
+    const activeWb = workbenchDrawer?.getActiveNodeId?.();
+    if (activeWb) {
+      const cur = state.nodes.find((n) => n.id === activeWb);
+      if (cur) workbenchDrawer.refreshNodeMeta(cur);
+    }
   } catch (err) {
     toast(`加载节点列表失败：${err.message}`, "err");
   }
@@ -898,6 +904,7 @@ function renderDashboard() {
     listToShow.map((n) => [
       n.id, n.name, n.status, n.vram_used_gb, n.vram_total_gb,
       n.vram_utilization_pct, n.vram_watermark_alert,
+      n.oom_count, n.degraded_mode, n.offload_mode,
       n.queue_running, n.queue_pending, n.auto_idle_minutes,
     ])
   );
@@ -976,6 +983,132 @@ function vramWatermarkPillHtml(node) {
   return `<span class="status-pill ${cls}" title="${escapeHtml(tip)}">显存高水位 (自动限并发=1)</span>`;
 }
 
+function getNodeOomTelemetry(node) {
+  const rt = node?.extra_config?._runtime_telemetry || {};
+  const oomCount = Number(node?.oom_count ?? rt.oom_count ?? 0) || 0;
+  const degraded = Boolean(node?.degraded_mode ?? rt.degraded_mode);
+  const offloadMode = String(
+    node?.offload_mode || rt.offload_mode || node?.extra_config?.vram_limits?.offload_mode || ""
+  );
+  const activeLimits = node?.active_limits || rt.active_limits || node?.extra_config?.vram_limits || null;
+  const lastOomAt = node?.last_oom_at || rt.last_oom_at || null;
+  return {
+    oomCount,
+    degraded,
+    offloadMode,
+    activeLimits,
+    lastOomAt,
+    isOomDegraded: degraded || oomCount > 0,
+  };
+}
+
+function formatVramLimitsBrief(limits, { skipOffload = false } = {}) {
+  if (!limits || typeof limits !== "object") return "";
+  const bits = [];
+  if (!skipOffload && limits.offload_mode) bits.push(`offload=${limits.offload_mode}`);
+  if (limits.max_model_len) bits.push(`ctx=${limits.max_model_len}`);
+  else if (limits.num_ctx) bits.push(`num_ctx=${limits.num_ctx}`);
+  if (limits.max_width && limits.max_height) {
+    bits.push(`res=${limits.max_width}×${limits.max_height}`);
+  } else if (limits.max_resolution) {
+    bits.push(`res=${limits.max_resolution}`);
+  }
+  if (limits.max_frames) bits.push(`frames=${limits.max_frames}`);
+  if (limits.gpu_memory_utilization !== undefined && limits.gpu_memory_utilization !== null) {
+    bits.push(`gpu_util=${limits.gpu_memory_utilization}`);
+  }
+  if (limits.num_parallel !== undefined && limits.num_parallel !== null) {
+    bits.push(`parallel=${limits.num_parallel}`);
+  }
+  if (limits.dtype) bits.push(`dtype=${limits.dtype}`);
+  return bits.join(" · ");
+}
+
+function oomDegradedPillHtml(node) {
+  const { oomCount, offloadMode, activeLimits, isOomDegraded } = getNodeOomTelemetry(node);
+  if (!isOomDegraded) return "";
+  const cls = oomCount > 0 ? "pill-error" : "pill-busy";
+  const label = oomCount > 0 ? `OOM 自愈降级 (${oomCount}次)` : "OOM 自愈降级";
+  const limText = formatVramLimitsBrief(activeLimits, { skipOffload: Boolean(offloadMode) });
+  const tip = [
+    "Worker 检测到 CUDA OOM 并触发自愈降级",
+    offloadMode ? `Offload: ${offloadMode}` : "",
+    limText ? `当前上限: ${limText}` : "",
+    "可点击「应用安全显存上限并热重启」固化更安全参数",
+  ].filter(Boolean).join(" · ");
+  return `<span class="status-pill ${cls}" title="${escapeHtml(tip)}">${escapeHtml(label)}</span>`;
+}
+
+function formatSmokeDetail(res) {
+  const ok = Boolean(res?.ok);
+  const parts = [];
+  if (typeof res?.detail === "string" && res.detail.trim()) {
+    parts.push(res.detail.trim());
+  }
+  const sample = res?.sample_output;
+  if (typeof sample === "string" && sample.trim()) {
+    if (!parts.some((p) => p.includes(sample.trim()))) parts.push(sample.trim());
+  } else if (sample && typeof sample === "object") {
+    if (typeof sample.text === "string" && sample.text.trim()) {
+      const txt = sample.text.trim().replace(/\s+/g, " ").slice(0, 80);
+      if (!parts.some((p) => p.includes(txt))) parts.push(`输出: "${txt}"`);
+    } else if (sample.width && sample.height) {
+      const kb = sample.bytes ? ` · ${(Number(sample.bytes) / 1024).toFixed(1)} KB` : "";
+      const dims = `${sample.width}×${sample.height}${kb}`;
+      if (!parts.some((p) => p.includes(`${sample.width}x${sample.height}`) || p.includes(`${sample.width}×${sample.height}`))) {
+        parts.push(dims);
+      }
+    } else if (sample.gpu_name || sample.status) {
+      const bits = [
+        sample.status ? `status=${sample.status}` : "",
+        sample.gpu_name ? String(sample.gpu_name) : "",
+        sample.queue_running != null ? `队列 ${sample.queue_running}/${sample.queue_pending ?? 0}` : "",
+      ].filter(Boolean);
+      if (bits.length && !parts.length) parts.push(bits.join(" · "));
+    }
+  }
+  return parts.join(" · ") || (ok ? "推理链路正常" : "推理冒烟自检失败");
+}
+
+function renderNodeSmokeBannerHtml(nodeId) {
+  const res = state.nodeSmokeResults.get(nodeId);
+  if (!res) return "";
+  const ok = Boolean(res.ok);
+  const lat =
+    res.latency_ms !== undefined && res.latency_ms !== null && !Number.isNaN(Number(res.latency_ms))
+      ? `${Math.round(Number(res.latency_ms))} ms`
+      : "-- ms";
+  const hasBefore = res.vram_before_gb !== undefined && res.vram_before_gb !== null;
+  const hasAfter = res.vram_after_gb !== undefined && res.vram_after_gb !== null;
+  let vramPart = "";
+  if (hasBefore && hasAfter) {
+    const delta =
+      res.vram_delta_gb !== undefined && res.vram_delta_gb !== null
+        ? Number(res.vram_delta_gb)
+        : Number(res.vram_after_gb) - Number(res.vram_before_gb);
+    const sign = delta >= 0 ? "+" : "";
+    vramPart = `VRAM ${fmtNum(res.vram_before_gb, 2)} → ${fmtNum(res.vram_after_gb, 2)} GB (${sign}${fmtNum(delta, 2)} GB)`;
+  } else if (res.vram_delta_gb !== undefined && res.vram_delta_gb !== null) {
+    const d = Number(res.vram_delta_gb);
+    vramPart = `VRAM Δ ${d >= 0 ? "+" : ""}${fmtNum(d, 2)} GB`;
+  }
+  const modelTag = res.model || res.modality || "";
+  const detail = formatSmokeDetail(res);
+  return `
+    <div class="node-smoke-banner ${ok ? "is-pass" : "is-fail"}">
+      <div class="node-smoke-head">
+        <div class="node-smoke-verdict mono">
+          <span class="status-pill ${ok ? "pill-online" : "pill-error"}">${ok ? "PASS" : "FAIL"}</span>
+          <span>${escapeHtml(lat)}</span>
+          ${vramPart ? `<span>· ${escapeHtml(vramPart)}</span>` : ""}
+          ${modelTag ? `<span class="node-smoke-model">${escapeHtml(modelTag)}</span>` : ""}
+        </div>
+        <button type="button" class="btn-icon-xs" data-action="dismiss-smoke" data-id="${escapeHtml(nodeId)}" aria-label="收起自检结果">×</button>
+      </div>
+      ${detail ? `<div class="node-smoke-detail mono">${escapeHtml(detail.slice(0, 220))}</div>` : ""}
+    </div>`;
+}
+
 function renderDashNodeItem(n) {
   const vramPct =
     typeof n.vram_utilization_pct === "number"
@@ -1000,6 +1133,7 @@ function renderDashNodeItem(n) {
             <span class="node-name">${escapeHtml(n.name)}</span>
             ${statusPillHtml(n.status)}
             ${vramWatermarkPillHtml(n)}
+            ${oomDegradedPillHtml(n)}
             <span class="source-tag">${n.source === "manual" ? "外部渠道" : "Colab"}</span>
           </div>
           <div class="node-meta-line mono">
@@ -1071,14 +1205,19 @@ function renderNodes(force = false) {
   const nodesSig = JSON.stringify({
     f: state.nodeFilter,
     sel: [...state.selectedNodeIds].sort(),
-    rows: list.map((n) => [
-      n.id, n.name, n.status, n.circuit_state, n.stage, n.public_url,
-      n.vram_used_gb, n.vram_total_gb, n.vram_utilization_pct, n.vram_watermark_alert,
-      n.vram_throttled, n.effective_max_concurrency,
-      n.queue_running, n.queue_pending,
-      n.error_message, n.pending_drive_auth_url, n.priority, n.weight,
-      n.max_concurrency, n.group_id, n.wake_on_demand, n.auto_idle_minutes,
-    ]),
+    rows: list.map((n) => {
+      const smoke = state.nodeSmokeResults.get(n.id);
+      return [
+        n.id, n.name, n.status, n.circuit_state, n.stage, n.public_url,
+        n.vram_used_gb, n.vram_total_gb, n.vram_utilization_pct, n.vram_watermark_alert,
+        n.vram_throttled, n.effective_max_concurrency,
+        n.oom_count, n.degraded_mode, n.offload_mode,
+        n.queue_running, n.queue_pending,
+        n.error_message, n.pending_drive_auth_url, n.priority, n.weight,
+        n.max_concurrency, n.group_id, n.wake_on_demand, n.auto_idle_minutes,
+        smoke ? [smoke.ok, smoke.latency_ms, smoke.vram_after_gb, smoke.detail] : null,
+      ];
+    }),
   });
   if (!force && nodesSig === state.lastNodesSig && container.children.length > 0) {
     return;
@@ -1150,6 +1289,11 @@ function renderNodes(force = false) {
       ...tagsList.map((t) => `<span class="tag-chip">#${escapeHtml(t)}</span>`),
     ].filter(Boolean).join("");
     const hasActiveColab = n.source === "colab" && (Boolean(n.colab_endpoint) || isOnline || isDeploying);
+    const oomInfo = getNodeOomTelemetry(n);
+    const canApplySafeLimits = hasActiveColab || (n.source === "colab" && oomInfo.isOomDegraded);
+    const safeLimitsBrief = formatVramLimitsBrief(oomInfo.activeLimits, { skipOffload: Boolean(oomInfo.offloadMode) });
+    const canSmokeTest = isOnline || Boolean(n.public_url);
+    const smokeBannerHtml = renderNodeSmokeBannerHtml(n.id);
 
     return `
       <article class="node-card ${cardStateCls}">
@@ -1161,6 +1305,7 @@ function renderNodes(force = false) {
               ${statusPillHtml(n.status)}
               ${circuitPillHtml(n)}
               ${vramWatermarkPillHtml(n)}
+              ${oomDegradedPillHtml(n)}
               <span class="source-tag">${n.source === "manual" ? "外部渠道" : "Colab 托管"}</span>
             </div>
             <div class="node-meta-line mono">
@@ -1179,6 +1324,13 @@ function renderNodes(force = false) {
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
               <a class="btn btn-xs btn-secondary" href="${escapeHtml(n.pending_drive_auth_url)}" target="_blank" rel="noopener">打开授权页</a>
               <button type="button" class="btn btn-xs btn-primary" data-action="drive-consent" data-id="${escapeHtml(n.id)}">我已授权，继续</button>
+            </div>
+          </div>` : ""}
+        ${oomInfo.isOomDegraded ? `
+          <div class="node-oom-banner">
+            <div class="node-oom-copy">
+              <strong>Worker 已触发 OOM 自愈降级${oomInfo.oomCount > 0 ? `（累计 ${oomInfo.oomCount} 次）` : ""}</strong>
+              <span class="mono">${escapeHtml([oomInfo.offloadMode ? `Offload: ${oomInfo.offloadMode}` : "", safeLimitsBrief].filter(Boolean).join(" · ") || "建议收紧安全显存上限并热重启以稳定推理")}</span>
             </div>
           </div>` : ""}
         ${n.error_message && isError ? `<div class="inline-error">${escapeHtml(n.error_message)}</div>` : ""}
@@ -1205,6 +1357,8 @@ function renderNodes(force = false) {
           </div>
         </div>
 
+        ${smokeBannerHtml}
+
         <div class="node-card-actions">
           <div class="node-actions-group">
             ${n.source === "colab" && ["stopped", "idle", "error", "offline"].includes(n.status)
@@ -1216,6 +1370,12 @@ function renderNodes(force = false) {
             <button type="button" class="btn btn-xs btn-ghost" data-action="edit-node" data-id="${escapeHtml(n.id)}">编辑</button>
             ${needsCircuitReset
               ? `<button type="button" class="btn btn-xs btn-primary" data-action="reset-circuit" data-id="${escapeHtml(n.id)}">重置熔断</button>`
+              : ""}
+            ${canSmokeTest
+              ? `<button type="button" class="btn btn-xs btn-secondary" data-action="smoke-test" data-id="${escapeHtml(n.id)}">推理冒烟自检</button>`
+              : ""}
+            ${canApplySafeLimits
+              ? `<button type="button" class="btn btn-xs ${oomInfo.isOomDegraded || isHighWatermark ? "btn-primary" : "btn-ghost"}" data-action="apply-safe-limits" data-id="${escapeHtml(n.id)}">应用安全显存上限并热重启</button>`
               : ""}
             ${n.public_url
               ? `<button type="button" class="btn btn-xs btn-ghost" data-action="probe" data-id="${escapeHtml(n.id)}">检测连通</button>`
@@ -1366,6 +1526,75 @@ function bindNodeCardActions(root) {
           toast(`启动部署失败：${err.message}`, "err");
         } finally {
           btn.disabled = false;
+        }
+        return;
+      }
+      if (action === "dismiss-smoke") {
+        state.nodeSmokeResults.delete(id);
+        workbenchDrawer?.syncSmokeResult?.(id, null);
+        renderNodes(true);
+        return;
+      }
+      if (action === "smoke-test") {
+        const origLabel = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = "自检中…";
+        try {
+          const res = await apiFetch(`/admin/api/nodes/${encodeURIComponent(id)}/smoke-test`, { method: "POST" });
+          state.nodeSmokeResults.set(id, res);
+          workbenchDrawer?.syncSmokeResult?.(id, res);
+          const lat = res?.latency_ms != null ? `${Math.round(Number(res.latency_ms))}ms` : "";
+          const delta =
+            res?.vram_delta_gb != null
+              ? ` · VRAM ${Number(res.vram_delta_gb) >= 0 ? "+" : ""}${fmtNum(res.vram_delta_gb, 2)} GB`
+              : "";
+          toast(
+            res?.ok
+              ? `推理冒烟自检通过${lat ? ` (${lat}${delta})` : ""}`
+              : `推理冒烟自检失败：${res?.detail || "上游推理异常"}`,
+            res?.ok ? "ok" : "warn"
+          );
+          await Promise.all([loadNodes(), loadDashboard()]);
+          renderNodes(true);
+        } catch (err) {
+          const failRes = { ok: false, node_id: id, detail: err.message || String(err) };
+          state.nodeSmokeResults.set(id, failRes);
+          workbenchDrawer?.syncSmokeResult?.(id, failRes);
+          renderNodes(true);
+          toast(`推理冒烟自检失败：${err.message}`, "err");
+        } finally {
+          btn.disabled = false;
+          btn.textContent = origLabel;
+        }
+        return;
+      }
+      if (action === "apply-safe-limits") {
+        const targetNode = state.nodes.find((x) => x.id === id);
+        const ok = await window.confirmActionModal({
+          title: "应用安全显存上限并热重启 Worker",
+          message: `确认为节点「${targetNode?.name || id}」自动收紧显存安全上限（升级 CPU Offload / 收紧上下文或分辨率帧数），并在同一台 Colab VM 上热重启推理服务与隧道（不重开 VM、不删除权重）？`,
+          confirmText: "应用并热重启",
+          danger: false,
+        });
+        if (!ok) return;
+        const origLabel = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = "热重启中…";
+        try {
+          const res = await apiFetch(`/admin/api/nodes/${encodeURIComponent(id)}/apply-safe-limits`, { method: "POST" });
+          const changesList = Array.isArray(res?.changes) ? res.changes.filter(Boolean) : [];
+          const brief = changesList.length
+            ? changesList.slice(0, 3).join("；")
+            : formatVramLimitsBrief(res?.vram_limits || res?.applied_limits);
+          const actionMsg = res?.restarted_remote === false ? "已保存安全显存上限（下次启动生效）" : "已应用安全显存上限并热重启 Worker";
+          toast(brief ? `${actionMsg}：${brief}` : actionMsg, "ok");
+          await Promise.all([loadNodes(), loadDashboard()]);
+          openLogDrawer(id, "logs");
+        } catch (err) {
+          toast(`应用安全显存上限失败：${err.message}`, "err");
+        } finally {
+          btn.disabled = false;
+          btn.textContent = origLabel;
         }
         return;
       }
@@ -3361,6 +3590,9 @@ function renderSettings() {
   if ($("settingVramWatermark")) {
     $("settingVramWatermark").value = String(Math.round(Number(s.vram_high_watermark_pct ?? 92)));
   }
+  if ($("settingHfEndpoint")) {
+    $("settingHfEndpoint").value = s.hf_endpoint || "";
+  }
   if ($("settingProxyUrl")) $("settingProxyUrl").value = s.proxy_url || "";
   if ($("settingPublicBaseUrl")) $("settingPublicBaseUrl").value = s.default_public_base_url || "";
   const proxyVal = s.proxy_url || s.detected_system_proxy || state.dashboard?.proxy_detected;
@@ -4523,12 +4755,14 @@ function wireEvents() {
     try {
       const proxyInput = ($("settingProxyUrl")?.value || "").trim();
       const publicBaseInput = ($("settingPublicBaseUrl")?.value || "").trim().replace(/\/+$/, "");
+      const hfEndpointInput = ($("settingHfEndpoint")?.value || "").trim().replace(/\/+$/, "");
       const watermarkVal = parseFloat($("settingVramWatermark")?.value || "92");
       const payload = {
         default_auto_idle_minutes: parseInt($("settingAutoIdle").value, 10) || 0,
         require_api_key: $("settingRequireKey").checked,
         health_check_interval_sec: Math.max(5, parseInt($("settingHealthInterval").value || "15", 10)),
         vram_high_watermark_pct: Number.isFinite(watermarkVal) ? Math.min(99, Math.max(50, watermarkVal)) : 92,
+        hf_endpoint: hfEndpointInput,
         proxy_url: proxyInput || null,
         default_public_base_url: publicBaseInput || getOriginUrl(),
       };
@@ -4599,8 +4833,16 @@ async function boot() {
     copyText,
     escapeHtml,
     fmtTime,
+    fmtNum,
     statusLabels: STATUS_LABELS,
     getNodeById: (id) => state.nodes.find((n) => n.id === id),
+    getSmokeResult: (id) => state.nodeSmokeResults.get(id) || null,
+    setSmokeResult: (id, res) => {
+      if (!id) return;
+      if (res) state.nodeSmokeResults.set(id, res);
+      else state.nodeSmokeResults.delete(id);
+      renderNodes(true);
+    },
     onNodeChanged: async () => {
       await Promise.all([loadNodes(), loadDashboard()]);
     },

@@ -352,6 +352,18 @@ def compute_node_telemetry_extras(
     data["vram_watermark_alert"] = wm_info["vram_watermark_alert"]
     data["vram_throttled"] = wm_info["vram_throttled"]
     data["effective_max_concurrency"] = wm_info["effective_max_concurrency"]
+    extra_dict = node.extra_config if isinstance(node.extra_config, dict) else {}
+    rt_tel = extra_dict.get("_runtime_telemetry") if isinstance(extra_dict.get("_runtime_telemetry"), dict) else {}
+    data["oom_count"] = max(0, int(rt_tel.get("oom_count") or 0))
+    data["last_oom_at"] = rt_tel.get("last_oom_at")
+    data["degraded_mode"] = bool(rt_tel.get("degraded_mode", False))
+    data["offload_mode"] = rt_tel.get("offload_mode") or extra_dict.get("offload_mode")
+    raw_active_limits = rt_tel.get("active_limits")
+    data["active_limits"] = (
+        dict(raw_active_limits)
+        if isinstance(raw_active_limits, dict) and raw_active_limits
+        else (dict(extra_dict["vram_limits"]) if isinstance(extra_dict.get("vram_limits"), dict) else {})
+    )
     in_flight = get_rate_limiter().get_node_in_flight(node.id)
     data["in_flight"] = in_flight
     data["queue_total"] = int(node.queue_running or 0) + int(node.queue_pending or 0) + in_flight
@@ -2778,18 +2790,30 @@ class GatewayRouter:
             return health
 
         if health["online"]:
+            h_updates: Dict[str, Any] = {
+                "gpu_name": health.get("gpu_name") or latest.gpu_name,
+                "vram_total_gb": health.get("vram_total_gb") or latest.vram_total_gb,
+                "vram_used_gb": health.get("vram_used_gb") or 0.0,
+                "ram_total_gb": health.get("ram_total_gb") or latest.ram_total_gb,
+                "ram_used_gb": health.get("ram_used_gb") or 0.0,
+                "queue_running": int(health.get("queue_running") or 0),
+                "queue_pending": int(health.get("queue_pending") or 0),
+            }
+            if health.get("has_oom_telemetry"):
+                merged_extra = dict(latest.extra_config or {})
+                merged_extra["_runtime_telemetry"] = {
+                    "oom_count": max(0, int(health.get("oom_count") or 0)),
+                    "last_oom_at": health.get("last_oom_at"),
+                    "degraded_mode": bool(health.get("degraded_mode", False)),
+                    "offload_mode": health.get("offload_mode"),
+                    "active_limits": dict(health.get("active_limits") or {}),
+                    "updated_at": utc_now_iso(),
+                }
+                h_updates["extra_config"] = merged_extra
             self.record_node_success(
                 node.id,
                 from_health_check=True,
-                health_updates={
-                    "gpu_name": health.get("gpu_name") or latest.gpu_name,
-                    "vram_total_gb": health.get("vram_total_gb") or latest.vram_total_gb,
-                    "vram_used_gb": health.get("vram_used_gb") or 0.0,
-                    "ram_total_gb": health.get("ram_total_gb") or latest.ram_total_gb,
-                    "ram_used_gb": health.get("ram_used_gb") or 0.0,
-                    "queue_running": int(health.get("queue_running") or 0),
-                    "queue_pending": int(health.get("queue_pending") or 0),
-                },
+                health_updates=h_updates,
             )
         else:
             self.record_node_failure(

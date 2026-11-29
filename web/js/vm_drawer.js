@@ -59,16 +59,22 @@ export function createWorkbenchDrawer(deps) {
     copyText,
     escapeHtml,
     fmtTime,
+    fmtNum,
     statusLabels,
     getNodeById,
+    getSmokeResult,
+    setSmokeResult,
     onNodeChanged,
   } = deps;
 
   const $ = (id) => document.getElementById(id);
+  const fmtN = fmtNum || ((v, d = 2) => (v == null || Number.isNaN(Number(v)) ? "--" : Number(v).toFixed(d)));
 
   const wb = {
     nodeId: null,
     activeTab: "logs",
+    runningSmoke: false,
+    runningSafeLimits: false,
 
     // Tab 1: Live SSE logs
     eventSource: null,
@@ -119,6 +125,93 @@ export function createWorkbenchDrawer(deps) {
     pill.className = `status-pill ${cls}`;
   }
 
+  function formatLimitsBrief(limits, { skipOffload = false } = {}) {
+    if (!limits || typeof limits !== "object") return "";
+    const bits = [];
+    if (!skipOffload && limits.offload_mode) bits.push(`offload=${limits.offload_mode}`);
+    if (limits.max_model_len) bits.push(`ctx=${limits.max_model_len}`);
+    else if (limits.num_ctx) bits.push(`num_ctx=${limits.num_ctx}`);
+    if (limits.max_width && limits.max_height) {
+      bits.push(`res=${limits.max_width}×${limits.max_height}`);
+    } else if (limits.max_resolution) {
+      bits.push(`res=${limits.max_resolution}`);
+    }
+    if (limits.max_frames) bits.push(`frames=${limits.max_frames}`);
+    if (limits.gpu_memory_utilization !== undefined && limits.gpu_memory_utilization !== null) {
+      bits.push(`gpu_util=${limits.gpu_memory_utilization}`);
+    }
+    if (limits.num_parallel !== undefined && limits.num_parallel !== null) {
+      bits.push(`parallel=${limits.num_parallel}`);
+    }
+    if (limits.dtype) bits.push(`dtype=${limits.dtype}`);
+    return bits.join(" · ");
+  }
+
+  function formatSmokeDetail(res) {
+    const ok = Boolean(res?.ok);
+    const parts = [];
+    if (typeof res?.detail === "string" && res.detail.trim()) {
+      parts.push(res.detail.trim());
+    }
+    const sample = res?.sample_output;
+    if (typeof sample === "string" && sample.trim()) {
+      if (!parts.some((p) => p.includes(sample.trim()))) parts.push(sample.trim());
+    } else if (sample && typeof sample === "object") {
+      if (typeof sample.text === "string" && sample.text.trim()) {
+        const txt = sample.text.trim().replace(/\s+/g, " ").slice(0, 80);
+        if (!parts.some((p) => p.includes(txt))) parts.push(`输出: "${txt}"`);
+      } else if (sample.width && sample.height) {
+        const kb = sample.bytes ? ` · ${(Number(sample.bytes) / 1024).toFixed(1)} KB` : "";
+        const dims = `${sample.width}×${sample.height}${kb}`;
+        if (!parts.some((p) => p.includes(`${sample.width}x${sample.height}`) || p.includes(`${sample.width}×${sample.height}`))) {
+          parts.push(dims);
+        }
+      } else if (sample.gpu_name || sample.status) {
+        const bits = [
+          sample.status ? `status=${sample.status}` : "",
+          sample.gpu_name ? String(sample.gpu_name) : "",
+          sample.queue_running != null ? `队列 ${sample.queue_running}/${sample.queue_pending ?? 0}` : "",
+        ].filter(Boolean);
+        if (bits.length && !parts.length) parts.push(bits.join(" · "));
+      }
+    }
+    return parts.join(" · ") || (ok ? "推理链路正常" : "推理冒烟自检失败");
+  }
+
+  function renderSmokeResultBar(res) {
+    const bar = $("drawerSmokeResultBar");
+    if (!bar) return;
+    if (!res) {
+      bar.classList.add("hidden");
+      bar.classList.remove("is-pass", "is-fail");
+      return;
+    }
+    const ok = Boolean(res.ok);
+    const lat =
+      res.latency_ms !== undefined && res.latency_ms !== null && !Number.isNaN(Number(res.latency_ms))
+        ? `${Math.round(Number(res.latency_ms))} ms`
+        : "-- ms";
+    let vramPart = "";
+    if (res.vram_before_gb != null && res.vram_after_gb != null) {
+      const delta =
+        res.vram_delta_gb != null
+          ? Number(res.vram_delta_gb)
+          : Number(res.vram_after_gb) - Number(res.vram_before_gb);
+      vramPart = `VRAM ${fmtN(res.vram_before_gb, 2)} → ${fmtN(res.vram_after_gb, 2)} GB (${delta >= 0 ? "+" : ""}${fmtN(delta, 2)} GB)`;
+    } else if (res.vram_delta_gb != null) {
+      const d = Number(res.vram_delta_gb);
+      vramPart = `VRAM Δ ${d >= 0 ? "+" : ""}${fmtN(d, 2)} GB`;
+    }
+    const modelTag = res.model || res.modality || "";
+    const headParts = [ok ? "PASS" : "FAIL", lat, vramPart, modelTag].filter(Boolean);
+    const detail = formatSmokeDetail(res);
+
+    bar.classList.remove("hidden", "is-pass", "is-fail");
+    bar.classList.add(ok ? "is-pass" : "is-fail");
+    if ($("drawerSmokeHead")) $("drawerSmokeHead").textContent = headParts.join(" · ");
+    if ($("drawerSmokeDetail")) $("drawerSmokeDetail").textContent = detail.slice(0, 220);
+  }
+
   function applyNodeMeta(node) {
     if (!node) return;
     if ($("drawerNodeName")) {
@@ -143,6 +236,46 @@ export function createWorkbenchDrawer(deps) {
       } else {
         cbEl.textContent = "熔断正常";
         cbEl.className = "status-pill pill-online";
+      }
+    }
+
+    const rt = node.extra_config?._runtime_telemetry || {};
+    const oomCount = Number(node.oom_count ?? rt.oom_count ?? 0) || 0;
+    const degraded = Boolean(node.degraded_mode ?? rt.degraded_mode);
+    const isOomDegraded = degraded || oomCount > 0;
+    const offloadMode = String(
+      node.offload_mode || rt.offload_mode || node.extra_config?.vram_limits?.offload_mode || ""
+    );
+    const activeLimits = node.active_limits || rt.active_limits || node.extra_config?.vram_limits || null;
+    const wmAlert = String(node.vram_watermark_alert || "ok").toLowerCase();
+    const isHighWatermark = Boolean(node.vram_throttled) || wmAlert === "high" || wmAlert === "critical";
+
+    const oomPill = $("drawerOomPill");
+    if (oomPill) {
+      if (isOomDegraded) {
+        oomPill.textContent = oomCount > 0 ? `OOM 自愈降级 (${oomCount}次)` : "OOM 自愈降级";
+        oomPill.className = `status-pill ${oomCount > 0 ? "pill-error" : "pill-busy"}`;
+      } else {
+        oomPill.className = "status-pill pill-error hidden";
+      }
+    }
+
+    const opsBar = $("drawerOpsBar");
+    if (opsBar) opsBar.classList.toggle("is-degraded", isOomDegraded);
+    const oomDetailEl = $("drawerOomDetail");
+    if (oomDetailEl) {
+      if (isOomDegraded) {
+        const brief = formatLimitsBrief(activeLimits, { skipOffload: Boolean(offloadMode) });
+        oomDetailEl.textContent = [
+          `OOM 自愈降级${oomCount > 0 ? ` (${oomCount}次)` : ""}`,
+          offloadMode ? `offload=${offloadMode}` : "",
+          brief,
+        ].filter(Boolean).join(" · ");
+      } else if (isHighWatermark) {
+        const pct = typeof node.vram_utilization_pct === "number" ? `${Math.round(node.vram_utilization_pct)}%` : "高水位";
+        oomDetailEl.textContent = `显存高水位 (${pct} · 自动限并发=1)`;
+      } else {
+        oomDetailEl.textContent = "推理冒烟探测与显存自愈";
       }
     }
 
@@ -200,6 +333,18 @@ export function createWorkbenchDrawer(deps) {
     $("wbTermManualNotice")?.classList.toggle("hidden", !isManual);
     $("wbFilesManualNotice")?.classList.toggle("hidden", !isManual);
     $("btnDrawerStopNode")?.classList.toggle("hidden", isManual || node.status === "stopped");
+
+    const smokeBtn = $("btnDrawerSmokeTest");
+    if (smokeBtn && !wb.runningSmoke) {
+      smokeBtn.disabled = !(node.status === "online" || Boolean(node.public_url));
+    }
+    const safeBtn = $("btnDrawerApplySafeLimits");
+    if (safeBtn && !wb.runningSafeLimits) {
+      const canHotRestart = !isManual && (Boolean(node.colab_endpoint) || node.status !== "stopped");
+      safeBtn.disabled = !canHotRestart;
+      safeBtn.classList.toggle("btn-primary", canHotRestart && (isOomDegraded || isHighWatermark));
+      safeBtn.classList.toggle("btn-ghost-dark", !(canHotRestart && (isOomDegraded || isHighWatermark)));
+    }
 
     [
       "btnWbFileUpload",
@@ -870,6 +1015,7 @@ export function createWorkbenchDrawer(deps) {
 
     const cached = getNodeById(nodeId);
     if (cached) applyNodeMeta(cached);
+    renderSmokeResultBar(getSmokeResult ? getSmokeResult(nodeId) : null);
 
     const hist = getHistory(nodeId);
     wb.historyIndex = hist.length;
@@ -956,6 +1102,92 @@ export function createWorkbenchDrawer(deps) {
       } finally {
         btn.disabled = false;
         btn.textContent = "重新部署";
+      }
+    });
+
+    $("btnDrawerDismissSmoke")?.addEventListener("click", () => {
+      renderSmokeResultBar(null);
+      if (wb.nodeId && setSmokeResult) setSmokeResult(wb.nodeId, null);
+    });
+
+    $("btnDrawerSmokeTest")?.addEventListener("click", async () => {
+      const id = wb.nodeId;
+      if (!id || wb.runningSmoke) return;
+      const btn = $("btnDrawerSmokeTest");
+      wb.runningSmoke = true;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "自检中…";
+      }
+      try {
+        const res = await apiFetch(`/admin/api/nodes/${encodeURIComponent(id)}/smoke-test`, { method: "POST" });
+        if (wb.nodeId === id) renderSmokeResultBar(res);
+        if (setSmokeResult) setSmokeResult(id, res);
+        const lat = res?.latency_ms != null ? `${Math.round(Number(res.latency_ms))}ms` : "";
+        const delta =
+          res?.vram_delta_gb != null
+            ? ` · VRAM ${Number(res.vram_delta_gb) >= 0 ? "+" : ""}${fmtN(res.vram_delta_gb, 2)} GB`
+            : "";
+        toast(
+          res?.ok
+            ? `推理冒烟自检通过${lat ? ` (${lat}${delta})` : ""}`
+            : `推理冒烟自检失败：${res?.detail || "上游推理异常"}`,
+          res?.ok ? "ok" : "warn"
+        );
+        if (onNodeChanged) await onNodeChanged();
+        await fetchSnapshot(false);
+      } catch (err) {
+        const failRes = { ok: false, node_id: id, detail: err.message || String(err) };
+        if (wb.nodeId === id) renderSmokeResultBar(failRes);
+        if (setSmokeResult) setSmokeResult(id, failRes);
+        toast(`推理冒烟自检失败：${err.message}`, "err");
+      } finally {
+        wb.runningSmoke = false;
+        if (btn) btn.textContent = "推理冒烟自检";
+        const cur = wb.nodeId ? getNodeById(wb.nodeId) : null;
+        if (cur) applyNodeMeta(cur);
+      }
+    });
+
+    $("btnDrawerApplySafeLimits")?.addEventListener("click", async () => {
+      const id = wb.nodeId;
+      if (!id || wb.runningSafeLimits) return;
+      const node = getNodeById(id);
+      if (node?.source === "manual") {
+        toast("外部手动渠道不支持远程安全上限热重启", "warn");
+        return;
+      }
+      const ok = await window.confirmActionModal({
+        title: "应用安全显存上限并热重启 Worker",
+        message: `确认为节点「${node?.name || id}」自动收紧显存安全上限（升级 CPU Offload / 收紧上下文或分辨率帧数），并在当前同一台 Colab VM 上热重启推理服务与隧道（不重开 VM、不删除权重）？`,
+        confirmText: "应用并热重启",
+        danger: false,
+      });
+      if (!ok) return;
+      const btn = $("btnDrawerApplySafeLimits");
+      wb.runningSafeLimits = true;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "热重启中…";
+      }
+      try {
+        const res = await apiFetch(`/admin/api/nodes/${encodeURIComponent(id)}/apply-safe-limits`, { method: "POST" });
+        const changesList = Array.isArray(res?.changes) ? res.changes.filter(Boolean) : [];
+        const brief = changesList.length
+          ? changesList.slice(0, 3).join("；")
+          : formatLimitsBrief(res?.vram_limits || res?.applied_limits);
+        const actionMsg = res?.restarted_remote === false ? "已保存安全显存上限（下次启动生效）" : "已应用安全显存上限并热重启 Worker";
+        toast(brief ? `${actionMsg}：${brief}` : actionMsg, "ok");
+        if (wb.activeTab !== "logs") switchTab("logs");
+        if (onNodeChanged) await onNodeChanged();
+        await fetchSnapshot(true);
+      } catch (err) {
+        toast(`应用安全显存上限失败：${err.message}`, "err");
+      } finally {
+        wb.runningSafeLimits = false;
+        if (btn) btn.textContent = "应用安全显存上限并热重启";
+        const cur = wb.nodeId ? getNodeById(wb.nodeId) : null;
+        if (cur) applyNodeMeta(cur);
       }
     });
 
@@ -1203,6 +1435,9 @@ export function createWorkbenchDrawer(deps) {
     getActiveNodeId: () => wb.nodeId,
     refreshNodeMeta: (node) => {
       if (node && node.id === wb.nodeId) applyNodeMeta(node);
+    },
+    syncSmokeResult: (nodeId, res) => {
+      if (nodeId && nodeId === wb.nodeId) renderSmokeResultBar(res);
     },
   };
 }

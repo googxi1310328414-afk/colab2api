@@ -2281,7 +2281,8 @@ code {
 .drawer-title-row {
   display: flex;
   align-items: center;
-  gap: 9px;
+  flex-wrap: wrap;
+  gap: 7px 9px;
 }
 .drawer-title-row h3 {
   margin: 0;
@@ -2358,6 +2359,78 @@ code {
 }
 .drawer-error-copy span {
   color: #FEE2E2;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.drawer-ops-bar {
+  padding: 8px 18px;
+  background: var(--surface-scope-elev);
+  border-bottom: 1px solid var(--surface-scope-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.drawer-ops-bar.is-degraded {
+  background: rgba(217, 119, 6, 0.16);
+  border-bottom-color: rgba(245, 158, 11, 0.45);
+}
+.drawer-ops-info {
+  min-width: 0;
+  flex: 1 1 180px;
+}
+.drawer-ops-label {
+  font-size: 11.5px;
+  color: var(--ink-scope-muted);
+  word-break: break-word;
+}
+.drawer-ops-bar.is-degraded .drawer-ops-label {
+  color: #FDE68A;
+  font-weight: 600;
+}
+.drawer-ops-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.drawer-smoke-bar {
+  padding: 9px 18px;
+  border-bottom: 1px solid var(--surface-scope-border);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.5px;
+}
+.drawer-smoke-bar.is-pass {
+  background: rgba(5, 150, 105, 0.14);
+  border-bottom-color: rgba(16, 185, 129, 0.42);
+  color: #A7F3D0;
+}
+.drawer-smoke-bar.is-fail {
+  background: rgba(220, 38, 38, 0.16);
+  border-bottom-color: rgba(239, 68, 68, 0.45);
+  color: #FECACA;
+}
+.drawer-smoke-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+.drawer-smoke-head {
+  font-weight: 700;
+  font-size: 11.5px;
+  word-break: break-word;
+}
+.drawer-smoke-detail {
+  font-size: 11px;
+  opacity: 0.92;
   line-height: 1.45;
   word-break: break-word;
 }
@@ -5287,6 +5360,109 @@ code {
   flex-shrink: 0;
 }
 
+/* Gen 3: Node Card OOM Self-Healing & Inference Smoke-Test Banners */
+.node-oom-banner {
+  padding: 9px 11px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--burn-amber-border);
+  background: var(--burn-amber-tint);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.node-oom-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.node-oom-copy strong {
+  font-size: 12px;
+  color: var(--amber-alert-ink);
+}
+.node-oom-copy span {
+  font-size: 11px;
+  color: var(--ink-secondary);
+  word-break: break-word;
+}
+
+.node-smoke-banner {
+  padding: 9px 11px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-hair);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.node-smoke-banner.is-pass {
+  border-color: var(--status-online-border);
+  background: var(--status-online-tint);
+}
+.node-smoke-banner.is-fail {
+  border-color: var(--status-danger-border);
+  background: var(--status-danger-tint);
+}
+.node-smoke-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.node-smoke-verdict {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  min-width: 0;
+}
+.node-smoke-banner.is-pass .node-smoke-verdict {
+  color: var(--online-alert-ink);
+}
+.node-smoke-banner.is-fail .node-smoke-verdict {
+  color: var(--danger-alert-ink);
+}
+.node-smoke-model {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: var(--surface-panel);
+  border: 1px solid var(--border-hair);
+  color: var(--ink-secondary);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.node-smoke-detail {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+  word-break: break-word;
+}
+.btn-icon-xs {
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-xs);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  font-size: 14px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.btn-icon-xs:hover {
+  background: var(--surface-panel);
+  border-color: var(--border-hair);
+  color: var(--ink-primary);
+}
+
 /* ==========================================================================
    RESPONSIVE BREAKPOINTS
    ========================================================================== */
@@ -5365,6 +5541,8 @@ code {
   .chat-composer { flex-direction: column; align-items: stretch; }
   .chat-composer-btns { justify-content: flex-end; }
   .chat-msg { max-width: 100%; }
+  .drawer-ops-bar, .drawer-smoke-bar { padding: 8px 12px; }
+  .drawer-ops-actions { width: 100%; }
 }
 
 @media (max-width: 520px) {

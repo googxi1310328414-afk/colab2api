@@ -32,6 +32,7 @@ from colab2api.db import Database, get_db, parse_iso_dt, utc_now_iso
 from colab2api.oauth_vault import OAuthVault, get_oauth_vault
 from colab2api.recipes import (
     HIGH_MEM_UNSUPPORTED_GPUS,
+    get_hot_restart_script,
     get_recipe,
     get_recipe_scripts,
     get_refresh_tunnel_script,
@@ -397,6 +398,16 @@ class ColabManager:
             self._engine = ColabEngine(vault=self._vault, db=self._db)
             return self._engine
         return get_colab_engine()
+
+    def _effective_extra_config(self, raw_extra: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Return a copy of `extra_config` inheriting global `settings.hf_endpoint` when unset."""
+        cfg = dict(raw_extra or {})
+        if not str(cfg.get("hf_endpoint") or "").strip():
+            with contextlib.suppress(Exception):
+                global_ep = str(getattr(self.db.get_settings(), "hf_endpoint", "") or "").strip()
+                if global_ep:
+                    cfg["hf_endpoint"] = global_ep
+        return cfg
 
     def _has_vault_credentials(self, account: Optional[AccountRecord]) -> bool:
         """Return True if ``account`` has isolated OAuthVault JSON or ADC credentials."""
@@ -1057,8 +1068,14 @@ class ColabManager:
             if self._can_use_engine(account):
                 assignments = self.engine.list_assignments(account)
             else:
-                client = self._build_colab_python_client(account)
-                assignments = client.list_assignments()
+                from colab2api.colab_engine import _call_with_transient_retry
+
+                assignments = list(
+                    _call_with_transient_retry(
+                        lambda: self._build_colab_python_client(account).list_assignments(),
+                        op_name="adopt_list_assignments",
+                    )
+                )
 
             target = next((a for a in assignments if a.endpoint == req.endpoint), None)
             if target is None:
@@ -1732,7 +1749,7 @@ class ColabManager:
         scripts = get_recipe_scripts(
             node.recipe_id,
             gpu_tier=node.gpu_tier,
-            extra_config=extra_cfg,
+            extra_config=self._effective_extra_config(extra_cfg),
         )
         stage_labels = {
             "installing": "正在安装依赖与 Cloudflare 隧道...",
@@ -1884,7 +1901,7 @@ class ColabManager:
         scripts = get_recipe_scripts(
             node.recipe_id,
             gpu_tier=node.gpu_tier,
-            extra_config=extra_cfg,
+            extra_config=self._effective_extra_config(extra_cfg),
         )
         stage_labels = {
             "installing": "正在安装依赖与 Cloudflare 隧道...",
@@ -2135,7 +2152,10 @@ class ColabManager:
         session_name = node.colab_session_name or node.id
         config_path = node.colab_config_path
 
-        filename, source = get_refresh_tunnel_script(node.recipe_id, extra_config=node.extra_config)
+        filename, source = get_refresh_tunnel_script(
+            node.recipe_id,
+            extra_config=self._effective_extra_config(node.extra_config),
+        )
         node_script_dir = SCRIPTS_DIR / node.id
         node_script_dir.mkdir(parents=True, exist_ok=True)
         script_path = node_script_dir / filename
@@ -2221,6 +2241,201 @@ class ColabManager:
         self.emit_node_status(updated)
         assert updated is not None
         return updated
+
+    async def apply_safe_limits(self, node_id: str) -> Dict[str, Any]:
+        """Compute strictly tighter anti-OOM VRAM limits, persist, and hot-restart ONLY the remote worker on the same VM."""
+        from colab2api.vram_estimator import apply_safer_vram_limits
+
+        node = self.db.get_node(node_id)
+        if not node:
+            raise KeyError(f"Node not found: {node_id}")
+
+        extra = dict(node.extra_config or {})
+        gpu_tier = (node.gpu_tier or "L4").strip().upper()
+        btype = (node.backend_type or "").strip().lower()
+        modality = str(extra.get("hub_modality") or "").strip().lower()
+        if modality not in ("text", "image", "video"):
+            if btype == "openai_http":
+                modality = "text"
+            elif btype == "qwen_http":
+                modality = "image"
+            else:
+                modality = "video"
+
+        safer = apply_safer_vram_limits(
+            extra,
+            gpu_tier=gpu_tier,
+            modality=modality,
+            runtime_id=node.recipe_id,
+        )
+        changes = list(safer.get("changes") or [])
+        existing_limits = dict(extra.get("vram_limits") or {}) if isinstance(extra.get("vram_limits"), dict) else {}
+        new_limits = {
+            **existing_limits,
+            **{k: v for k, v in safer.items() if k not in ("tightened", "changes")},
+        }
+        extra["vram_limits"] = new_limits
+        if safer.get("offload_mode"):
+            extra["offload_mode"] = str(safer["offload_mode"])
+        if safer.get("max_model_len") is not None:
+            extra["max_model_len"] = int(safer["max_model_len"])
+            extra["context_length"] = int(safer["max_model_len"])
+        elif safer.get("num_ctx") is not None:
+            extra["context_length"] = int(safer["num_ctx"])
+        if safer.get("gpu_memory_utilization") is not None:
+            extra["gpu_memory_utilization"] = float(safer["gpu_memory_utilization"])
+        if safer.get("dtype"):
+            extra["dtype"] = str(safer["dtype"])
+        if safer.get("max_width") is not None:
+            extra["max_resolution"] = int(safer["max_width"])
+        if safer.get("max_frames") is not None:
+            extra["max_frames"] = int(safer["max_frames"])
+        extra["_runtime_telemetry"] = {
+            "oom_count": 0,
+            "last_oom_at": None,
+            "degraded_mode": False,
+            "offload_mode": extra.get("offload_mode"),
+            "active_limits": dict(new_limits),
+            "updated_at": utc_now_iso(),
+        }
+
+        node = self.db.update_node(node_id, extra_config=extra) or node
+        self.append_log(
+            node_id,
+            f"Computed safer VRAM limits ({', '.join(changes) if changes else 'tightened'}).",
+            stage="apply_safe_limits",
+        )
+
+        restarted_remote = False
+        has_live_vm = node.source == "colab" and bool(node.colab_endpoint)
+        if has_live_vm:
+            account = self.db.get_account(node.account_id) if node.account_id else self.db.get_default_account()
+            session_name = node.colab_session_name or node.id
+            config_path = node.colab_config_path
+            eff_extra = self._effective_extra_config(extra)
+            filename, source = get_hot_restart_script(
+                node.recipe_id,
+                gpu_tier=gpu_tier,
+                extra_config=eff_extra,
+                auth_token=eff_extra.get("auth_token"),
+            )
+            node_script_dir = SCRIPTS_DIR / node.id
+            node_script_dir.mkdir(parents=True, exist_ok=True)
+            script_path = node_script_dir / filename
+            script_path.write_text(source, encoding="utf-8")
+
+            prev_status = node.status
+            upd_start = self.db.update_node(
+                node_id,
+                status="starting",
+                stage="正在应用安全显存上限并热重启推理服务...",
+                error_message=None,
+            )
+            self.emit_node_status(upd_start)
+            self.append_log(
+                node_id,
+                f"Hot-restarting remote worker on SAME Colab VM ({node.colab_endpoint}) via {filename}...",
+                stage="apply_safe_limits",
+            )
+
+            try:
+                if account is not None and self._can_use_engine(account):
+                    def _stream_out(line: str, lvl: str) -> None:
+                        self.append_log(node_id, line, level=lvl, stage="apply_safe_limits")
+
+                    exec_res = await asyncio.to_thread(
+                        self.engine.exec_code,
+                        node,
+                        source,
+                        account=account,
+                        shell=False,
+                        timeout=300.0,
+                        on_output=_stream_out,
+                        max_retries=2,
+                    )
+                    combined = (exec_res.stdout or "") + "\n" + (exec_res.stderr or "")
+                    new_url = extract_tunnel_url(combined) or node.public_url
+                    if not exec_res.ok or not new_url:
+                        err = f"热重启应用安全显存上限失败: {(exec_res.traceback or combined)[-400:]}"
+                        self.append_log(node_id, err, level="error", stage="apply_safe_limits")
+                        raise RuntimeError(err)
+                else:
+                    if not config_path or not Path(config_path).exists():
+                        raise RuntimeError("Colab session config not found; deploy the node first")
+                    base_cmd, env = build_colab_base_cmd(
+                        colab_bin=self.colab_bin,
+                        account=account,
+                        config_path=config_path,
+                    )
+                    rc, out = await self.run_cli(
+                        base_cmd + ["exec", "-s", session_name, "--timeout", "300", "-f", str(script_path)],
+                        env,
+                        node_id=node_id,
+                        stage="apply_safe_limits",
+                        timeout=360.0,
+                    )
+                    new_url = extract_tunnel_url(out) or node.public_url
+                    if rc != 0 or not new_url:
+                        err = f"热重启应用安全显存上限失败 (exit {rc}): {out[-400:]}"
+                        self.append_log(node_id, err, level="error", stage="apply_safe_limits")
+                        raise RuntimeError(err)
+            except Exception as exc:
+                fallback_status = "offline" if prev_status == "online" else prev_status
+                upd_fail = self.db.update_node(
+                    node_id,
+                    status=fallback_status,
+                    stage="热重启应用安全上限失败",
+                    error_message=str(exc)[:1000],
+                )
+                self.emit_node_status(upd_fail)
+                raise
+
+            restarted_remote = True
+            now = utc_now_iso()
+            refreshed = self.db.update_node(
+                node_id,
+                status="online",
+                stage="已应用安全显存上限并热重启",
+                public_url=new_url,
+                circuit_state="closed",
+                cooldown_until=None,
+                consecutive_failures=0,
+                error_message=None,
+                last_health_at=now,
+            )
+            self._reset_router_circuit(node_id)
+            self.append_log(
+                node_id,
+                f"Hot worker restart complete with safer limits! Public URL: {new_url}",
+                stage="online",
+            )
+            self.emit_node_status(refreshed)
+        else:
+            refreshed = self.db.update_node(
+                node_id,
+                circuit_state="closed",
+                cooldown_until=None,
+                consecutive_failures=0,
+                error_message=None,
+            )
+            self._reset_router_circuit(node_id)
+            self.append_log(
+                node_id,
+                "Saved safer VRAM limits (no active Colab VM to hot-restart; limits active for gateway clamping & next deploy).",
+                stage="apply_safe_limits",
+            )
+            self.emit_node_status(refreshed)
+
+        assert refreshed is not None
+        return {
+            "ok": True,
+            "node": refreshed,
+            "vram_limits": new_limits,
+            "safer_plan": safer,
+            "changes": changes,
+            "restarted_remote": restarted_remote,
+            "public_url": refreshed.public_url,
+        }
 
     async def delete_node(self, node_id: str) -> bool:
         """Stop active Colab runtime if needed, clean up local session state, and remove node."""

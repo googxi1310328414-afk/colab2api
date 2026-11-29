@@ -217,8 +217,44 @@ def update_step_metrics(
         job["stage"] = f"{label} ({val}/{eff_mx})"
 
 
+def _extract_runtime_oom_telemetry(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract Gen 3 OOM self-healing telemetry from worker /health or /system_stats JSON."""
+    if not isinstance(payload, dict):
+        return {}
+    src = payload
+    if isinstance(payload.get("telemetry"), dict) and not any(
+        k in payload for k in ("oom_count", "degraded_mode", "active_limits", "offload_mode")
+    ):
+        src = payload["telemetry"]
+
+    keys_present = any(
+        k in src for k in ("oom_count", "last_oom_at", "degraded_mode", "offload_mode", "active_limits")
+    )
+    if not keys_present:
+        return {}
+
+    out: Dict[str, Any] = {"has_oom_telemetry": True}
+    if "oom_count" in src and src.get("oom_count") is not None:
+        try:
+            out["oom_count"] = max(0, int(src["oom_count"]))
+        except (TypeError, ValueError):
+            out["oom_count"] = 0
+    if "last_oom_at" in src:
+        val = src.get("last_oom_at")
+        out["last_oom_at"] = str(val).strip() if val else None
+    if "degraded_mode" in src:
+        out["degraded_mode"] = bool(src.get("degraded_mode"))
+    if "offload_mode" in src and src.get("offload_mode") is not None:
+        om = str(src.get("offload_mode") or "").strip()
+        if om:
+            out["offload_mode"] = om
+    if isinstance(src.get("active_limits"), dict):
+        out["active_limits"] = dict(src["active_limits"])
+    return out
+
+
 def _parse_system_stats(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Normalize ComfyUI /system_stats or Qwen HTTP worker /system_stats response."""
+    """Normalize ComfyUI /system_stats or Qwen/Video/Ollama HTTP worker /system_stats response."""
     out: Dict[str, Any] = {
         "gpu_name": None,
         "vram_total_gb": 0.0,
@@ -295,6 +331,10 @@ def _parse_system_stats(payload: Dict[str, Any]) -> Dict[str, Any]:
     elif isinstance(qp, int):
         out["queue_pending"] = qp
 
+    oom_tel = _extract_runtime_oom_telemetry(payload)
+    if oom_tel:
+        out.update(oom_tel)
+
     return out
 
 
@@ -332,6 +372,12 @@ async def fetch_node_health(
         "queue_pending": 0,
         "comfyui_version": None,
         "pytorch_version": None,
+        "oom_count": 0,
+        "last_oom_at": None,
+        "degraded_mode": False,
+        "offload_mode": None,
+        "active_limits": {},
+        "has_oom_telemetry": False,
         "error": None,
     }
     try:
@@ -353,6 +399,17 @@ async def fetch_node_health(
                 if r_stats.status_code == 200:
                     result.update(_parse_system_stats(r_stats.json()))
                     result["online"] = True
+                    if not result.get("has_oom_telemetry"):
+                        try:
+                            r_health_tel = await client.get(f"{url}/health")
+                            if r_health_tel.status_code == 200 and "application/json" in r_health_tel.headers.get("content-type", ""):
+                                h_data = r_health_tel.json()
+                                if isinstance(h_data, dict):
+                                    tel = _extract_runtime_oom_telemetry(h_data)
+                                    if tel:
+                                        result.update(tel)
+                        except Exception:
+                            pass
                 else:
                     r_health = await client.get(f"{url}/health")
                     if r_health.status_code == 200:
@@ -385,6 +442,17 @@ async def fetch_node_health(
                 if r_stats.status_code == 200:
                     result.update(_parse_system_stats(r_stats.json()))
                     result["online"] = True
+                    if btype == "openai_http" and not result.get("has_oom_telemetry"):
+                        try:
+                            r_health_tel = await client.get(f"{url}/health")
+                            if r_health_tel.status_code == 200 and "application/json" in r_health_tel.headers.get("content-type", ""):
+                                h_data = r_health_tel.json()
+                                if isinstance(h_data, dict):
+                                    tel = _extract_runtime_oom_telemetry(h_data)
+                                    if tel:
+                                        result.update(tel)
+                        except Exception:
+                            pass
                 else:
                     r_health = await client.get(f"{url}/health")
                     if r_health.status_code == 200:

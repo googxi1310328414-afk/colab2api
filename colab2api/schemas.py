@@ -881,6 +881,7 @@ class GatewaySettings(BaseModel):
     circuit_failure_threshold: int = 2
     wake_on_demand_timeout_sec: int = 0
     vram_high_watermark_pct: float = 92.0
+    hf_endpoint: str = ""
 
 
 class SettingsUpdate(BaseModel):
@@ -895,6 +896,7 @@ class SettingsUpdate(BaseModel):
     circuit_failure_threshold: Optional[int] = None
     wake_on_demand_timeout_sec: Optional[int] = None
     vram_high_watermark_pct: Optional[float] = None
+    hf_endpoint: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------

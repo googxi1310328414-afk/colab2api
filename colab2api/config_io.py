@@ -34,7 +34,7 @@ def _sanitize_extra_config(
     out: Dict[str, Any] = {}
     for k, v in (extra or {}).items():
         k_low = str(k).lower()
-        if strip_transient_worker_token and k_low == "auth_token":
+        if strip_transient_worker_token and k_low in ("auth_token", "_runtime_telemetry"):
             continue
         is_secret = k_low in _EXTRA_CONFIG_SECRET_KEYS or any(
             tok in k_low for tok in ("secret", "password", "token")
@@ -226,6 +226,28 @@ def export_config_bundle(
         for a in target_db.list_accounts()
     ]
 
+    hub_bookmarks_out: List[Dict[str, Any]] = [
+        {
+            "id": b.id,
+            "source": b.source,
+            "repo_id": b.repo_id,
+            "name": b.name,
+            "modality": b.modality,
+            "runtime_id": b.runtime_id,
+            "variant_id": b.variant_id,
+            "preferred_gpu": b.preferred_gpu,
+            "precision": b.precision,
+            "offload_mode": b.offload_mode,
+            "base_model_repo": b.base_model_repo,
+            "lora_scale": b.lora_scale,
+            "config": Database._sanitize_hub_bookmark_config(b.config),
+            "is_starred": bool(b.is_starred),
+            "deploy_count": int(b.deploy_count or 0),
+            "last_deployed_at": b.last_deployed_at,
+        }
+        for b in target_db.list_hub_bookmarks(limit=500)
+    ]
+
     return {
         "schema_version": CONFIG_SCHEMA_VERSION,
         "exported_at": utc_now_iso(),
@@ -237,6 +259,7 @@ def export_config_bundle(
         "webhooks": webhooks_out,
         "nodes": nodes_out,
         "accounts": accounts_out,
+        "hub_bookmarks": hub_bookmarks_out,
     }
 
 
@@ -283,7 +306,16 @@ def import_config_bundle(
 
     section_counts: Dict[str, Dict[str, int]] = {
         sec: {"added": 0, "updated": 0, "removed": 0, "unchanged": 0}
-        for sec in ("settings", "groups", "model_mappings", "custom_recipes", "webhooks", "nodes", "accounts")
+        for sec in (
+            "settings",
+            "groups",
+            "model_mappings",
+            "custom_recipes",
+            "webhooks",
+            "nodes",
+            "accounts",
+            "hub_bookmarks",
+        )
     }
 
     def _rec_add(sec: str, item_id: str, name: str) -> None:
@@ -313,6 +345,17 @@ def import_config_bundle(
                 continue
             if k == "proxy_url" and isinstance(v, str):
                 v = v.strip() or None
+            elif k == "hf_endpoint":
+                ep = str(v or "").strip().rstrip("/")
+                if ep and not ep.startswith(("http://", "https://")):
+                    ep = "https://" + ep
+                v = ep
+            elif k == "vram_high_watermark_pct" and v is not None:
+                try:
+                    v = round(max(50.0, min(99.9, float(v))), 1)
+                except (TypeError, ValueError):
+                    warnings.append(f"Ignored invalid vram_high_watermark_pct '{v}'")
+                    continue
             if cur_settings.get(k) != v:
                 settings_updates[k] = v
                 _rec_upd("settings", k, k, [k])
@@ -652,6 +695,80 @@ def import_config_bundle(
                     _rec_upd("accounts", eff_id, norm["name"], ch)
                 else:
                     _rec_same("accounts", eff_id, norm["name"])
+
+    # ---- 8. Model Hub Bookmarks diff (independent table; secret-stripped) ----
+    cur_bookmarks_list = target_db.list_hub_bookmarks(limit=500)
+    cur_bookmarks = {b.id: b for b in cur_bookmarks_list}
+    cur_bookmarks_by_repo = {(b.source.lower(), b.repo_id): b for b in cur_bookmarks_list}
+    inc_bookmarks: List[Dict[str, Any]] = []
+    seen_bookmark_ids: set[str] = set()
+    if isinstance(bundle.get("hub_bookmarks"), list):
+        for item in bundle["hub_bookmarks"]:
+            if not isinstance(item, dict) or not str(item.get("repo_id") or "").strip():
+                warnings.append("Skipped invalid hub_bookmark entry missing 'repo_id'")
+                continue
+            b_src = str(item.get("source") or "huggingface").strip().lower() or "huggingface"
+            b_repo = str(item["repo_id"]).strip()
+            bid = str(item.get("id") or "").strip()
+            existing = cur_bookmarks.get(bid) if bid else None
+            if existing is None:
+                existing = cur_bookmarks_by_repo.get((b_src, b_repo))
+            eff_id = existing.id if existing else (bid or f"hb-imp-{len(inc_bookmarks) + 1}")
+            try:
+                eff_scale = round(max(0.05, min(2.0, float(item.get("lora_scale", 0.85)))), 2)
+            except (TypeError, ValueError):
+                eff_scale = 0.85
+            clean_cfg = Database._sanitize_hub_bookmark_config(item.get("config"))
+            norm = {
+                "id": eff_id,
+                "source": b_src,
+                "repo_id": b_repo,
+                "name": str(item.get("name") or "").strip() or b_repo.split("/")[-1],
+                "modality": str(item.get("modality") or "text").strip().lower() or "text",
+                "runtime_id": (str(item["runtime_id"]).strip() or None) if item.get("runtime_id") else None,
+                "variant_id": (str(item["variant_id"]).strip() or None) if item.get("variant_id") else None,
+                "preferred_gpu": (str(item["preferred_gpu"]).strip().upper() or None) if item.get("preferred_gpu") else None,
+                "precision": str(item.get("precision") or "auto").strip() or "auto",
+                "offload_mode": str(item.get("offload_mode") or "auto").strip() or "auto",
+                "base_model_repo": (str(item["base_model_repo"]).strip() or None) if item.get("base_model_repo") else None,
+                "lora_scale": eff_scale,
+                "config": clean_cfg,
+                "is_starred": bool(item.get("is_starred", False)),
+                "deploy_count": max(0, int(item.get("deploy_count") or 0)),
+                "last_deployed_at": item.get("last_deployed_at") or None,
+            }
+            seen_bookmark_ids.add(eff_id)
+            inc_bookmarks.append(norm)
+            if existing is None:
+                _rec_add("hub_bookmarks", eff_id, norm["name"])
+            else:
+                ch = _diff_fields(
+                    existing.model_dump(),
+                    norm,
+                    (
+                        "name",
+                        "modality",
+                        "runtime_id",
+                        "variant_id",
+                        "preferred_gpu",
+                        "precision",
+                        "offload_mode",
+                        "base_model_repo",
+                        "lora_scale",
+                        "config",
+                        "is_starred",
+                        "deploy_count",
+                        "last_deployed_at",
+                    ),
+                )
+                if ch:
+                    _rec_upd("hub_bookmarks", eff_id, norm["name"], ch)
+                else:
+                    _rec_same("hub_bookmarks", eff_id, norm["name"])
+        if eff_mode == "replace":
+            for bid, b in cur_bookmarks.items():
+                if bid not in seen_bookmark_ids:
+                    _rec_rem("hub_bookmarks", bid, b.name or b.repo_id)
 
     # ---- Atomic application when dry_run=False ----
     applied = False
@@ -1054,6 +1171,74 @@ def import_config_bundle(
                                     now,
                                 ),
                             )
+
+                # 8. Model Hub Bookmarks (independent table; never touches custom_recipes)
+                if isinstance(bundle.get("hub_bookmarks"), list):
+                    for b in inc_bookmarks:
+                        if b["id"] in cur_bookmarks:
+                            conn.execute(
+                                """
+                                UPDATE hub_bookmarks
+                                SET name = ?, modality = ?, runtime_id = ?, variant_id = ?,
+                                    preferred_gpu = ?, precision = ?, offload_mode = ?,
+                                    base_model_repo = ?, lora_scale = ?, config_json = ?,
+                                    is_starred = ?, deploy_count = ?, last_deployed_at = ?,
+                                    updated_at = ?
+                                WHERE id = ?
+                                """,
+                                (
+                                    b["name"],
+                                    b["modality"],
+                                    b["runtime_id"],
+                                    b["variant_id"],
+                                    b["preferred_gpu"],
+                                    b["precision"],
+                                    b["offload_mode"],
+                                    b["base_model_repo"],
+                                    b["lora_scale"],
+                                    json.dumps(b["config"], ensure_ascii=False),
+                                    1 if b["is_starred"] else 0,
+                                    b["deploy_count"],
+                                    b["last_deployed_at"],
+                                    now,
+                                    b["id"],
+                                ),
+                            )
+                        else:
+                            conn.execute(
+                                """
+                                INSERT INTO hub_bookmarks (
+                                    id, source, repo_id, name, modality, runtime_id, variant_id,
+                                    preferred_gpu, precision, offload_mode, base_model_repo, lora_scale,
+                                    config_json, is_starred, deploy_count, last_deployed_at,
+                                    created_at, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    b["id"],
+                                    b["source"],
+                                    b["repo_id"],
+                                    b["name"],
+                                    b["modality"],
+                                    b["runtime_id"],
+                                    b["variant_id"],
+                                    b["preferred_gpu"],
+                                    b["precision"],
+                                    b["offload_mode"],
+                                    b["base_model_repo"],
+                                    b["lora_scale"],
+                                    json.dumps(b["config"], ensure_ascii=False),
+                                    1 if b["is_starred"] else 0,
+                                    b["deploy_count"],
+                                    b["last_deployed_at"],
+                                    now,
+                                    now,
+                                ),
+                            )
+                    if eff_mode == "replace":
+                        for bid in cur_bookmarks:
+                            if bid not in seen_bookmark_ids:
+                                conn.execute("DELETE FROM hub_bookmarks WHERE id = ?", (bid,))
         applied = True
 
     return {

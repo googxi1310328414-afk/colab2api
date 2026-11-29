@@ -4,12 +4,19 @@
 
 **Headless-Ready Google Colab GPU Pool & Multi-Protocol AI Gateway (`OpenAI /v1` · `Gemini /v1beta` · `MCP /mcp`)**
 
-Orchestrate multiple Google Colab GPU runtimes (`G4` RTX PRO 6000 96GB, `L4` 24GB, `A100` 80GB, `H100` 80GB, `T4` 16GB) or external ComfyUI / Diffusers / vLLM endpoints behind a single production-grade gateway — complete with per-account OAuth2 credential vaults, 5 enterprise routing strategies, 3-state circuit breakers, Recipe Studio + ComfyUI Workflow JSON auto-importer, optional Admin Password Protection, and a Dual Light/Dark Precision Studio Web Console.
+Orchestrate multiple Google Colab GPU runtimes (`G4` RTX PRO 6000 96GB, `L4` 24GB, `A100` 80GB, `H100` 80GB, `T4` 16GB) or external ComfyUI / Diffusers / vLLM / Ollama endpoints behind a single production-grade gateway — complete with a dedicated 4-site **Open-Source Model Hub** with anti-OOM VRAM/disk guardrails and self-healing, per-account OAuth2 credential vaults, 5 enterprise routing strategies, 3-state circuit breakers, Recipe Studio + ComfyUI Workflow JSON auto-importer, optional Admin Password Protection, and a Dual Light/Dark Precision Studio Web Console.
 
 ---
 
 ## Key Capabilities
 
+- **Open-Source Model Hub (`开源模型广场` — Dedicated Workspace)**:
+  - **4-Site Live Discovery & Direct URL Inspector**: Search and inspect models live across **Hugging Face**, **ModelScope**, **Civitai**, and **Ollama**, paste any model URL or repo ID directly, filter by GPU VRAM budget (`fits_gpu`), and bookmark model presets independently (`hub_bookmarks`, included in Config Backup/Restore — never polluting Recipe Studio / `custom_recipes`).
+  - **Tri-Modal Ephemeral Runtimes**: Deploy directly to ephemeral Colab GPU nodes via `hub-llm-vllm` (vLLM SSE), `hub-llm-ollama` (GGUF / T4-safe quantized LLMs), `hub-image-diffusers` (Diffusers image + **LoRA Base-Model Auto-Pairing**), and `hub-video-diffusers` (`video_http` for Wan / CogVideoX / LTX-Video / HunyuanVideo with gateway resolution/frame clamping).
+  - **Multi-Layer Anti-OOM, Disk & Self-Healing Guardrails**:
+    - Real-time 5-GPU Colab VRAM Compatibility Matrix (`T4` / `L4` / `A100` / `H100` / `G4`), Smart Variant/Quant Picker (GGUF / FP8 / INT4 / Ollama tags), and hard-block on overflow with explicit expert override (`allow_vram_overflow=true`).
+    - Deep Compatibility Pre-Flight (`fp8_compute_cap`, `t4_bf16_auto_fp16`, `host_ram_offload`, `disk_space`, `gated_auth`, `lora_base_model`), 195 GB Colab SSD & `ENOSPC` pre-check, Cold-Start ETA & CU Cost Planner, and configurable **`HF_ENDPOINT`** mirror acceleration in Gateway Settings.
+    - Runtime **VRAM High-Watermark** throttling (`vram_high_watermark_pct`, auto-clamps concurrency to `1`), modality-aware **Inference Smoke Test** (`POST /admin/api/nodes/{id}/smoke-test` with latency & VRAM delta), and **OOM Self-Healing** telemetry + 1-click **Apply Safe Limits & Hot-Restart** (`POST /admin/api/nodes/{id}/apply-safe-limits`) on the same live VM.
 - **Built-in & Custom Model Recipes (Recipe Studio)**:
   - `minimax-h3`: ComfyUI + `Comfy-Org/MiniMax-H3` (BF16/INT8 video + 32kHz stereo audio, T2V / I2V / FL2V, 4-step / 8-step Turbo LoRA + native 20-step).
   - `qwen-image-2.1`: Native FastAPI + Diffusers (`Qwen/Qwen-Image-2.1-Turbo` 8-step & `Qwen/Qwen-Image-2.1` 40-step) unified image generation + multi-image instruction editing + batch `n=1..4`.
@@ -20,14 +27,14 @@ Orchestrate multiple Google Colab GPU runtimes (`G4` RTX PRO 6000 96GB, `L4` 24G
 - **Multi-Protocol AI Gateway**:
   - **OpenAI `/v1/*`**: `GET /v1/models`, `POST /v1/images/generations`, `POST /v1/images/edits`, `POST /v1/videos/generations`, `GET /v1/videos/generations/{job_id}`, `POST /v1/chat/completions` (streaming SSE & non-streaming).
   - **Gemini `/v1beta/*`**: `GET /v1beta/models`, `POST /v1beta/models/{model}:generateContent`, `POST /v1beta/models/{model}:predict` (`x-goog-api-key`, `?key=`, or Bearer).
-  - **Streamable HTTP MCP `/mcp`**: Pure-FastAPI JSON-RPC 2.0 MCP server exposing 7 tools (`list_models`, `list_gpu_nodes`, `get_cu_balance`, `generate_image`, `generate_video`, `get_job_status`, `stop_gpu_node`) for Claude Desktop, Cursor, and Antigravity.
+  - **Streamable HTTP MCP `/mcp`**: Pure-FastAPI JSON-RPC 2.0 MCP server exposing **10 tools** (`list_models`, `list_gpu_nodes`, `get_cu_balance`, `generate_image`, `generate_video`, `get_job_status`, `stop_gpu_node`, `search_model_hub`, `estimate_model_vram`, `deploy_hub_model`) for Claude Desktop, Cursor, and Antigravity.
 - **Enterprise Routing, Reliability & Cost Protection**:
   - **5 Routing Strategies**: `least-busy`, `round-robin`, `weighted-priority`, `fill-first` (CU bin-packing), and `sticky-session` (fallback-safe affinity).
   - **Model Mappings & Aliases**: Exact, prefix, and wildcard redirects (e.g. `dall-e-3 -> qwen-image-2.1-turbo`, `sora-2 -> minimax-h3`).
   - **3-State Circuit Breaker** (`closed` / `open` / `half_open`), per-key RPM + concurrency slots + expiry + IP allowlist, Async Task Queue & Batch Submit, and Outbound Webhooks (Feishu / Slack / Discord / Generic HMAC).
   - **CU Billing Protection**: Live Compute Unit telemetry, Orphan `[?]` session detection/unassign, per-node Auto-Idle Shutdown Watchdog, and Emergency Stop All.
 - **Precision Studio Web Console**:
-  - Zero-build, zero-CDN offline-capable SPA with **Mineral Light** & **Obsidian Precision Dark** dual themes, `Ctrl/Cmd+K` Command Palette, 4 zero-CDN SVG analytics charts, 3-tab Node Workbench Drawer (Live SSE Logs, Remote Bash/Python Terminal, Remote `/content` File Explorer), Audit Log Payload Inspector & 1-click Replay, Config Backup/Restore with Dry-Run Diff Preview, and optional `scrypt` + `HttpOnly` Admin Password Lock.
+  - Zero-build, zero-CDN offline-capable SPA with **Mineral Light** & **Obsidian Precision Dark** dual themes, `Ctrl/Cmd+K` Command Palette, 4 zero-CDN SVG analytics charts, Tri-Modal Playground (Video + Image + LLM Streaming Chat + Raw API/MCP), 3-tab Node Workbench Drawer (Live SSE Logs, Remote Bash/Python Terminal, Remote `/content` File Explorer + Smoke Test & OOM Self-Healing controls), Audit Log Payload Inspector & 1-click Replay, Config Backup/Restore with Dry-Run Diff Preview, and optional `scrypt` + `HttpOnly` Admin Password Lock.
 
 ---
 
@@ -200,21 +207,25 @@ colab2api/
 │   ├── colab_manager.py         # Deploy orchestrator, SSE log broadcaster, idle watchdog
 │   ├── recipes.py               # Built-in recipes (MiniMax-H3, Qwen-Image-2.1, FLUX.2, vLLM, ComfyUI)
 │   ├── recipe_studio.py         # Custom recipe CRUD, cloning & ComfyUI Workflow JSON auto-importer
+│   ├── vram_estimator.py        # Tri-modal VRAM/disk/ETA/CU estimator, pre-flight & safe-limit scaler
+│   ├── model_hub.py             # 4-site live search/inspector (HF, ModelScope, Civitai, Ollama)
+│   ├── hub_runtimes.py          # Ephemeral tri-modal Hub runtimes (vLLM, Ollama, Diffusers Image/Video)
 │   ├── router.py / rate_limiter.py # 5 strategies, model mappings, 3-state circuit breaker, tasks
-│   ├── routes_openai.py         # /v1/* gateway + vLLM SSE passthrough + custom workflow execution
-│   ├── routes_protocols.py      # Gemini /v1beta/* + Streamable HTTP MCP /mcp
-│   ├── routes_admin.py          # Admin APIs, log inspector/replay, config export/import, auth
-│   ├── config_io.py             # Sanitized JSON config backup/restore with dry-run diff
+│   ├── routes_openai.py         # /v1/* gateway + vLLM SSE passthrough + video_http + custom workflows
+│   ├── routes_protocols.py      # Gemini /v1beta/* + Streamable HTTP MCP /mcp (10 tools)
+│   ├── routes_admin.py          # Admin APIs, Hub endpoints, smoke-test, safe-limits, log replay, auth
+│   ├── config_io.py             # Sanitized JSON config backup/restore (incl. hub_bookmarks) with dry-run diff
 │   ├── admin_auth.py            # scrypt + HMAC HttpOnly session / X-Admin-Token + dynamic CORS
 │   └── webhooks.py              # Feishu / Slack / Discord / Generic HMAC alert dispatcher
 ├── web/
 │   ├── index.html / styles.css / app.js # Zero-build Dual Light/Dark Precision Studio SPA
 │   └── js/
 │       ├── charts.js            # Zero-CDN theme-aware SVG telemetry charts
-│       ├── vm_drawer.js         # 3-tab Node Workbench (SSE Logs / Terminal / Files)
+│       ├── vm_drawer.js         # 3-tab Node Workbench (SSE Logs / Terminal / Files + Smoke Test / OOM)
+│       ├── model_hub.js         # Dedicated 4-site Open-Source Model Hub & anti-OOM deploy modal
 │       ├── routing_views.js     # Routing, Model Mappings, Task Queue & Webhooks views
 │       ├── recipe_studio.js     # Recipe Studio, ComfyUI Importer, Backup/Restore, Admin Gate
 │       ├── command_palette.js   # Ctrl/Cmd+K fuzzy command palette & styled confirm modal
 │       └── log_inspector.js     # Audit Log Payload Inspector, cURL builder, Replay & Export
-└── tests/                       # 4 automated regression & stress suites (zero billable VM calls)
+└── tests/                       # Automated regression, security, Model Hub & stress suites (zero billable VM calls)
 ```

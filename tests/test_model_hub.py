@@ -60,6 +60,7 @@ from colab2api.hub_runtimes import (
     HUB_RUNTIME_SPECS,
     HUB_TOKEN_FILES,
     HUB_URL_FILES,
+    get_hub_hot_restart_script,
     get_hub_refresh_tunnel_script,
     get_hub_runtime_scripts,
 )
@@ -72,6 +73,7 @@ from colab2api.model_hub import (
 from colab2api.rate_limiter import RateLimiter, set_rate_limiter
 from colab2api.recipes import (
     RECIPES,
+    get_hot_restart_script,
     get_recipe,
     get_recipe_scripts,
     get_refresh_tunnel_script,
@@ -82,12 +84,14 @@ from colab2api.schemas import ApiKeyCreate, NodeCreate, NodeUpdate
 from colab2api.vram_estimator import (
     COLAB_USABLE_VRAM_GB,
     GPU_MATRIX_ORDER,
+    apply_safer_vram_limits,
     estimate_model_vram,
     parse_param_billions,
     validate_vram_guardrail,
 )
 from colab2api.webhooks import WebhookDispatcher, set_webhook_dispatcher
 from main import create_app
+from tests._local_client import local_test_client
 from tests.test_gateway import FAKE_MP4_BYTES, FAKE_PNG_B64
 
 
@@ -97,13 +101,32 @@ from tests.test_gateway import FAKE_MP4_BYTES, FAKE_PNG_B64
 
 
 class MockHubWorkerServer:
-    """Thread-hosted aiohttp mock server implementing `video_http` and `qwen_http`."""
+    """Thread-hosted aiohttp mock server implementing `video_http`, `qwen_http`, and `openai_http`."""
 
-    def __init__(self, *, auth_token: str = "hub-secret-tok", slow_video: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        auth_token: str = "hub-secret-tok",
+        slow_video: bool = False,
+        oom_count: int = 0,
+        degraded_mode: bool = False,
+        offload_mode: str = "model",
+        active_limits: Optional[Dict[str, Any]] = None,
+        vram_free_gb: float = 18.0,
+        vram_bump_gb: float = 0.0,
+    ) -> None:
         self.auth_token = auth_token
         self.slow_video = slow_video
+        self.oom_count = oom_count
+        self.last_oom_at = "2026-11-29T12:00:00Z" if oom_count > 0 else None
+        self.degraded_mode = degraded_mode
+        self.offload_mode = offload_mode
+        self.active_limits = dict(active_limits or {})
+        self.vram_free_gb = float(vram_free_gb)
+        self.vram_bump_gb = float(vram_bump_gb)
         self.base_url = ""
         self.generate_requests: List[Dict[str, Any]] = []
+        self.chat_requests: List[Dict[str, Any]] = []
         self.cancel_requests: List[str] = []
         self.jobs: Dict[str, Dict[str, Any]] = {}
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -151,6 +174,8 @@ class MockHubWorkerServer:
         app.router.add_get("/system_stats", self._handle_system_stats)
         app.router.add_get("/queue", self._handle_queue)
         app.router.add_post("/generate", self._handle_generate)
+        app.router.add_get("/v1/models", self._handle_v1_models)
+        app.router.add_post("/v1/chat/completions", self._handle_v1_chat)
         app.router.add_get("/jobs/{job_id}", self._handle_job_status)
         app.router.add_get("/result/{job_id}", self._handle_job_result)
         app.router.add_post("/cancel/{job_id}", self._handle_job_cancel)
@@ -177,7 +202,17 @@ class MockHubWorkerServer:
 
     async def _handle_health(self, request: web.Request) -> web.Response:
         return web.json_response(
-            {"status": "ok", "service": "hub-mock-worker", "queue_running": 0, "queue_pending": 0}
+            {
+                "status": "ok",
+                "service": "hub-mock-worker",
+                "queue_running": 0,
+                "queue_pending": 0,
+                "oom_count": self.oom_count,
+                "last_oom_at": self.last_oom_at,
+                "degraded_mode": self.degraded_mode,
+                "offload_mode": self.offload_mode,
+                "active_limits": self.active_limits,
+            }
         )
 
     async def _handle_system_stats(self, request: web.Request) -> web.Response:
@@ -191,11 +226,39 @@ class MockHubWorkerServer:
                         "name": "cuda:0 NVIDIA L4",
                         "type": "cuda",
                         "vram_total": 22 * (1024**3),
-                        "vram_free": 18 * (1024**3),
+                        "vram_free": int(max(1.0, self.vram_free_gb) * (1024**3)),
                     }
                 ],
                 "queue_running": 0,
                 "queue_pending": 0,
+                "oom_count": self.oom_count,
+                "last_oom_at": self.last_oom_at,
+                "degraded_mode": self.degraded_mode,
+                "offload_mode": self.offload_mode,
+                "active_limits": self.active_limits,
+            }
+        )
+
+    async def _handle_v1_models(self, request: web.Request) -> web.Response:
+        if not self._authorized(request):
+            return web.json_response({"detail": "unauthorized"}, status=401)
+        return web.json_response({"object": "list", "data": [{"id": "qwen2.5:3b", "object": "model"}]})
+
+    async def _handle_v1_chat(self, request: web.Request) -> web.Response:
+        if not self._authorized(request):
+            return web.json_response({"detail": "unauthorized"}, status=401)
+        body = await request.json()
+        with self._lock:
+            self.chat_requests.append(body)
+            if self.vram_bump_gb > 0:
+                self.vram_free_gb = max(1.0, self.vram_free_gb - self.vram_bump_gb)
+        return web.json_response(
+            {
+                "id": "chatcmpl-smoke",
+                "object": "chat.completion",
+                "model": body.get("model") or "qwen2.5:3b",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 4, "completion_tokens": 1, "total_tokens": 5},
             }
         )
 
@@ -210,6 +273,8 @@ class MockHubWorkerServer:
         body = await request.json()
         with self._lock:
             self.generate_requests.append(body)
+            if self.vram_bump_gb > 0:
+                self.vram_free_gb = max(1.0, self.vram_free_gb - self.vram_bump_gb)
 
         # Differentiate video_http (has frames/num_frames/fps/duration) vs qwen_http image
         is_video = any(k in body for k in ("frames", "num_frames", "fps", "duration"))
@@ -1131,7 +1196,7 @@ class TestModelHubApiAndVideoE2E(unittest.TestCase):
             detect_cli=False,
             start_background_loops=False,
         )
-        self._client_cm = TestClient(self.app)
+        self._client_cm = local_test_client(self.app)
         self.client = self._client_cm.__enter__()
         self.addCleanup(self._client_cm.__exit__, None, None, None)
 
@@ -1487,7 +1552,7 @@ class TestModelHubGen1Features(unittest.TestCase):
             detect_cli=False,
             start_background_loops=False,
         )
-        self._client_cm = TestClient(self.app)
+        self._client_cm = local_test_client(self.app)
         self.client = self._client_cm.__enter__()
         self.addCleanup(self._client_cm.__exit__, None, None, None)
 
@@ -1847,7 +1912,7 @@ class TestModelHubGen2Features(unittest.TestCase):
             detect_cli=False,
             start_background_loops=False,
         )
-        self._client_cm = TestClient(self.app)
+        self._client_cm = local_test_client(self.app)
         self.client = self._client_cm.__enter__()
         self.addCleanup(self._client_cm.__exit__, None, None, None)
 
@@ -2129,6 +2194,458 @@ class TestModelHubGen2Features(unittest.TestCase):
             serialized = json.dumps(sc_ok)
             self.assertNotIn("hf_top_secret_token_999", serialized)
             self.assertEqual(len(self.db.list_custom_recipes()), 0)
+
+
+# ---------------------------------------------------------------------------
+# 7. Iteration 3 (Gen 3) Verification: ENOSPC, HF_ENDPOINT, OOM Self-Healing,
+#    Smoke Test, Apply-Safe-Limits Hot Restart, Config Backup & PR #1 Guard
+# ---------------------------------------------------------------------------
+
+
+class TestModelHubGen3Features(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp_dir = Path(self._tmp.name)
+        self.db_path = self.tmp_dir / "hub_gen3.db"
+        self.outputs_dir = self.tmp_dir / "outputs"
+        self.outputs_dir.mkdir(parents=True, exist_ok=True)
+
+        self.db = Database(self.db_path)
+        self.db.seed_defaults(detect_cli=False, outputs_dir=self.outputs_dir)
+        set_db(self.db)
+        self.rate_limiter = RateLimiter()
+        set_rate_limiter(self.rate_limiter)
+        self.webhooks = WebhookDispatcher(db=self.db, timeout=5.0)
+        set_webhook_dispatcher(self.webhooks)
+        self.router = GatewayRouter(
+            db=self.db,
+            outputs_dir=self.outputs_dir,
+            rate_limiter=self.rate_limiter,
+            webhook_dispatcher=self.webhooks,
+        )
+        set_router(self.router)
+        self.manager = ColabManager(db=self.db, colab_bin="colab")
+        set_colab_manager(self.manager)
+
+        self.app = create_app(
+            db_path=None,
+            auto_seed=False,
+            detect_cli=False,
+            start_background_loops=False,
+        )
+        self._client_cm = local_test_client(self.app)
+        self.client = self._client_cm.__enter__()
+        self.addCleanup(self._client_cm.__exit__, None, None, None)
+
+        self.api_key = self.db.create_api_key(ApiKeyCreate(name="hub-gen3-key")).key
+        self.auth_headers = {"Authorization": f"Bearer {self.api_key}"}
+
+    def tearDown(self) -> None:
+        self.rate_limiter.reset_all()
+
+    def test_gen3_enospc_guard_hf_endpoint_hot_restart_and_apply_safer_limits(self) -> None:
+        # 1. apply_safer_vram_limits across all 4 runtime families
+        lim_ol = apply_safer_vram_limits(
+            {"vram_limits": {"num_ctx": 8192, "num_parallel": 4, "max_loaded_models": 2}},
+            gpu_tier="T4",
+            modality="text",
+            runtime_id="hub-llm-ollama",
+        )
+        self.assertTrue(lim_ol["tightened"])
+        self.assertLess(lim_ol["num_ctx"], 8192)
+        self.assertEqual(lim_ol["num_parallel"], 1)
+        self.assertEqual(lim_ol["max_loaded_models"], 1)
+        self.assertGreaterEqual(len(lim_ol["changes"]), 1)
+
+        lim_vllm = apply_safer_vram_limits(
+            {"vram_limits": {"gpu_memory_utilization": 0.90, "max_model_len": 8192, "dtype": "fp8", "enforce_eager": False}},
+            gpu_tier="T4",
+            modality="text",
+            runtime_id="hub-llm-vllm",
+        )
+        self.assertTrue(lim_vllm["tightened"])
+        self.assertLessEqual(lim_vllm["gpu_memory_utilization"], 0.84)
+        self.assertLess(lim_vllm["max_model_len"], 8192)
+        self.assertTrue(lim_vllm["enforce_eager"])
+        self.assertEqual(lim_vllm["dtype"], "float16")
+
+        lim_img = apply_safer_vram_limits(
+            {"vram_limits": {"offload_mode": "model", "max_width": 1024, "max_height": 1024, "vae_tiling": False}},
+            gpu_tier="L4",
+            modality="image",
+            runtime_id="hub-image-diffusers",
+        )
+        self.assertTrue(lim_img["tightened"])
+        self.assertEqual(lim_img["offload_mode"], "sequential")
+        self.assertLess(lim_img["max_width"], 1024)
+        self.assertEqual(lim_img["max_width"] % 16, 0)
+        self.assertTrue(lim_img["vae_tiling"])
+        self.assertTrue(lim_img["vae_slicing"])
+
+        lim_vid = apply_safer_vram_limits(
+            {"vram_limits": {"offload_mode": "model", "max_width": 832, "max_height": 480, "max_frames": 49}},
+            gpu_tier="L4",
+            modality="video",
+            runtime_id="hub-video-diffusers",
+        )
+        self.assertTrue(lim_vid["tightened"])
+        self.assertEqual(lim_vid["offload_mode"], "sequential")
+        self.assertLess(lim_vid["max_frames"], 49)
+        self.assertEqual((lim_vid["max_frames"] - 1) % 4, 0)
+
+        # 2. All 4 Hub runtimes: ENOSPC check, HF_ENDPOINT before huggingface_hub import, hot_restart script
+        for rid in HUB_RUNTIME_IDS:
+            cfg = {
+                "hub_source": "huggingface",
+                "hub_repo_id": "Qwen/Qwen2.5-7B-Instruct" if "llm" in rid else "stabilityai/sdxl-turbo",
+                "hf_endpoint": "hf-mirror.com",
+                "disk_required_gb": 18.5,
+            }
+            scripts = get_hub_runtime_scripts(rid, gpu_tier="T4", extra_config=cfg)
+            stage_map = {st: src for st, _f, src in scripts}
+            for st, _f, src in scripts:
+                src.encode("ascii")
+                ast.parse(src)
+
+            dl_src = stage_map["downloading"]
+            self.assertIn("https://hf-mirror.com", dl_src)
+            self.assertIn("HF_ENDPOINT", dl_src)
+            self.assertIn("disk_usage", dl_src)
+            self.assertIn("_check_disk_space_enospc", dl_src)
+            if "huggingface_hub" in dl_src:
+                self.assertLess(dl_src.index("HF_ENDPOINT"), dl_src.index("huggingface_hub"))
+
+            hr_fname, hr_src = get_hub_hot_restart_script(rid, gpu_tier="T4", extra_config=cfg, auth_token="tok-hot-1")
+            self.assertEqual((hr_fname, hr_src), get_hot_restart_script(rid, gpu_tier="T4", extra_config=cfg, auth_token="tok-hot-1"))
+            self.assertTrue(hr_fname.endswith(".py"))
+            hr_src.encode("ascii")
+            ast.parse(hr_src)
+            self.assertIn("0o600", hr_src)
+            self.assertIn("https://hf-mirror.com", hr_src)
+            self.assertIn("cloudflared", hr_src)
+
+        # 3. Execute embedded _check_disk_space_enospc directly (pass vs ENOSPC RuntimeError)
+        dl_vllm = dict((st, src) for st, _f, src in get_hub_runtime_scripts("hub-llm-vllm", gpu_tier="T4", extra_config={"hub_repo_id": "Qwen/Qwen2.5-7B-Instruct", "disk_required_gb": 20.0}))["downloading"]
+        tree = ast.parse(dl_vllm)
+        fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_check_disk_space_enospc")
+        mod_ast = ast.Module(body=[fn_node], type_ignores=[])
+        ns: Dict[str, Any] = {"shutil": __import__("shutil"), "os": __import__("os")}
+        exec(compile(mod_ast, "<enospc_test>", "exec"), ns)
+        check_fn = ns["_check_disk_space_enospc"]
+
+        fake_usage = type("Usage", (), {"total": 200 * 1024**3, "used": 100 * 1024**3, "free": 100 * 1024**3})
+        with patch.object(ns["shutil"], "disk_usage", return_value=fake_usage()):
+            check_fn(20.0, target_path=".")
+
+        low_usage = type("Usage", (), {"total": 200 * 1024**3, "used": 195 * 1024**3, "free": 5 * 1024**3})
+        with patch.object(ns["shutil"], "disk_usage", return_value=low_usage()):
+            with self.assertRaises(RuntimeError) as ctx:
+                check_fn(20.0, target_path=".")
+            self.assertIn("ENOSPC", str(ctx.exception))
+
+        # 4. Regression #113/#114: smart HF ignore_patterns skips onnx/root/fp32 duplicates & prefers variant=fp16
+        img_scripts = dict(
+            (st, src)
+            for st, _f, src in get_hub_runtime_scripts(
+                "hub-image-diffusers",
+                gpu_tier="T4",
+                extra_config={"hub_source": "huggingface", "hub_repo_id": "stabilityai/sdxl-turbo"},
+            )
+        )
+        self.assertIn("_compute_hf_ignore_patterns", img_scripts["downloading"])
+        self.assertIn("ignore_patterns=", img_scripts["downloading"])
+        self.assertIn("_prefer_fp16_variant", img_scripts["starting"])
+        # Regression #115/#116: NEVER eagerly call pipe.upcast_vae() at load time (breaks SDXL needs_upcasting!)
+        self.assertNotIn("pipe.upcast_vae()", img_scripts["starting"])
+        self.assertIn("force_upcast", img_scripts["starting"])
+        # Regression #127/#128: Ollama installer waits on apt lock & ensures zstd idempotently across retries
+        ol_install = dict(
+            (st, src)
+            for st, _f, src in get_hub_runtime_scripts(
+                "hub-llm-ollama",
+                gpu_tier="T4",
+                extra_config={"hub_source": "ollama", "hub_repo_id": "qwen2.5:3b"},
+            )
+        )["installing"]
+        self.assertIn("DPkg::Lock::Timeout", ol_install)
+        self.assertIn("_ensure_zstd", ol_install)
+        tree_ign = ast.parse(img_scripts["downloading"])
+        ign_fn_node = next(n for n in tree_ign.body if isinstance(n, ast.FunctionDef) and n.name == "_compute_hf_ignore_patterns")
+        ign_ns: Dict[str, Any] = {"os": __import__("os"), "re": __import__("re")}
+        exec(compile(ast.Module(body=[ign_fn_node], type_ignores=[]), "<ign_test>", "exec"), ign_ns)
+        fake_sdxl_files = [
+            "model_index.json",
+            "sd_xl_turbo_1.0.safetensors",
+            "sd_xl_turbo_1.0_fp16.safetensors",
+            "unet/config.json",
+            "unet/diffusion_pytorch_model.safetensors",
+            "unet/diffusion_pytorch_model.fp16.safetensors",
+            "unet/model.onnx_data",
+            "text_encoder/model.safetensors",
+            "text_encoder/model.fp16.safetensors",
+            "vae/diffusion_pytorch_model.safetensors",
+            "vae/diffusion_pytorch_model.fp16.safetensors",
+        ]
+        fake_hf_mod = type("HFMod", (), {"HfApi": lambda token=None: type("Api", (), {"list_repo_files": lambda self, repo_id: fake_sdxl_files})()})
+        with patch.dict("sys.modules", {"huggingface_hub": fake_hf_mod}):
+            ignores = ign_ns["_compute_hf_ignore_patterns"]("stabilityai/sdxl-turbo", is_diffusers=True, prefer_fp16=True)
+        self.assertIn("sd_xl_turbo_1.0.safetensors", ignores)
+        self.assertIn("sd_xl_turbo_1.0_fp16.safetensors", ignores)
+        self.assertIn("unet/diffusion_pytorch_model.safetensors", ignores)
+        self.assertNotIn("unet/diffusion_pytorch_model.fp16.safetensors", ignores)
+        self.assertIn("*.onnx_data", ignores)
+
+        # 5. Built-in recipe scripts also propagate hf_endpoint cleanly & pure-ASCII
+        builtin_scripts = get_recipe_scripts("qwen-image-2.1", gpu_tier="L4", extra_config={"hf_endpoint": "https://hf-mirror.com"})
+        for st, _f, src in builtin_scripts:
+            src.encode("ascii")
+            ast.parse(src)
+            if st in ("downloading", "starting"):
+                self.assertIn("HF_ENDPOINT", src)
+                self.assertIn("https://hf-mirror.com", src)
+
+    def test_gen3_oom_telemetry_propagation_smoke_test_and_apply_safe_limits_hot_restart(self) -> None:
+        worker = MockHubWorkerServer(
+            auth_token="gen3-tok-77",
+            oom_count=2,
+            degraded_mode=True,
+            offload_mode="sequential",
+            active_limits={"max_width": 768, "max_height": 768, "offload_mode": "sequential"},
+            vram_free_gb=16.0,
+            vram_bump_gb=1.5,
+        )
+        base_url = worker.start()
+        try:
+            # Create nodes for all 3 modalities backed by MockHubWorkerServer
+            n_img = self.db.create_node(
+                {
+                    "name": "Gen3 Image Node",
+                    "source": "colab",
+                    "recipe_id": "hub-image-diffusers",
+                    "backend_type": "qwen_http",
+                    "gpu_tier": "T4",
+                    "public_url": base_url,
+                    "colab_endpoint": "m-s-fake-ep-1",
+                    "colab_session_name": "gen3-img-sess",
+                    "status": "online",
+                    "models": ["sdxl-turbo"],
+                    "extra_config": {
+                        "auth_token": "gen3-tok-77",
+                        "hub_source": "huggingface",
+                        "hub_repo_id": "stabilityai/sdxl-turbo",
+                        "hub_modality": "image",
+                        "served_model_name": "sdxl-turbo",
+                        "vram_limits": {"offload_mode": "model", "max_width": 1024, "max_height": 1024},
+                    },
+                }
+            )
+            n_llm = self.db.create_node(
+                {
+                    "name": "Gen3 LLM Node",
+                    "source": "manual",
+                    "recipe_id": "hub-llm-ollama",
+                    "backend_type": "openai_http",
+                    "gpu_tier": "T4",
+                    "public_url": base_url,
+                    "status": "online",
+                    "models": ["qwen2.5:3b"],
+                    "extra_config": {"auth_token": "gen3-tok-77", "served_model_name": "qwen2.5:3b"},
+                }
+            )
+            n_vid = self.db.create_node(
+                {
+                    "name": "Gen3 Video Node",
+                    "source": "manual",
+                    "recipe_id": "hub-video-diffusers",
+                    "backend_type": "video_http",
+                    "gpu_tier": "L4",
+                    "public_url": base_url,
+                    "status": "online",
+                    "models": ["wan2.1-t2v-1.3b"],
+                    "extra_config": {"auth_token": "gen3-tok-77", "served_model_name": "wan2.1-t2v-1.3b"},
+                }
+            )
+
+            # 1. Health probe extracts OOM telemetry & surfaces top-level fields on /admin/api/nodes
+            r_h = self.client.post(f"/admin/api/nodes/{n_img.id}/health")
+            self.assertEqual(r_h.status_code, 200)
+            r_nodes = self.client.get("/admin/api/nodes")
+            self.assertEqual(r_nodes.status_code, 200)
+            img_view = next(x for x in r_nodes.json()["items"] if x["id"] == n_img.id)
+            self.assertEqual(img_view["oom_count"], 2)
+            self.assertTrue(img_view["degraded_mode"])
+            self.assertEqual(img_view["offload_mode"], "sequential")
+            self.assertEqual(img_view["active_limits"]["max_width"], 768)
+            self.assertNotIn("gen3-tok-77", json.dumps(img_view["extra_config"].get("_runtime_telemetry") or {}))
+            # Verify MCP list_gpu_nodes surfaces OOM telemetry while redacting auth_token!
+            r_mcp_nodes = self.client.post(
+                "/mcp",
+                headers=self.auth_headers,
+                json={"jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": {"name": "list_gpu_nodes", "arguments": {}}},
+            )
+            self.assertEqual(r_mcp_nodes.status_code, 200)
+            mcp_text = json.dumps(r_mcp_nodes.json()["result"]["structuredContent"])
+            self.assertNotIn("gen3-tok-77", mcp_text)
+            self.assertIn('"degraded_mode": true', mcp_text.lower())
+
+            # 2. POST /admin/api/nodes/{id}/smoke-test across all 3 modalities!
+            r_sm_img = self.client.post(f"/admin/api/nodes/{n_img.id}/smoke-test")
+            self.assertEqual(r_sm_img.status_code, 200)
+            sm_img = r_sm_img.json()
+            self.assertTrue(sm_img["ok"])
+            self.assertEqual(sm_img["modality"], "image")
+            self.assertGreaterEqual(sm_img["latency_ms"], 0)
+            self.assertIsNotNone(sm_img["vram_before_gb"])
+            self.assertIsNotNone(sm_img["vram_after_gb"])
+            self.assertGreater(sm_img["vram_delta_gb"], 0.0)
+            self.assertEqual(sm_img["oom_count"], 2)
+            self.assertTrue(sm_img["degraded_mode"])
+            # sdxl-turbo smoke test should use guidance_scale=0.0 & 4 steps
+            self.assertEqual(worker.generate_requests[-1]["steps"], 4)
+            self.assertEqual(worker.generate_requests[-1]["guidance_scale"], 0.0)
+
+            r_sm_llm = self.client.post(f"/admin/api/nodes/{n_llm.id}/smoke-test")
+            self.assertEqual(r_sm_llm.status_code, 200)
+            sm_llm = r_sm_llm.json()
+            self.assertTrue(sm_llm["ok"])
+            self.assertEqual(sm_llm["modality"], "text")
+            self.assertIn("OK", str(sm_llm.get("sample_output") or ""))
+
+            r_sm_vid = self.client.post(f"/admin/api/nodes/{n_vid.id}/smoke-test")
+            self.assertEqual(r_sm_vid.status_code, 200)
+            sm_vid = r_sm_vid.json()
+            self.assertTrue(sm_vid["ok"])
+            self.assertEqual(sm_vid["modality"], "video")
+
+            # Missing node -> 404; node without public_url -> 400
+            self.assertEqual(self.client.post("/admin/api/nodes/nonexistent/smoke-test").status_code, 404)
+            n_nourl = self.db.create_node({"name": "No URL", "source": "manual", "recipe_id": "hub-llm-ollama", "backend_type": "openai_http"})
+            self.assertEqual(self.client.post(f"/admin/api/nodes/{n_nourl.id}/smoke-test").status_code, 400)
+
+            # 3. POST /admin/api/nodes/{id}/apply-safe-limits hot-restarts ONLY worker on SAME Colab VM
+            self.db.update_node(n_img.id, circuit_state="open", circuit_failures=3)
+            exec_calls: List[str] = []
+            assign_calls = 0
+            unassign_calls = 0
+
+            class _FakeExecResult:
+                ok = True
+                stdout = f"TUNNEL_URL={base_url}\n"
+                stderr = ""
+                traceback = ""
+
+            def _fake_exec(node, code, **kwargs):
+                exec_calls.append(code)
+                return _FakeExecResult()
+
+            def _fail_assign(*a, **k):
+                nonlocal assign_calls
+                assign_calls += 1
+                raise AssertionError("apply-safe-limits must NOT re-provision Colab VM!")
+
+            def _fail_unassign(*a, **k):
+                nonlocal unassign_calls
+                unassign_calls += 1
+                raise AssertionError("apply-safe-limits must NOT unassign Colab VM!")
+
+            acc = self.db.get_default_account()
+            with (
+                patch("colab2api.colab_manager.SCRIPTS_DIR", self.tmp_dir / "scripts"),
+                patch.object(self.manager, "_can_use_engine", return_value=True),
+                patch.object(self.db, "get_default_account", return_value=acc or type("Acc", (), {"id": "acc-default"})()),
+                patch.object(self.manager.engine, "exec_code", side_effect=_fake_exec),
+                patch.object(self.manager.engine, "assign_runtime", side_effect=_fail_assign),
+                patch.object(self.manager.engine, "unassign_runtime", side_effect=_fail_unassign),
+            ):
+                r_safe = self.client.post(f"/admin/api/nodes/{n_img.id}/apply-safe-limits")
+            self.assertEqual(r_safe.status_code, 200)
+            s_body = r_safe.json()
+            self.assertTrue(s_body["ok"])
+            self.assertTrue(s_body["restarted_remote"])
+            self.assertEqual(len(exec_calls), 1)
+            self.assertEqual(assign_calls, 0)
+            self.assertEqual(unassign_calls, 0)
+            self.assertEqual(s_body["vram_limits"]["offload_mode"], "sequential")
+            self.assertLess(s_body["vram_limits"]["max_width"], 1024)
+            self.assertEqual(s_body["node"]["circuit_state"], "closed")
+            self.assertFalse(s_body["node"]["degraded_mode"])
+            self.assertEqual(s_body["node"]["oom_count"], 0)
+        finally:
+            worker.stop()
+
+    def test_gen3_settings_hf_endpoint_config_io_roundtrip_and_pr1_hub_auth_guard(self) -> None:
+        # 1. Settings hf_endpoint normalization & validation
+        r_bad = self.client.put("/admin/api/settings", json={"hf_endpoint": "https://bad url with spaces"})
+        self.assertEqual(r_bad.status_code, 400)
+
+        r_set = self.client.put(
+            "/admin/api/settings",
+            json={"hf_endpoint": "hf-mirror.com/", "vram_high_watermark_pct": 88.0},
+        )
+        self.assertEqual(r_set.status_code, 200)
+        self.assertEqual(r_set.json()["hf_endpoint"], "https://hf-mirror.com")
+        self.assertEqual(r_set.json()["vram_high_watermark_pct"], 88.0)
+
+        # 2. Seed bookmark with secret token inside config -> export strips secrets & includes hub_bookmarks!
+        r_bm = self.client.post(
+            "/admin/api/hub/bookmarks",
+            json={
+                "source": "ollama",
+                "repo_id": "qwen3:4b",
+                "name": "Qwen3 4B",
+                "modality": "text",
+                "runtime_id": "hub-llm-ollama",
+                "preferred_gpu": "T4",
+                "precision": "q4_k_m",
+                "is_starred": True,
+                "config": {"hub_token": "hf_super_secret_should_strip", "context_length": 4096},
+            },
+        )
+        self.assertEqual(r_bm.status_code, 200)
+        bm_id = r_bm.json()["bookmark"]["id"]
+
+        r_exp = self.client.get("/admin/api/config/export")
+        self.assertEqual(r_exp.status_code, 200)
+        bundle = r_exp.json()
+        self.assertEqual(bundle["settings"]["hf_endpoint"], "https://hf-mirror.com")
+        self.assertEqual(bundle["settings"]["vram_high_watermark_pct"], 88.0)
+        self.assertEqual(len(bundle.get("hub_bookmarks") or []), 1)
+        self.assertNotIn("hf_super_secret_should_strip", json.dumps(bundle))
+
+        # Wipe bookmark & reset settings, then verify dry_run + atomic restore!
+        self.assertEqual(self.client.delete(f"/admin/api/hub/bookmarks/{bm_id}").status_code, 200)
+        self.assertEqual(self.client.put("/admin/api/settings", json={"hf_endpoint": "", "vram_high_watermark_pct": 92.0}).status_code, 200)
+        self.assertEqual(len(self.client.get("/admin/api/hub/bookmarks").json()["items"]), 0)
+
+        r_dry = self.client.post("/admin/api/config/import", json={"bundle": bundle, "mode": "merge", "dry_run": True})
+        self.assertEqual(r_dry.status_code, 200)
+        self.assertTrue(r_dry.json()["dry_run"])
+        self.assertEqual(len(self.client.get("/admin/api/hub/bookmarks").json()["items"]), 0)
+
+        r_imp = self.client.post("/admin/api/config/import", json={"bundle": bundle, "mode": "merge", "dry_run": False})
+        self.assertEqual(r_imp.status_code, 200)
+        self.assertEqual(self.client.get("/admin/api/settings").json()["hf_endpoint"], "https://hf-mirror.com")
+        self.assertEqual(self.client.get("/admin/api/settings").json()["vram_high_watermark_pct"], 88.0)
+        restored_bms = self.client.get("/admin/api/hub/bookmarks").json()["items"]
+        self.assertEqual(len(restored_bms), 1)
+        self.assertEqual(restored_bms[0]["repo_id"], "qwen3:4b")
+        self.assertTrue(restored_bms[0]["is_starred"])
+        self.assertEqual(len(self.db.list_custom_recipes()), 0)
+
+        # 3. PR #1 Security Guard on /admin/api/hub/* and Gen 3 node control endpoints:
+        # Non-loopback client (default Starlette TestClient peer="testclient", Host="testserver") MUST be blocked (401/403)!
+        with TestClient(self.app) as remote_client:
+            for method, path, body in (
+                ("GET", "/admin/api/hub/search", None),
+                ("POST", "/admin/api/hub/estimate", {"modality": "text", "repo_id": "qwen2.5:3b", "selected_gpu": "T4"}),
+                ("POST", "/admin/api/hub/deploy", {"source": "ollama", "repo_id": "qwen2.5:3b", "gpu_tier": "T4", "auto_deploy": False}),
+                ("GET", "/admin/api/hub/bookmarks", None),
+                ("POST", "/admin/api/nodes/node-x/smoke-test", {}),
+                ("POST", "/admin/api/nodes/node-x/apply-safe-limits", {}),
+            ):
+                resp = remote_client.request(method, path, json=body) if body is not None else remote_client.request(method, path)
+                self.assertIn(resp.status_code, (401, 403), f"{method} {path} should be rejected for non-loopback client, got {resp.status_code}")
 
 
 if __name__ == "__main__":

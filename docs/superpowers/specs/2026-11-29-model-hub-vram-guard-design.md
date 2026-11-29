@@ -2,7 +2,7 @@
 
 - **Date:** 2026-11-29
 - **Project:** Colab2API
-- **Status:** Stage 0 Base Plan (Active Implementation) + 3 Planned Expansive Iterations
+- **Status:** Stage 0 Base Plan + Iterations 1, 2, 3 (Gen 3 of 3) Implemented
 - **Target Surface:** Linux production servers (with clean Windows developer host compatibility)
 
 ---
@@ -118,7 +118,18 @@ All generated remote scripts are strictly **100% pure ASCII**, verified via `src
 - **Persistent Hub Bookmarks & Deploy History + MCP 10-Tool Expansion + Tri-Modal Studio Playground (Integration & Frontend)**:
   - Independent `hub_bookmarks` SQLite table (0 pollution of `custom_recipes`), `/admin/api/hub/bookmarks` CRUD, 3 new MCP tools (`search_model_hub`, `estimate_model_vram`, `deploy_hub_model`), GPU budget chips, Bookmarks/Recent strip, Resource Plan panel in `#modalHubDeploy`, and LLM SSE Chat + `video_http` Video tabs in Studio Playground.
 
-### Iteration 3: Ecosystem Expansion & Multi-Modal Serving
-- **Bookmarks & Deployment History:** Save favorite Hub models and one-click re-deploy past Hub configurations without polluting `custom_recipes`.
-- **Audio & Embedding Modalities:** Add `hub-audio-diffusers` / TTS / Whisper (`modality="audio"`) and high-throughput TEI/vLLM embedding runtimes (`modality="embedding"`).
-- **Cost-Optimal Placement Advisor:** Combine live Colab account CU balances, `estimated_cu_per_hr`, active assignment counts, and VRAM matrix fit to recommend the optimal `(account_id, gpu_tier, quantization)` tuple automatically.
+### Iteration 3 (Gen 3 — Implemented): Production Hardening, Self-Healing OOM Telemetry, Remote ENOSPC Guard, `HF_ENDPOINT` Mirror & Hot Safe-Limit Re-Apply
+- **Remote Disk ENOSPC Pre-Check (`hub_runtimes.py`)**:
+  - All 4 Hub download scripts (`hub-llm-vllm`, `hub-llm-ollama`, `hub-image-diffusers`, `hub-video-diffusers`) run `_check_disk_space_enospc(DISK_REQUIRED_GB)` via `shutil.disk_usage('/content')` before downloading or Drive-staging (skipped when already cached locally), failing fast with a Chinese `[ENOSPC]` error encoded strictly via pure-ASCII `ascii(...)` literals.
+  - `disk_required_gb` is resolved automatically from `extra_config["disk_required_gb"]`, `extra_config["resource_plan"]["disk_required_gb"]`, or `extra_config["vram_estimate_summary"]["disk_required_gb"]`.
+- **`HF_ENDPOINT` Mirror Acceleration (`hub_runtimes.py` & `GatewaySettings`)**:
+  - `extra_config["hf_endpoint"]` (auto-prefixed with `https://` if scheme omitted, defaulted from `GatewaySettings.hf_endpoint`) is injected into `os.environ["HF_ENDPOINT"]` **before** importing `huggingface_hub` in all 4 download scripts and forwarded into all spawned worker process environments (`vLLM`, `Ollama` proxy, `Image`, `Video`).
+- **Self-Healing Runtime OOM Telemetry & T4 SDXL Float16 Fix (`hub_runtimes.py`)**:
+  - `hub-image-diffusers` (`:8191`) and `hub-video-diffusers` (`:8192`) track `oom_count`, `last_oom_at` (UTC ISO8601), `degraded_mode` (`bool`), `offload_mode`, and `active_limits`. On `torch.cuda.OutOfMemoryError`, workers escalate offload (`cuda -> model -> sequential`), shrink active resolution/frames caps by 25% (aligned to 16 / `4k+1`), run `gc.collect()` + `torch.cuda.empty_cache()`, record telemetry, and automatically retry.
+  - `hub-llm-ollama` (`:8193`) tracks OOM upstream failures and exposes the same unified telemetry fields (`oom_count`, `last_oom_at`, `degraded_mode`, `offload_mode`, `active_limits`) on **both** `GET /health` and `GET /system_stats` across all Hub workers.
+  - `hub-image-diffusers` ensures `vae.config.force_upcast=True` (without eager `pipe.upcast_vae()` at load time, preserving Diffusers' native `needs_upcasting` path so VAE + latents upcast together cleanly in `torch.float16` on Tesla T4 `sm_75`), passes smart `ignore_patterns` to HF `snapshot_download()` (skipping `.onnx`/`.onnx_data`, root checkpoint duplicates, and redundant fp32 siblings), auto-selects `variant="fp16"` when fp16 weights exist, and defaults `sdxl-turbo`/`sd-turbo`/`schnell` to `steps=4, guidance_scale=0.0`.
+- **One-Click Safe-Limit Tightening & Hot Worker Restart (`vram_estimator.py` & `hub_runtimes.py`)**:
+  - `apply_safer_vram_limits(extra_config, gpu_tier, modality, runtime_id) -> Dict` calculates strictly tighter anti-OOM limits per runtime family (`ollama`, `vllm`, `diffusers_image`, `diffusers_video`) with `tightened=True` and human-readable `changes`.
+  - `get_hub_hot_restart_script(recipe_id, *, gpu_tier, extra_config, auth_token=None)` returns the pure-ASCII worker+tunnel hot-restart script so `POST /admin/api/nodes/{node_id}/apply-safe-limits` reapplies tighter limits on the **same** live Colab VM without re-installing packages or re-downloading weights.
+- **Integration, Backup & Security Alignment (Integration / Frontend / QA)**:
+  - `POST /admin/api/nodes/{node_id}/smoke-test` (tri-modal quick probe), `POST /admin/api/nodes/{node_id}/apply-safe-limits`, `GatewaySettings.hf_endpoint` + `config_io.py` export/import of `hub_bookmarks`, `hf_endpoint`, and `vram_high_watermark_pct`, OOM/Degraded pills & quick actions in Nodes/Hub UI, and full alignment with PR #1 local-host / admin-token security hardening.

@@ -123,9 +123,12 @@ def _extract_http_status(exc_or_text: Any) -> Optional[int]:
         status = getattr(resp, "status_code", None)
         if status is not None:
             return int(status)
+        direct_status = getattr(exc_or_text, "status_code", None)
+        if isinstance(direct_status, int):
+            return int(direct_status)
 
     low = str(exc_or_text or "").lower()
-    for code in (503, 504, 502, 412, 400, 401, 403, 429):
+    for code in (503, 504, 502, 412, 400, 401, 403, 404, 429):
         if f" {code}" in low or f"http {code}" in low or f"({code})" in low or f"status {code}" in low:
             return code
     if "service unavailable" in low:
@@ -256,20 +259,53 @@ def _create_keepalive_runtime(
     )
 
 
-def _is_transient_runtime_error(exc: Exception) -> bool:
+def _is_transient_runtime_error(exc: Exception, *, _seen: Optional[set] = None) -> bool:
     """Return True for transient Jupyter WebSocket / transport / dead-kernel disconnects."""
     if isinstance(exc, RuntimePreemptedError):
         return False
-    if isinstance(exc, (requests.exceptions.Timeout, requests.exceptions.ConnectionError, TimeoutError, ConnectionError)):
+    seen = _seen if _seen is not None else set()
+    exc_id = id(exc)
+    if exc_id in seen or len(seen) > 8:
+        return False
+    seen.add(exc_id)
+
+    status = _extract_http_status(exc)
+    if status in (401, 403, 404):
+        return False
+
+    cls_name = type(exc).__name__.lower()
+    cls_mod = (type(exc).__module__ or "").lower()
+    if "websocket" in cls_name or cls_mod.startswith("websocket"):
         return True
+
+    if isinstance(
+        exc,
+        (
+            requests.exceptions.Timeout,
+            requests.exceptions.ConnectionError,
+            TimeoutError,
+            ConnectionError,
+        ),
+    ):
+        return True
+
     low = str(exc or "").lower()
-    return any(
+    if any(
         tok in low
         for tok in (
+            "socket is already closed",
+            "socket is closed",
+            "connection is already closed",
+            "connection closed",
+            "unexpected eof",
+            "handshake status 502",
+            "handshake status 503",
+            "handshake status 504",
             "connection was lost",
             "kernel dead",
             "kernel restarting",
             "connection reset",
+            "connection aborted",
             "broken pipe",
             "websocket",
             "timed out",
@@ -277,10 +313,111 @@ def _is_transient_runtime_error(exc: Exception) -> bool:
             "connecttimeout",
             "no attribute 'sock'",
             "remote end closed",
+            "eof occurred",
+            "10053",
+            "10054",
             "bad gateway",
             "service unavailable",
         )
-    )
+    ):
+        return True
+
+    cause = getattr(exc, "__cause__", None)
+    if isinstance(cause, Exception) and _is_transient_runtime_error(cause, _seen=seen):
+        return True
+    ctx = getattr(exc, "__context__", None)
+    if isinstance(ctx, Exception) and _is_transient_runtime_error(ctx, _seen=seen):
+        return True
+    return False
+
+
+def _is_transient_http_error(exc: Exception) -> bool:
+    """Return True for transient socket/proxy/5xx transport errors safe to retry on read/idempotent calls."""
+    if isinstance(exc, (FileNotFoundError, PermissionError, ValueError, KeyError, RuntimePreemptedError)):
+        return False
+    low = str(exc or "").lower()
+    if any(
+        tok in low
+        for tok in (
+            "nameresolutionerror",
+            "failed to resolve",
+            "getaddrinfo failed",
+            "nodename nor servname",
+            "name or service not known",
+        )
+    ):
+        return False
+    status = _extract_http_status(exc)
+    if status is not None:
+        if status in (400, 401, 403, 404, 412):
+            return False
+        if status in (408, 429, 500, 502, 503, 504):
+            return True
+    if isinstance(
+        exc,
+        (
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+            requests.exceptions.ChunkedEncodingError,
+            ConnectionError,
+            TimeoutError,
+        ),
+    ):
+        return True
+    if any(
+        tok in low
+        for tok in (
+            "connection aborted",
+            "connection reset",
+            "remote end closed",
+            "remotedisconnected",
+            "broken pipe",
+            "timed out",
+            "readtimeout",
+            "connecttimeout",
+            "eof occurred",
+            "protocolerror",
+            "10053",
+            "10054",
+            "bad gateway",
+            "service unavailable",
+            "gateway timeout",
+        )
+    ):
+        return True
+    return False
+
+
+def _call_with_transient_retry(
+    fn: Callable[[], Any],
+    *,
+    op_name: str,
+    attempts: int = 3,
+    delays: Tuple[float, ...] = (0.8, 1.6),
+) -> Any:
+    """Execute a synchronous Colab HTTP/Contents call with brief backoff on transient socket resets."""
+    total = max(1, int(attempts))
+    last_exc: Optional[Exception] = None
+    for idx in range(total):
+        try:
+            return fn()
+        except Exception as exc:
+            last_exc = exc
+            if idx + 1 >= total or not _is_transient_http_error(exc):
+                raise
+            delay = delays[min(idx, len(delays) - 1)] if delays else 0.8
+            logger.warning(
+                "[ColabEngine] %s transient transport error (%s); retrying (%d/%d) in %.1fs...",
+                op_name,
+                str(exc)[:180],
+                idx + 2,
+                total,
+                delay,
+            )
+            if delay > 0:
+                time.sleep(delay)
+    assert last_exc is not None
+    raise last_exc
 
 
 def format_colab_provision_error(
@@ -616,8 +753,10 @@ class ColabEngine:
 
     def get_usage(self, account: AccountRecord) -> Dict[str, Any]:
         """Fetch live Colab CU balance, hourly burn rate, and active assignment count."""
-        client = self.build_client(account)
-        info = client.get_consumption_user_info()
+        info = _call_with_transient_retry(
+            lambda: self.build_client(account).get_consumption_user_info(),
+            op_name="get_usage",
+        )
         return {
             "balance_cu": float(info.paid_compute_units_balance),
             "usage_rate_cu_hr": float(info.consumption_rate_hourly),
@@ -626,8 +765,12 @@ class ColabEngine:
 
     def list_assignments(self, account: AccountRecord) -> List[Any]:
         """List all server-side Colab runtime assignments for ``account``."""
-        client = self.build_client(account)
-        return list(client.list_assignments())
+        return list(
+            _call_with_transient_retry(
+                lambda: self.build_client(account).list_assignments(),
+                op_name="list_assignments",
+            )
+        )
 
     def assign_runtime(
         self,
@@ -1009,8 +1152,10 @@ class ColabEngine:
             except Exception as exc:
                 logger.debug("Best-effort kernel shutdown before unassign failed: %s", exc)
 
-        client = self.build_client(account)
-        client.unassign(endpoint)
+        _call_with_transient_retry(
+            lambda: self.build_client(account).unassign(endpoint),
+            op_name=f"unassign({endpoint})",
+        )
         return True
 
     # ------------------------------------------------------------------
@@ -1879,13 +2024,17 @@ class ColabEngine:
             url=proxy_url,
             endpoint=endpoint,
         )
-        client = ContentsClient(sess)
         for remote_path in candidate_paths:
             tmp_path: Optional[str] = None
             try:
                 with tempfile.NamedTemporaryFile(delete=False) as tf:
                     tmp_path = tf.name
-                client.download(remote_path, tmp_path)
+                _call_with_transient_retry(
+                    lambda rp=remote_path, tp=tmp_path: ContentsClient(sess).download(rp, tp),
+                    op_name=f"probe_remote_file({remote_path})",
+                    attempts=2,
+                    delays=(0.5,),
+                )
                 text = Path(tmp_path).read_text(encoding="utf-8", errors="replace").strip()
                 if text:
                     return text
@@ -1925,13 +2074,17 @@ class ColabEngine:
             url=proxy_url,
             endpoint=endpoint,
         )
-        client = ContentsClient(sess)
         for remote_path in candidates:
             tmp_path: Optional[str] = None
             try:
                 with tempfile.NamedTemporaryFile(delete=False) as tf:
                     tmp_path = tf.name
-                client.download(remote_path, tmp_path)
+                _call_with_transient_retry(
+                    lambda rp=remote_path, tp=tmp_path: ContentsClient(sess).download(rp, tp),
+                    op_name=f"probe_orphan_tunnel({remote_path})",
+                    attempts=2,
+                    delays=(0.5,),
+                )
                 text = Path(tmp_path).read_text(encoding="utf-8", errors="replace").strip()
                 m = _URL_EXTRACT_RE.search(text)
                 if m:

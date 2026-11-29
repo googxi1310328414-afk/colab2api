@@ -1580,6 +1580,16 @@
                       <input type="number" class="input mono" id="settingVramWatermark" value="92" min="50" max="99" step="1" />
                     </div>
                   </div>
+
+                  <div class="setting-item">
+                    <div class="setting-info">
+                      <div class="setting-title">HuggingFace 镜像加速地址 (<code>HF_ENDPOINT</code>)</div>
+                      <div class="setting-desc">用于加速开源模型广场与内置配方拉取 Hugging Face 模型权重（如 <code>https://hf-mirror.com</code>）；留空则直连官方 <code>huggingface.co</code>，并随配置备份一同导入导出。</div>
+                    </div>
+                    <div class="setting-control">
+                      <input type="url" class="input mono" id="settingHfEndpoint" placeholder="例如 https://hf-mirror.com（留空直连官方）" />
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -1591,7 +1601,7 @@
                 <div class="panel-header">
                   <div>
                     <h2 class="panel-title">配置备份与迁移 (Backup &amp; Restore)</h2>
-                    <p class="panel-desc">导出脱敏 JSON 配置包（含设置、分组、模型映射、自定义配方与 Webhook），导入前支持 Dry-Run 差异预览。</p>
+                    <p class="panel-desc">导出脱敏 JSON 配置包（含设置、分组、模型映射、自定义配方、模型广场收藏与 Webhook），导入前支持 Dry-Run 差异预览。</p>
                   </div>
                   <button type="button" class="btn btn-sm btn-primary" id="btnConfigExport">导出脱敏配置 JSON</button>
                 </div>
@@ -1687,6 +1697,7 @@
           <h3 id="drawerNodeName">节点工作台</h3>
           <span class="status-pill" id="drawerNodeStatus">--</span>
           <span class="status-pill pill-online" id="drawerCircuitPill">熔断正常</span>
+          <span class="status-pill pill-error hidden" id="drawerOomPill">OOM 自愈降级</span>
           <span class="status-pill pill-idle" id="drawerSsePill">SSE 连接中</span>
         </div>
         <div class="drawer-sub mono" id="drawerNodeMeta">--</div>
@@ -1728,6 +1739,24 @@
       <div class="drawer-drive-actions">
         <button type="button" class="btn btn-xs btn-primary" id="btnDrawerRetryDeploy">重新部署</button>
       </div>
+    </div>
+
+    <div class="drawer-ops-bar" id="drawerOpsBar">
+      <div class="drawer-ops-info">
+        <span class="drawer-ops-label mono" id="drawerOomDetail">推理冒烟探测与显存自愈</span>
+      </div>
+      <div class="drawer-ops-actions">
+        <button type="button" class="btn btn-xs btn-ghost-dark" id="btnDrawerSmokeTest">推理冒烟自检</button>
+        <button type="button" class="btn btn-xs btn-ghost-dark" id="btnDrawerApplySafeLimits">应用安全显存上限并热重启</button>
+      </div>
+    </div>
+
+    <div class="drawer-smoke-bar hidden" id="drawerSmokeResultBar">
+      <div class="drawer-smoke-copy">
+        <div class="drawer-smoke-head mono" id="drawerSmokeHead">--</div>
+        <div class="drawer-smoke-detail mono" id="drawerSmokeDetail"></div>
+      </div>
+      <button type="button" class="btn btn-xs btn-ghost-dark" id="btnDrawerDismissSmoke" aria-label="收起自检结果">收起</button>
     </div>
 
     <!-- 3-Tab Engineering Console Strip -->

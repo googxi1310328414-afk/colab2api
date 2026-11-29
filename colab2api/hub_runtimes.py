@@ -285,6 +285,129 @@ def _sync_tree(src_root, dst_root):
     return copied
 """
 
+_ENOSPC_MSG_FMT_REPR = ascii(
+    "磁盘空间不足 [ENOSPC]: /content 仅剩 %.1f GB，预计需要 %.1f GB。"
+    "请清理 /content 缓存、开启 Drive 缓存或改用更小量化版本。"
+)
+
+_DISK_ENOSPC_HELPER_SNIPPET = f"""
+def _check_disk_space_enospc(required_gb, target_path="/content"):
+    try:
+        req_gb = float(required_gb or 0.0)
+    except (TypeError, ValueError):
+        req_gb = 0.0
+    if req_gb <= 0.0:
+        return
+    probe = target_path if os.path.exists(target_path) else "/"
+    usage = shutil.disk_usage(probe)
+    free_gb = usage.free / (1024.0 ** 3)
+    print(
+        "[disk-check] %s free=%.1f GB required=%.1f GB" % (probe, free_gb, req_gb),
+        flush=True,
+    )
+    if free_gb < req_gb:
+        msg = {_ENOSPC_MSG_FMT_REPR} % (free_gb, req_gb)
+        print("[ERROR] " + msg, flush=True)
+        raise RuntimeError(msg)
+"""
+
+_HF_SMART_IGNORE_SNIPPET = """
+def _compute_hf_ignore_patterns(repo_id, token="", is_diffusers=False, prefer_fp16=True):
+    ignore = [
+        "*.onnx",
+        "*.onnx_data",
+        "onnx/*",
+        "*/onnx/*",
+        "*.pb",
+        "*.msgpack",
+        "*.h5",
+        "*.ot",
+        "*.tflite",
+        "*openvino*",
+        "*coreml*",
+        "flax_model*",
+        "*/flax_model*",
+        "tf_model*",
+        "*/tf_model*",
+        "*.ckpt",
+    ]
+    base_count = len(ignore)
+    try:
+        from huggingface_hub import HfApi
+
+        api = HfApi(token=(token if token else False))
+        files = list(api.list_repo_files(repo_id=repo_id))
+    except Exception as exc:
+        print("[hub-download] list_repo_files skipped (%s); using baseline ignore_patterns" % exc, flush=True)
+        return ignore
+
+    files_set = set(files)
+    st_files = [f for f in files if f.lower().endswith(".safetensors")]
+    has_model_index = "model_index.json" in files_set
+    has_sub_st = any("/" in f for f in st_files)
+
+    # 1. Per-directory .bin deduplication whenever .safetensors exist in the same folder
+    dirs_with_st = set(os.path.dirname(f) for f in st_files)
+    if dirs_with_st:
+        for f in files:
+            fl = f.lower()
+            base = os.path.basename(fl)
+            if os.path.dirname(f) in dirs_with_st and (fl.endswith(".bin") or fl.endswith(".bin.index.json")):
+                if not base.startswith("tokenizer"):
+                    ignore.append(f)
+
+    # 2. For non-Diffusers LLM repos with root .safetensors, skip redundant original/*.pth checkpoints
+    if not is_diffusers and "" in dirs_with_st:
+        for f in files:
+            fl = f.lower()
+            if fl.startswith("original/") and fl.endswith((".pth", ".pt", ".bin")):
+                ignore.append(f)
+
+    # 3. For Diffusers repos (model_index.json + component subfolders), skip root-level duplicate checkpoints
+    if (is_diffusers or has_model_index) and has_model_index and has_sub_st:
+        for f in files:
+            if "/" not in f and f.lower().endswith((".safetensors", ".ckpt", ".bin", ".pt", ".pth")):
+                ignore.append(f)
+
+    # 4. For Diffusers repos when prefer_fp16=True, skip redundant fp32 siblings when .fp16.safetensors exist
+    if (is_diffusers or has_model_index) and prefer_fp16:
+        fp16_sharded_stems = set()
+        for f in st_files:
+            if f.endswith(".fp16.safetensors"):
+                fp32_sibling = f[: -len(".fp16.safetensors")] + ".safetensors"
+                if fp32_sibling in files_set:
+                    ignore.append(fp32_sibling)
+        for f in files:
+            if f.endswith(".fp16.safetensors.index.json"):
+                stem = f[: -len(".fp16.safetensors.index.json")]
+                fp32_idx = stem + ".safetensors.index.json"
+                if fp32_idx in files_set:
+                    ignore.append(fp32_idx)
+                    fp16_sharded_stems.add(stem)
+        if fp16_sharded_stems:
+            for f in st_files:
+                if ".fp16" in os.path.basename(f):
+                    continue
+                for stem in fp16_sharded_stems:
+                    if f.startswith(stem + "-") and f.endswith(".safetensors"):
+                        ignore.append(f)
+
+    dedup = []
+    seen = set()
+    for pat in ignore:
+        if pat not in seen:
+            seen.add(pat)
+            dedup.append(pat)
+    skipped_exact = max(0, len(dedup) - base_count)
+    if skipped_exact > 0:
+        print(
+            "[hub-download] Smart filter for %s: ignoring %d redundant/duplicate file(s)"
+            % (repo_id, skipped_exact),
+            flush=True,
+        )
+    return dedup
+"""
+
 
 def _extract_hub_opts(extra_config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Normalize Model Hub runtime options and injected `vram_limits` from `extra_config`."""
@@ -311,12 +434,28 @@ def _extract_hub_opts(extra_config: Optional[Dict[str, Any]] = None) -> Dict[str
     except (TypeError, ValueError):
         lora_scale = 0.85
 
+    raw_hf_ep = str(cfg.get("hf_endpoint") or "").strip().rstrip("/")
+    if raw_hf_ep and not (raw_hf_ep.startswith("http://") or raw_hf_ep.startswith("https://")):
+        raw_hf_ep = "https://" + raw_hf_ep
+
+    raw_disk = cfg.get("disk_required_gb")
+    if raw_disk is None and isinstance(cfg.get("resource_plan"), dict):
+        raw_disk = cfg["resource_plan"].get("disk_required_gb")
+    if raw_disk is None and isinstance(cfg.get("vram_estimate_summary"), dict):
+        raw_disk = cfg["vram_estimate_summary"].get("disk_required_gb")
+    try:
+        disk_required_gb = max(0.0, float(raw_disk or 0.0))
+    except (TypeError, ValueError):
+        disk_required_gb = 0.0
+
     return {
         **base,
         "hub_source": hub_source,
         "repo_id": repo_id,
         "served_model_name": served_name,
         "hub_token": hub_token,
+        "hf_endpoint": raw_hf_ep,
+        "disk_required_gb": round(disk_required_gb, 2),
         "file_url": str(cfg.get("file_url") or "").strip(),
         "gguf_filename": str(cfg.get("gguf_filename") or "").strip(),
         "is_single_file": bool(cfg.get("is_single_file", False)),
@@ -392,11 +531,15 @@ def _hub_vllm_download_script(
     repo_id: str,
     use_drive_cache: bool = False,
     hub_token: str = "",
+    hf_endpoint: str = "",
+    disk_required_gb: float = 0.0,
 ) -> str:
     source_repr = ascii(hub_source or "huggingface")
     model_repr = ascii(repo_id or "Qwen/Qwen2.5-7B-Instruct")
     use_drive_repr = repr(bool(use_drive_cache))
     token_repr = ascii(hub_token or "")
+    hf_ep_repr = ascii(hf_endpoint or "")
+    disk_req_val = round(max(0.0, float(disk_required_gb or 0.0)), 2)
     return f"""import os
 import shutil
 import subprocess
@@ -407,6 +550,11 @@ os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 HUB_SOURCE = {source_repr}
 MODEL_ID = {model_repr}
 HUB_TOKEN = {token_repr}
+HF_ENDPOINT = {hf_ep_repr}
+DISK_REQUIRED_GB = {disk_req_val}
+if HF_ENDPOINT:
+    os.environ["HF_ENDPOINT"] = HF_ENDPOINT
+    print("[hub-mirror] Using HF_ENDPOINT=" + HF_ENDPOINT, flush=True)
 if HUB_TOKEN:
     os.environ["HF_TOKEN"] = HUB_TOKEN
     os.environ["HUGGING_FACE_HUB_TOKEN"] = HUB_TOKEN
@@ -424,15 +572,19 @@ slug = MODEL_ID.replace("/", "__").replace(":", "__")
 local_repo = os.path.join(LOCAL_ROOT, slug)
 drive_repo = os.path.join(DRIVE_CACHE_ROOT, slug)
 {_SYNC_TREE_SNIPPET}
+{_DISK_ENOSPC_HELPER_SNIPPET}
+{_HF_SMART_IGNORE_SNIPPET}
 
 t0 = time.time()
 if os.path.isfile(os.path.join(local_repo, "config.json")):
     print("[SKIP existing] %s at %s" % (MODEL_ID, local_repo), flush=True)
 elif DRIVE_READY and os.path.isfile(os.path.join(drive_repo, "config.json")):
+    _check_disk_space_enospc(DISK_REQUIRED_GB)
     print("[DRIVE CACHE HIT] Staging %s -> %s ..." % (MODEL_ID, local_repo), flush=True)
     n_copied = _sync_tree(drive_repo, local_repo)
     print("[STAGED] %s (%d files in %.1fs)" % (MODEL_ID, n_copied, time.time() - t0), flush=True)
 else:
+    _check_disk_space_enospc(DISK_REQUIRED_GB)
     print("[DOWNLOADING] (%s) %s ..." % (HUB_SOURCE, MODEL_ID), flush=True)
     if HUB_SOURCE == "modelscope":
         from modelscope.hub.api import HubApi
@@ -444,10 +596,17 @@ else:
     else:
         from huggingface_hub import snapshot_download
 
+        ignore_pats = _compute_hf_ignore_patterns(
+            MODEL_ID,
+            token=HUB_TOKEN,
+            is_diffusers=False,
+            prefer_fp16=False,
+        )
         local_path = snapshot_download(
             repo_id=MODEL_ID,
             local_dir=local_repo,
             token=(HUB_TOKEN if HUB_TOKEN else False),
+            ignore_patterns=ignore_pats,
         )
     print("[OK] %s cached at %s in %.1fs" % (MODEL_ID, local_path, time.time() - t0), flush=True)
     cache_sub = os.path.join(local_repo, ".cache")
@@ -482,12 +641,14 @@ def _hub_vllm_start_or_refresh_script(
     custom_domain: str,
     auth_token: str,
     hub_token: str,
+    hf_endpoint: str = "",
     refresh_only: bool = False,
 ) -> str:
     model_repr = ascii(repo_id or "Qwen/Qwen2.5-7B-Instruct")
     served_repr = ascii((served_model_name or "").strip() or (repo_id or "Qwen/Qwen2.5-7B-Instruct"))
     auth_token_repr = ascii(auth_token or "")
     hub_token_repr = ascii(hub_token or "")
+    hf_ep_repr = ascii(hf_endpoint or "")
     dtype_repr = ascii(dtype or "auto")
     quant_repr = ascii(quantization or "")
     max_len = max(512, int(max_model_len or 8192))
@@ -546,6 +707,9 @@ MODEL_ID = {model_repr}
 SERVED_MODEL_NAME = {served_repr}
 WORKER_TOKEN = {auth_token_repr}
 HUB_TOKEN = {hub_token_repr}
+HF_ENDPOINT = {hf_ep_repr}
+if HF_ENDPOINT:
+    os.environ["HF_ENDPOINT"] = HF_ENDPOINT
 MAX_MODEL_LEN = {max_len}
 GPU_MEM_UTIL = {gpu_util}
 DTYPE = {dtype_repr}
@@ -656,6 +820,8 @@ def _launch_vllm(log_mode):
         cmd.extend(["--api-key", WORKER_TOKEN])
 
     srv_env = os.environ.copy()
+    if HF_ENDPOINT:
+        srv_env["HF_ENDPOINT"] = HF_ENDPOINT
     if HUB_TOKEN:
         srv_env["HF_TOKEN"] = HUB_TOKEN
         srv_env["HUGGING_FACE_HUB_TOKEN"] = HUB_TOKEN
@@ -722,8 +888,9 @@ WORKER_AUTH_TOKEN = os.environ.get("COLAB2API_WORKER_TOKEN", "").strip()
 OLLAMA_MODEL_NAME = os.environ.get("HUB_OLLAMA_MODEL", "").strip()
 SERVED_MODEL_NAME = os.environ.get("HUB_SERVED_MODEL", OLLAMA_MODEL_NAME or "hub-llm-ollama").strip()
 DEFAULT_NUM_CTX = max(512, int(os.environ.get("HUB_OLLAMA_NUM_CTX", "8192") or "8192"))
+DEFAULT_NUM_PARALLEL = max(1, int(os.environ.get("HUB_OLLAMA_NUM_PARALLEL", "1") or "1"))
 
-app = FastAPI(title="Colab2API Hub Ollama Proxy", version="3.1.0")
+app = FastAPI(title="Colab2API Hub Ollama Proxy", version="3.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -733,6 +900,28 @@ app.add_middleware(
 
 _queue_running = 0
 _queue_pending = 0
+_oom_count = 0
+_last_oom_at: Optional[str] = None
+_degraded_mode = False
+
+
+def _active_limits_dict() -> Dict[str, Any]:
+    return {
+        "num_ctx": DEFAULT_NUM_CTX,
+        "num_parallel": DEFAULT_NUM_PARALLEL,
+        "max_loaded_models": 1,
+    }
+
+
+def _maybe_record_oom(status_code: int, body: bytes) -> None:
+    global _oom_count, _last_oom_at, _degraded_mode
+    if status_code < 500 or not body:
+        return
+    low = body.decode("utf-8", errors="ignore").lower()
+    if any(tok in low for tok in ("out of memory", "cuda error", "oom", "not enough memory", "unable to allocate")):
+        _oom_count += 1
+        _last_oom_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        _degraded_mode = True
 
 
 @app.middleware("http")
@@ -830,6 +1019,12 @@ async def health():
         "ollama_model": OLLAMA_MODEL_NAME,
         "available_models": models,
         "num_ctx": DEFAULT_NUM_CTX,
+        "num_parallel": DEFAULT_NUM_PARALLEL,
+        "offload_mode": "auto",
+        "oom_count": _oom_count,
+        "last_oom_at": _last_oom_at,
+        "degraded_mode": _degraded_mode,
+        "active_limits": _active_limits_dict(),
         "queue_running": _queue_running,
         "queue_pending": _queue_pending,
     }
@@ -853,6 +1048,11 @@ async def system_stats():
             "ram_free": int(vm.available),
         },
         "devices": _probe_gpu_devices(),
+        "offload_mode": "auto",
+        "oom_count": _oom_count,
+        "last_oom_at": _last_oom_at,
+        "degraded_mode": _degraded_mode,
+        "active_limits": _active_limits_dict(),
         "queue_running": _queue_running,
         "queue_pending": _queue_pending,
     }
@@ -899,6 +1099,7 @@ async def _proxy_openai_post(path: str, request: Request):
         resp = await client.send(req, stream=True)
         if resp.status_code >= 400:
             err_body = await resp.aread()
+            _maybe_record_oom(resp.status_code, err_body)
             await resp.aclose()
             await client.aclose()
             return Response(
@@ -931,6 +1132,7 @@ async def _proxy_openai_post(path: str, request: Request):
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=600.0, write=30.0, pool=10.0)) as client:
             resp = await client.post(target_url, json=payload)
+            _maybe_record_oom(resp.status_code, resp.content)
             return Response(
                 content=resp.content,
                 status_code=resp.status_code,
@@ -966,19 +1168,75 @@ def _hub_ollama_setup_script(*, hub_source: str = "ollama") -> str:
     extra_pkgs = " modelscope" if hub_source == "modelscope" else ""
     extra_repr = ascii(extra_pkgs)
     return f"""import os
+import shutil
 import subprocess
 import sys
+import time
 
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 os.environ["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
 {_RUN_HELPER_SNIPPET}
 print("=== Installing / verifying Ollama runtime ===", flush=True)
-has_ollama = subprocess.run("which ollama", shell=True, capture_output=True).returncode == 0
-if not has_ollama:
-    has_zstd = subprocess.run("which zstd", shell=True, capture_output=True).returncode == 0
-    if not has_zstd:
-        run("apt-get update -qq && apt-get install -y -qq zstd pciutils", check=False)
+
+
+def _ensure_zstd():
+    for attempt in range(1, 16):
+        if shutil.which("zstd"):
+            return
+        apt_busy = (
+            subprocess.run(
+                "pgrep -x apt-get >/dev/null 2>&1 || pgrep -x dpkg >/dev/null 2>&1",
+                shell=True,
+            ).returncode
+            == 0
+        )
+        if apt_busy:
+            print(
+                "[hub-ollama] Waiting for in-progress apt-get/dpkg lock (%d/15) ..." % attempt,
+                flush=True,
+            )
+            time.sleep(5)
+            continue
+        run(
+            "apt-get -o DPkg::Lock::Timeout=60 -o Acquire::Retries=3 update -qq"
+            " && apt-get -o DPkg::Lock::Timeout=60 install -y -qq zstd pciutils",
+            check=False,
+        )
+        if shutil.which("zstd"):
+            return
+        print("[hub-ollama] zstd not ready yet; retrying in 5s (%d/15) ..." % attempt, flush=True)
+        time.sleep(5)
+    if not shutil.which("zstd"):
+        raise RuntimeError("zstd is required to install Ollama but could not be installed after waiting for apt lock")
+
+
+def _ensure_ollama_installed():
+    if shutil.which("ollama"):
+        return
+    for wait_idx in range(1, 19):
+        if shutil.which("ollama"):
+            return
+        inst_busy = (
+            subprocess.run(
+                "pgrep -f '[o]llama.com/install.sh' >/dev/null 2>&1",
+                shell=True,
+            ).returncode
+            == 0
+        )
+        if not inst_busy:
+            break
+        print(
+            "[hub-ollama] Waiting for prior ollama install.sh to finish (%d/18) ..." % wait_idx,
+            flush=True,
+        )
+        time.sleep(5)
+    if shutil.which("ollama"):
+        return
+    _ensure_zstd()
     run("curl -fsSL https://ollama.com/install.sh | sh")
+
+
+_ensure_ollama_installed()
 run("ollama --version")
 run("ls -la /usr/local/lib/ollama /usr/lib/ollama 2>/dev/null || true", check=False)
 
@@ -1138,6 +1396,8 @@ def _hub_ollama_download_script(
     num_parallel: int = 1,
     use_drive_cache: bool = False,
     hub_token: str = "",
+    hf_endpoint: str = "",
+    disk_required_gb: float = 0.0,
 ) -> str:
     source_repr = ascii(hub_source or "ollama")
     repo_repr = ascii(repo_id or "qwen3:8b")
@@ -1145,6 +1405,8 @@ def _hub_ollama_download_script(
     gguf_repr = ascii(gguf_filename or "")
     file_url_repr = ascii(file_url or "")
     token_repr = ascii(hub_token or "")
+    hf_ep_repr = ascii(hf_endpoint or "")
+    disk_req_val = round(max(0.0, float(disk_required_gb or 0.0)), 2)
     use_drive_repr = repr(bool(use_drive_cache))
     ctx_val = max(512, int(num_ctx or 8192))
     par_val = max(1, int(num_parallel or 1))
@@ -1164,16 +1426,22 @@ SERVED_MODEL = {served_repr}
 GGUF_FILENAME = {gguf_repr}
 FILE_URL = {file_url_repr}
 HUB_TOKEN = {token_repr}
+HF_ENDPOINT = {hf_ep_repr}
+DISK_REQUIRED_GB = {disk_req_val}
 NUM_CTX = {ctx_val}
 NUM_PARALLEL = {par_val}
 USE_DRIVE_CACHE = {use_drive_repr}
 
+if HF_ENDPOINT:
+    os.environ["HF_ENDPOINT"] = HF_ENDPOINT
+    print("[hub-mirror] Using HF_ENDPOINT=" + HF_ENDPOINT, flush=True)
 if HUB_TOKEN:
     os.environ["HF_TOKEN"] = HUB_TOKEN
     os.environ["HUGGING_FACE_HUB_TOKEN"] = HUB_TOKEN
 else:
     os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 {_RUN_HELPER_SNIPPET}
+{_DISK_ENOSPC_HELPER_SNIPPET}
 {_ollama_daemon_helper_snippet(allow_restart=False)}
 
 _ensure_ollama_daemon()
@@ -1183,6 +1451,7 @@ t0 = time.time()
 
 if HUB_SOURCE == "ollama" and not GGUF_FILENAME and not FILE_URL:
     ollama_tag = REPO_ID
+    _check_disk_space_enospc(DISK_REQUIRED_GB)
     print("[OLLAMA PULL] " + ollama_tag, flush=True)
     run("ollama pull " + shlex.quote(ollama_tag))
 else:
@@ -1194,6 +1463,7 @@ else:
     gguf_local = ""
 
     if HUB_SOURCE == "modelscope":
+        _check_disk_space_enospc(DISK_REQUIRED_GB)
         from modelscope.hub.api import HubApi
         from modelscope.hub.file_download import model_file_download
         from modelscope.hub.snapshot_download import snapshot_download as ms_snap
@@ -1232,11 +1502,13 @@ else:
             gguf_local = dst
             print("[SKIP existing] " + dst, flush=True)
         elif drive_ready and os.path.isfile(drive_dst) and os.path.getsize(drive_dst) > 10_000_000:
+            _check_disk_space_enospc(DISK_REQUIRED_GB)
             print("[DRIVE CACHE HIT] Staging " + fname_base, flush=True)
             shutil.copy2(drive_dst, dst + ".staging")
             os.replace(dst + ".staging", dst)
             gguf_local = dst
         else:
+            _check_disk_space_enospc(DISK_REQUIRED_GB)
             print("[DOWNLOADING GGUF] %s / %s ..." % (REPO_ID, target_file), flush=True)
             gguf_local = hf_hub_download(
                 repo_id=REPO_ID,
@@ -1255,6 +1527,7 @@ else:
         fname = os.path.basename(FILE_URL.split("?", 1)[0]) or "model.gguf"
         gguf_local = os.path.join(models_dir, fname)
         if not os.path.isfile(gguf_local):
+            _check_disk_space_enospc(DISK_REQUIRED_GB)
             tmp_f = gguf_local + ".part"
             req = urllib.request.Request(FILE_URL, headers=({{"Authorization": "Bearer " + HUB_TOKEN}} if HUB_TOKEN else {{}}))
             with urllib.request.urlopen(req, timeout=180) as r, open(tmp_f, "wb") as out_f:
@@ -1290,12 +1563,14 @@ def _hub_ollama_start_or_refresh_script(
     cloudflared_token: str = "",
     custom_domain: str = "",
     auth_token: str = "",
+    hf_endpoint: str = "",
     refresh_only: bool = False,
 ) -> str:
     proxy_repr = ascii(HUB_OLLAMA_PROXY_SOURCE)
     repo_repr = ascii(repo_id or "qwen3:8b")
     served_repr = ascii(served_model_name or repo_id or "qwen3:8b")
     auth_token_repr = ascii(auth_token or "")
+    hf_ep_repr = ascii(hf_endpoint or "")
     ctx_val = max(512, int(num_ctx or 8192))
     par_val = max(1, int(num_parallel or 1))
 
@@ -1343,6 +1618,9 @@ OLLAMA_LOG = "/content/ollama_daemon.log"
 TOKEN_FILE = "/content/ollama_worker_token.txt"
 TAG_FILE = "/content/hub_ollama_model_tag.txt"
 WORKER_TOKEN = {auth_token_repr}
+HF_ENDPOINT = {hf_ep_repr}
+if HF_ENDPOINT:
+    os.environ["HF_ENDPOINT"] = HF_ENDPOINT
 SERVED_MODEL = {served_repr}
 DEFAULT_OLLAMA_MODEL = {repo_repr}
 NUM_CTX = {ctx_val}
@@ -1444,6 +1722,9 @@ def _start_proxy(log_mode):
     srv_env["HUB_OLLAMA_MODEL"] = OLLAMA_MODEL
     srv_env["HUB_SERVED_MODEL"] = SERVED_MODEL
     srv_env["HUB_OLLAMA_NUM_CTX"] = str(NUM_CTX)
+    srv_env["HUB_OLLAMA_NUM_PARALLEL"] = str(NUM_PARALLEL)
+    if HF_ENDPOINT:
+        srv_env["HF_ENDPOINT"] = HF_ENDPOINT
     if WORKER_TOKEN:
         srv_env["COLAB2API_WORKER_TOKEN"] = WORKER_TOKEN
     with open(PROXY_LOG, log_mode, encoding="utf-8") as log_f:
@@ -1526,6 +1807,21 @@ _lora_fused: bool = False
 _prewarming: bool = False
 _queue_running = 0
 _queue_pending = 0
+_active_max_width = MAX_WIDTH
+_active_max_height = MAX_HEIGHT
+_oom_count = 0
+_last_oom_at: Optional[str] = None
+_degraded_mode: bool = False
+
+
+def _active_limits_dict() -> Dict[str, Any]:
+    return {
+        "offload_mode": _pipe_offload_mode,
+        "max_width": _active_max_width,
+        "max_height": _active_max_height,
+        "vae_tiling": ENABLE_VAE_TILING,
+        "vae_slicing": ENABLE_VAE_SLICING,
+    }
 
 
 def _get_vram_gb() -> float:
@@ -1612,6 +1908,23 @@ def _load_single_file_pipeline(filepath: str, dtype):
     raise RuntimeError("Failed to load single-file checkpoint %s: %s" % (filepath, last_exc))
 
 
+def _prefer_fp16_variant(src_dir: str, dtype) -> bool:
+    if dtype not in (torch.float16, torch.bfloat16):
+        return False
+    if not src_dir or not os.path.isdir(src_dir):
+        return False
+    has_fp16 = False
+    for _cur, _dirs, _files in os.walk(src_dir):
+        fset = set(_files)
+        for fn in _files:
+            if fn.endswith(".fp16.safetensors"):
+                has_fp16 = True
+                fp32_sibling = fn[: -len(".fp16.safetensors")] + ".safetensors"
+                if fp32_sibling not in fset:
+                    return True
+    return has_fp16
+
+
 def _load_pipeline_sync(*, force_offload: Optional[str] = None) -> Any:
     global _pipe, _img2img_pipe, _pipe_offload_mode, _lora_loaded, _lora_fused
     target_mode = force_offload or OFFLOAD_PREF
@@ -1639,11 +1952,33 @@ def _load_pipeline_sync(*, force_offload: Optional[str] = None) -> Any:
     if os.path.isfile(src):
         pipe = _load_single_file_pipeline(src, dtype)
     else:
-        print("[hub-image] Loading Diffusers pipeline from %s (dtype=%s) ..." % (src, dtype), flush=True)
-        try:
-            pipe = diffusers.DiffusionPipeline.from_pretrained(src, torch_dtype=dtype)
-        except Exception:
-            pipe = diffusers.AutoPipelineForText2Image.from_pretrained(src, torch_dtype=dtype)
+        use_fp16_var = _prefer_fp16_variant(src, dtype)
+        print(
+            "[hub-image] Loading Diffusers pipeline from %s (dtype=%s, prefer_fp16_variant=%s) ..."
+            % (src, dtype, use_fp16_var),
+            flush=True,
+        )
+        load_order = [True, False] if use_fp16_var else [False, True]
+        pipe = None
+        last_exc = None
+        for try_fp16 in load_order:
+            try:
+                kw: Dict[str, Any] = {"torch_dtype": dtype}
+                if try_fp16:
+                    kw["variant"] = "fp16"
+                pipe = diffusers.DiffusionPipeline.from_pretrained(src, **kw)
+                break
+            except Exception as exc:
+                last_exc = exc
+        if pipe is None:
+            print("[hub-image] DiffusionPipeline fallback after %s" % last_exc, flush=True)
+            if use_fp16_var:
+                try:
+                    pipe = diffusers.AutoPipelineForText2Image.from_pretrained(src, torch_dtype=dtype, variant="fp16")
+                except Exception:
+                    pipe = diffusers.AutoPipelineForText2Image.from_pretrained(src, torch_dtype=dtype)
+            else:
+                pipe = diffusers.AutoPipelineForText2Image.from_pretrained(src, torch_dtype=dtype)
 
     if LORA_PATH and os.path.exists(LORA_PATH) and hasattr(pipe, "load_lora_weights"):
         try:
@@ -1664,6 +1999,21 @@ def _load_pipeline_sync(*, force_offload: Optional[str] = None) -> Any:
         except Exception as exc:
             print("[hub-image] LoRA load warning: " + str(exc), flush=True)
 
+    vae = getattr(pipe, "vae", None)
+    vae_cfg = getattr(vae, "config", None)
+    if dtype == torch.float16 and vae_cfg is not None and hasattr(vae_cfg, "force_upcast"):
+        if not bool(getattr(vae_cfg, "force_upcast", False)):
+            try:
+                if hasattr(vae, "register_to_config"):
+                    vae.register_to_config(force_upcast=True)
+                else:
+                    vae_cfg.force_upcast = True
+                print("[hub-image] Enabled vae.config.force_upcast=True for fp16 VAE safety", flush=True)
+            except Exception as exc:
+                print("[hub-image] vae force_upcast warning: " + str(exc), flush=True)
+        else:
+            print("[hub-image] Preserving fp16 VAE with native vae.config.force_upcast=True", flush=True)
+
     _pipe_offload_mode = _apply_offload_and_vae(pipe, target_mode)
     _pipe = pipe
     print(
@@ -1672,6 +2022,45 @@ def _load_pipeline_sync(*, force_offload: Optional[str] = None) -> Any:
         flush=True,
     )
     return _pipe
+
+
+def _handle_oom_self_heal(cur_w: int, cur_h: int):
+    global _oom_count, _last_oom_at, _degraded_mode, _active_max_width, _active_max_height, _img2img_pipe
+    _oom_count += 1
+    _last_oom_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    _degraded_mode = True
+    _img2img_pipe = None
+
+    next_offload = "sequential"
+    if _pipe_offload_mode == "cuda" and _get_vram_gb() >= 40.0:
+        next_offload = "model"
+    elif _pipe_offload_mode != "sequential":
+        next_offload = "sequential"
+
+    shrunk_cap_w = max(512, int(round((_active_max_width * 0.75) / 16) * 16))
+    shrunk_cap_h = max(512, int(round((_active_max_height * 0.75) / 16) * 16))
+    _active_max_width = min(_active_max_width, shrunk_cap_w)
+    _active_max_height = min(_active_max_height, shrunk_cap_h)
+
+    retry_w = _clamp_dim(min(cur_w, max(512, int(cur_w * 0.75))), _active_max_width)
+    retry_h = _clamp_dim(min(cur_h, max(512, int(cur_h * 0.75))), _active_max_height)
+
+    print(
+        "[hub-image] CUDA OOM #%d in %s mode -> self-healing (offload=%s, active_cap=%dx%d, retry=%dx%d)"
+        % (_oom_count, _pipe_offload_mode, next_offload, _active_max_width, _active_max_height, retry_w, retry_h),
+        flush=True,
+    )
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    if _pipe_offload_mode != next_offload:
+        pipe = _load_pipeline_sync(force_offload=next_offload)
+    else:
+        pipe = _load_pipeline_sync()
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return pipe, retry_w, retry_h
 
 
 @asynccontextmanager
@@ -1692,7 +2081,7 @@ async def _lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="Colab2API Hub Image Diffusers Worker", version="3.1.0", lifespan=_lifespan)
+app = FastAPI(title="Colab2API Hub Image Diffusers Worker", version="3.2.0", lifespan=_lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -1805,8 +2194,14 @@ async def health():
         "lora_scale": LORA_SCALE if _lora_loaded else None,
         "prewarming": _prewarming,
         "offload_mode": _pipe_offload_mode,
-        "max_width": MAX_WIDTH,
-        "max_height": MAX_HEIGHT,
+        "max_width": _active_max_width,
+        "max_height": _active_max_height,
+        "configured_max_width": MAX_WIDTH,
+        "configured_max_height": MAX_HEIGHT,
+        "oom_count": _oom_count,
+        "last_oom_at": _last_oom_at,
+        "degraded_mode": _degraded_mode,
+        "active_limits": _active_limits_dict(),
         "cuda": torch.cuda.is_available(),
         "queue_running": _queue_running,
         "queue_pending": _queue_pending,
@@ -1844,6 +2239,11 @@ async def system_stats():
             "ram_free": int(vm.available),
         },
         "devices": devices,
+        "offload_mode": _pipe_offload_mode,
+        "oom_count": _oom_count,
+        "last_oom_at": _last_oom_at,
+        "degraded_mode": _degraded_mode,
+        "active_limits": _active_limits_dict(),
         "queue_running": _queue_running,
         "queue_pending": _queue_pending,
     }
@@ -1861,13 +2261,14 @@ async def generate(req: GenerateRequest):
             try:
                 def _run():
                     pipe = _load_pipeline_sync()
-                    w = _clamp_dim(req.width, MAX_WIDTH)
-                    h = _clamp_dim(req.height, MAX_HEIGHT)
+                    w = _clamp_dim(req.width, _active_max_width)
+                    h = _clamp_dim(req.height, _active_max_height)
                     low_name = SERVED_MODEL.lower()
-                    is_fast = any(k in low_name for k in ("schnell", "turbo", "lightning"))
-                    eff_steps = int(req.steps) if req.steps is not None else (4 if "schnell" in low_name else (8 if is_fast else 25))
+                    is_zero_cfg = any(k in low_name for k in ("schnell", "sdxl-turbo", "sd-turbo", "sd_turbo"))
+                    is_fast = is_zero_cfg or any(k in low_name for k in ("turbo", "lightning"))
+                    eff_steps = int(req.steps) if req.steps is not None else (4 if is_zero_cfg else (8 if is_fast else 25))
                     raw_cfg = req.guidance_scale if req.guidance_scale is not None else req.cfg_scale
-                    eff_cfg = float(raw_cfg) if raw_cfg is not None else (0.0 if "schnell" in low_name else (1.5 if is_fast else 5.0))
+                    eff_cfg = float(raw_cfg) if raw_cfg is not None else (0.0 if is_zero_cfg else (1.5 if is_fast else 5.0))
                     base_seed = req.seed if req.seed >= 0 else random.randint(0, 2**32 - 1)
 
                     results = []
@@ -1885,15 +2286,10 @@ async def generate(req: GenerateRequest):
                         try:
                             out = _invoke_pipe(pipe, raw_kwargs, steps=eff_steps, cfg=eff_cfg)
                         except torch.cuda.OutOfMemoryError:
-                            print("[hub-image] CUDA OOM in %s mode; retrying with sequential offload ..." % _pipe_offload_mode, flush=True)
-                            if _pipe_offload_mode != "sequential":
-                                pipe = _load_pipeline_sync(force_offload="sequential")
-                            else:
-                                raw_kwargs["width"] = _clamp_dim(int(w * 0.75), MAX_WIDTH)
-                                raw_kwargs["height"] = _clamp_dim(int(h * 0.75), MAX_HEIGHT)
+                            pipe, w, h = _handle_oom_self_heal(w, h)
+                            raw_kwargs["width"] = w
+                            raw_kwargs["height"] = h
                             raw_kwargs["generator"] = torch.Generator(device="cpu").manual_seed(cur_seed)
-                            if torch.cuda.is_available():
-                                torch.cuda.empty_cache()
                             out = _invoke_pipe(pipe, raw_kwargs, steps=eff_steps, cfg=eff_cfg)
                         img = out.images[0]
                         results.append(
@@ -1946,8 +2342,8 @@ async def edit_image(req: EditRequest):
 
                     pil_images = [_b64_to_pil(b) for b in req.images_b64]
                     ref_img = pil_images[0]
-                    w = _clamp_dim(req.width or ref_img.width, MAX_WIDTH)
-                    h = _clamp_dim(req.height or ref_img.height, MAX_HEIGHT)
+                    w = _clamp_dim(req.width or ref_img.width, _active_max_width)
+                    h = _clamp_dim(req.height or ref_img.height, _active_max_height)
                     ref_resized = ref_img.resize((w, h), Image.LANCZOS)
                     eff_steps = int(req.steps) if req.steps is not None else 20
                     raw_cfg = req.guidance_scale if req.guidance_scale is not None else req.cfg_scale
@@ -1969,12 +2365,24 @@ async def edit_image(req: EditRequest):
                         try:
                             out = _invoke_pipe(edit_pipe, raw_kwargs, steps=eff_steps, cfg=eff_cfg)
                         except torch.cuda.OutOfMemoryError:
-                            _img2img_pipe = None
-                            base_pipe = _load_pipeline_sync(force_offload="sequential")
-                            edit_pipe = base_pipe
+                            base_pipe, w, h = _handle_oom_self_heal(w, h)
+                            retry_params = inspect.signature(base_pipe.__call__).parameters
+                            if "image" not in retry_params:
+                                import diffusers
+
+                                _img2img_pipe = diffusers.AutoPipelineForImage2Image.from_pipe(base_pipe)
+                                edit_pipe = _img2img_pipe
+                            else:
+                                edit_pipe = base_pipe
+                            ref_resized = ref_img.resize((w, h), Image.LANCZOS)
+                            raw_kwargs["image"] = (
+                                ref_resized
+                                if len(pil_images) == 1
+                                else [im.resize((w, h), Image.LANCZOS) for im in pil_images]
+                            )
+                            raw_kwargs["width"] = w
+                            raw_kwargs["height"] = h
                             raw_kwargs["generator"] = torch.Generator(device="cpu").manual_seed(cur_seed)
-                            if torch.cuda.is_available():
-                                torch.cuda.empty_cache()
                             out = _invoke_pipe(edit_pipe, raw_kwargs, steps=eff_steps, cfg=eff_cfg)
                         img = out.images[0]
                         results.append(
@@ -2063,6 +2471,9 @@ def _hub_image_download_script(
     lora_url: str = "",
     use_drive_cache: bool = False,
     hub_token: str = "",
+    hf_endpoint: str = "",
+    disk_required_gb: float = 0.0,
+    prefer_fp16: bool = True,
 ) -> str:
     source_repr = ascii(hub_source or "huggingface")
     repo_repr = ascii(repo_id or "")
@@ -2074,6 +2485,9 @@ def _hub_image_download_script(
     lora_url_repr = ascii(lora_url or "")
     use_drive_repr = repr(bool(use_drive_cache))
     token_repr = ascii(hub_token or "")
+    hf_ep_repr = ascii(hf_endpoint or "")
+    disk_req_val = round(max(0.0, float(disk_required_gb or 0.0)), 2)
+    prefer_fp16_repr = repr(bool(prefer_fp16))
     return f"""import os
 import re
 import shlex
@@ -2093,8 +2507,14 @@ BASE_MODEL_REPO = {base_repo_repr}
 LORA_REPO = {lora_repo_repr}
 LORA_URL = {lora_url_repr}
 HUB_TOKEN = {token_repr}
+HF_ENDPOINT = {hf_ep_repr}
+DISK_REQUIRED_GB = {disk_req_val}
+PREFER_FP16 = {prefer_fp16_repr}
 USE_DRIVE_CACHE = {use_drive_repr}
 
+if HF_ENDPOINT:
+    os.environ["HF_ENDPOINT"] = HF_ENDPOINT
+    print("[hub-mirror] Using HF_ENDPOINT=" + HF_ENDPOINT, flush=True)
 if HUB_TOKEN:
     os.environ["HF_TOKEN"] = HUB_TOKEN
     os.environ["HUGGING_FACE_HUB_TOKEN"] = HUB_TOKEN
@@ -2107,14 +2527,18 @@ DRIVE_CACHE_ROOT = os.path.join(DRIVE_MOUNT, "colab2api_cache", "hub-image")
 DRIVE_READY = bool(USE_DRIVE_CACHE and os.path.isdir(DRIVE_MOUNT))
 os.makedirs(LOCAL_ROOT, exist_ok=True)
 {_SYNC_TREE_SNIPPET}
+{_DISK_ENOSPC_HELPER_SNIPPET}
+{_HF_SMART_IGNORE_SNIPPET}
 
 
-def _download_http_file(url, dst_path, token=""):
+def _download_http_file(url, dst_path, token="", check_disk=False):
     if os.path.isfile(dst_path) and os.path.getsize(dst_path) > 1_000_000:
         print("[SKIP existing] " + dst_path, flush=True)
         return dst_path
+    if check_disk:
+        _check_disk_space_enospc(DISK_REQUIRED_GB)
     final_url = url
-    headers = {{"User-Agent": "Colab2API/3.1"}}
+    headers = {{"User-Agent": "Colab2API/3.2"}}
     if token:
         if "civitai.com" in url and "token=" not in url:
             sep = "&" if "?" in url else "?"
@@ -2131,13 +2555,15 @@ def _download_http_file(url, dst_path, token=""):
     return dst_path
 
 
-def _download_diffusers_repo(target_repo, repo_source="huggingface"):
+def _download_diffusers_repo(target_repo, repo_source="huggingface", check_disk=True):
     r_slug = re.sub(r"[^a-zA-Z0-9._-]+", "__", target_repo.strip()).strip("_") or "model"
     local_repo = os.path.join(LOCAL_ROOT, r_slug)
     drive_repo = os.path.join(DRIVE_CACHE_ROOT, r_slug)
     if os.path.isfile(os.path.join(local_repo, "model_index.json")):
         print("[SKIP existing] %s at %s" % (target_repo, local_repo), flush=True)
         return local_repo
+    if check_disk:
+        _check_disk_space_enospc(DISK_REQUIRED_GB)
     if DRIVE_READY and os.path.isfile(os.path.join(drive_repo, "model_index.json")):
         print("[DRIVE CACHE HIT] Staging %s -> %s ..." % (target_repo, local_repo), flush=True)
         n_copied = _sync_tree(drive_repo, local_repo)
@@ -2154,10 +2580,17 @@ def _download_diffusers_repo(target_repo, repo_source="huggingface"):
     else:
         from huggingface_hub import snapshot_download
 
+        ignore_pats = _compute_hf_ignore_patterns(
+            target_repo,
+            token=HUB_TOKEN,
+            is_diffusers=True,
+            prefer_fp16=PREFER_FP16,
+        )
         snapshot_download(
             repo_id=target_repo,
             local_dir=local_repo,
             token=(HUB_TOKEN if HUB_TOKEN else False),
+            ignore_patterns=ignore_pats,
         )
     cache_sub = os.path.join(local_repo, ".cache")
     if os.path.exists(cache_sub):
@@ -2182,14 +2615,14 @@ if IS_LORA:
     base_src = "modelscope" if BASE_MODEL_REPO.lower().startswith("ms:") else "huggingface"
     clean_base = BASE_MODEL_REPO.split(":", 1)[1] if ":" in BASE_MODEL_REPO else BASE_MODEL_REPO
     print("[LORA MODE] Downloading paired base model: " + clean_base, flush=True)
-    resolved_source = _download_diffusers_repo(clean_base, repo_source=base_src)
+    resolved_source = _download_diffusers_repo(clean_base, repo_source=base_src, check_disk=True)
 
     lora_dir = os.path.join(LOCAL_ROOT, "loras")
     os.makedirs(lora_dir, exist_ok=True)
     eff_lora_url = LORA_URL or FILE_URL
     if eff_lora_url:
         lora_dst = os.path.join(lora_dir, slug + "_lora.safetensors")
-        lora_resolved = _download_http_file(eff_lora_url, lora_dst, token=HUB_TOKEN)
+        lora_resolved = _download_http_file(eff_lora_url, lora_dst, token=HUB_TOKEN, check_disk=False)
     else:
         eff_lora_repo = LORA_REPO or REPO_ID
         lora_local = os.path.join(lora_dir, re.sub(r"[^a-zA-Z0-9._-]+", "__", eff_lora_repo))
@@ -2200,7 +2633,18 @@ if IS_LORA:
         else:
             from huggingface_hub import snapshot_download
 
-            snapshot_download(repo_id=eff_lora_repo, local_dir=lora_local, token=(HUB_TOKEN if HUB_TOKEN else False))
+            lora_ignore = _compute_hf_ignore_patterns(
+                eff_lora_repo,
+                token=HUB_TOKEN,
+                is_diffusers=False,
+                prefer_fp16=False,
+            )
+            snapshot_download(
+                repo_id=eff_lora_repo,
+                local_dir=lora_local,
+                token=(HUB_TOKEN if HUB_TOKEN else False),
+                ignore_patterns=lora_ignore,
+            )
         lora_resolved = lora_local
 elif HUB_SOURCE == "civitai" or (IS_SINGLE_FILE and FILE_URL):
     if not FILE_URL:
@@ -2209,11 +2653,12 @@ elif HUB_SOURCE == "civitai" or (IS_SINGLE_FILE and FILE_URL):
     dst = os.path.join(LOCAL_ROOT, fname)
     drive_dst = os.path.join(DRIVE_CACHE_ROOT, fname)
     if DRIVE_READY and os.path.isfile(drive_dst) and os.path.getsize(drive_dst) > 10_000_000 and not os.path.isfile(dst):
+        _check_disk_space_enospc(DISK_REQUIRED_GB)
         print("[DRIVE CACHE HIT] Staging " + fname, flush=True)
         shutil.copy2(drive_dst, dst + ".staging")
         os.replace(dst + ".staging", dst)
     else:
-        _download_http_file(FILE_URL, dst, token=HUB_TOKEN)
+        _download_http_file(FILE_URL, dst, token=HUB_TOKEN, check_disk=True)
         if DRIVE_READY and os.path.isfile(dst):
             try:
                 os.makedirs(DRIVE_CACHE_ROOT, exist_ok=True)
@@ -2223,7 +2668,7 @@ elif HUB_SOURCE == "civitai" or (IS_SINGLE_FILE and FILE_URL):
                 print("[DRIVE CACHE WARNING] " + str(exc), flush=True)
     resolved_source = dst
 else:
-    resolved_source = _download_diffusers_repo(REPO_ID, repo_source=HUB_SOURCE)
+    resolved_source = _download_diffusers_repo(REPO_ID, repo_source=HUB_SOURCE, check_disk=True)
 
 with open("/content/hub_image_model_source.txt", "w", encoding="utf-8") as mf:
     mf.write(resolved_source + "\\n")
@@ -2239,7 +2684,18 @@ if not lora_resolved and (LORA_URL or LORA_REPO):
         from huggingface_hub import snapshot_download
 
         lora_local = os.path.join(lora_dir, LORA_REPO.replace("/", "__"))
-        snapshot_download(repo_id=LORA_REPO, local_dir=lora_local, token=(HUB_TOKEN if HUB_TOKEN else False))
+        lora_ignore = _compute_hf_ignore_patterns(
+            LORA_REPO,
+            token=HUB_TOKEN,
+            is_diffusers=False,
+            prefer_fp16=False,
+        )
+        snapshot_download(
+            repo_id=LORA_REPO,
+            local_dir=lora_local,
+            token=(HUB_TOKEN if HUB_TOKEN else False),
+            ignore_patterns=lora_ignore,
+        )
         lora_resolved = lora_local
 with open("/content/hub_image_lora_path.txt", "w", encoding="utf-8") as lf:
     lf.write(lora_resolved + "\\n")
@@ -2268,6 +2724,7 @@ def _hub_image_start_or_refresh_script(
     custom_domain: str = "",
     auth_token: str = "",
     hub_token: str = "",
+    hf_endpoint: str = "",
     refresh_only: bool = False,
 ) -> str:
     server_repr = ascii(HUB_IMAGE_SERVER_SOURCE)
@@ -2280,6 +2737,7 @@ def _hub_image_start_or_refresh_script(
     dtype_repr = ascii(dtype or "auto")
     auth_token_repr = ascii(auth_token or "")
     hub_token_repr = ascii(hub_token or "")
+    hf_ep_repr = ascii(hf_endpoint or "")
     max_w = max(256, min(2048, int(max_width or 1024)))
     max_h = max(256, min(2048, int(max_height or 1024)))
 
@@ -2325,6 +2783,9 @@ LORA_FILE = "/content/hub_image_lora_path.txt"
 
 WORKER_TOKEN = {auth_token_repr}
 HUB_TOKEN = {hub_token_repr}
+HF_ENDPOINT = {hf_ep_repr}
+if HF_ENDPOINT:
+    os.environ["HF_ENDPOINT"] = HF_ENDPOINT
 DEFAULT_REPO = {repo_repr}
 SERVED_MODEL = {served_repr}
 BASE_MODEL_HINT = {base_repr}
@@ -2400,6 +2861,8 @@ def _launch_worker(log_mode):
     srv_env["HUB_VAE_SLICING"] = "1" if VAE_SLICING else "0"
     srv_env["HUB_DTYPE"] = DTYPE_PREF
     srv_env["PREWARM_HUB_IMAGE"] = "1"
+    if HF_ENDPOINT:
+        srv_env["HF_ENDPOINT"] = HF_ENDPOINT
     if WORKER_TOKEN:
         srv_env["COLAB2API_WORKER_TOKEN"] = WORKER_TOKEN
     if HUB_TOKEN:
@@ -2488,6 +2951,23 @@ _prewarming: bool = False
 _queue_running = 0
 _queue_pending = 0
 _jobs: Dict[str, Dict[str, Any]] = {}
+_active_max_width = MAX_WIDTH
+_active_max_height = MAX_HEIGHT
+_active_max_frames = MAX_FRAMES
+_oom_count = 0
+_last_oom_at: Optional[str] = None
+_degraded_mode: bool = False
+
+
+def _active_limits_dict() -> Dict[str, Any]:
+    return {
+        "offload_mode": _pipe_offload_mode,
+        "max_width": _active_max_width,
+        "max_height": _active_max_height,
+        "max_frames": _active_max_frames,
+        "vae_tiling": ENABLE_VAE_TILING,
+        "vae_slicing": ENABLE_VAE_SLICING,
+    }
 
 
 def _get_vram_gb() -> float:
@@ -2546,6 +3026,23 @@ def _apply_offload_and_vae(pipe: Any, mode: str) -> str:
     return actual
 
 
+def _prefer_fp16_variant(src_dir: str, dtype) -> bool:
+    if dtype not in (torch.float16, torch.bfloat16):
+        return False
+    if not src_dir or not os.path.isdir(src_dir):
+        return False
+    has_fp16 = False
+    for _cur, _dirs, _files in os.walk(src_dir):
+        fset = set(_files)
+        for fn in _files:
+            if fn.endswith(".fp16.safetensors"):
+                has_fp16 = True
+                fp32_sibling = fn[: -len(".fp16.safetensors")] + ".safetensors"
+                if fp32_sibling not in fset:
+                    return True
+    return has_fp16
+
+
 def _load_pipeline_sync(*, force_offload: Optional[str] = None) -> Any:
     global _pipe, _pipe_offload_mode
     target_mode = force_offload or OFFLOAD_PREF
@@ -2567,8 +3064,26 @@ def _load_pipeline_sync(*, force_offload: Optional[str] = None) -> Any:
     if not src:
         raise RuntimeError("HUB_VIDEO_MODEL_SOURCE is not configured")
 
-    print("[hub-video] Loading video pipeline from %s (dtype=%s) ..." % (src, dtype), flush=True)
-    pipe = diffusers.DiffusionPipeline.from_pretrained(src, torch_dtype=dtype)
+    use_fp16_var = _prefer_fp16_variant(src, dtype)
+    print(
+        "[hub-video] Loading video pipeline from %s (dtype=%s, prefer_fp16_variant=%s) ..."
+        % (src, dtype, use_fp16_var),
+        flush=True,
+    )
+    load_order = [True, False] if use_fp16_var else [False, True]
+    pipe = None
+    last_exc = None
+    for try_fp16 in load_order:
+        try:
+            kw: Dict[str, Any] = {"torch_dtype": dtype}
+            if try_fp16:
+                kw["variant"] = "fp16"
+            pipe = diffusers.DiffusionPipeline.from_pretrained(src, **kw)
+            break
+        except Exception as exc:
+            last_exc = exc
+    if pipe is None:
+        raise RuntimeError("Failed to load video pipeline %s: %s" % (src, last_exc))
     _pipe_offload_mode = _apply_offload_and_vae(pipe, target_mode)
     _pipe = pipe
     print("[hub-video] Pipeline ready: %s (%s, mode=%s)" % (SERVED_MODEL, type(pipe).__name__, _pipe_offload_mode), flush=True)
@@ -2593,7 +3108,7 @@ async def _lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="Colab2API Hub Video Diffusers Worker", version="3.1.0", lifespan=_lifespan)
+app = FastAPI(title="Colab2API Hub Video Diffusers Worker", version="3.2.0", lifespan=_lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -2628,11 +3143,58 @@ def _clamp_dim(val: int, cap: int) -> int:
     return max(256, int(round(c / 16) * 16))
 
 
-def _clamp_frames(val: int) -> int:
-    c = max(9, min(MAX_FRAMES, int(val)))
+def _clamp_frames(val: int, cap: Optional[int] = None) -> int:
+    limit = _active_max_frames if cap is None else max(9, int(cap))
+    c = max(9, min(limit, int(val)))
     # Align to 4k + 1 (required by Wan2.1, CogVideoX, LTX-Video)
     aligned = ((c - 1) // 4) * 4 + 1
-    return max(9, min(MAX_FRAMES, aligned))
+    return max(9, min(limit, aligned))
+
+
+def _handle_oom_self_heal(cur_w: int, cur_h: int, cur_frames: int):
+    global _oom_count, _last_oom_at, _degraded_mode, _active_max_width, _active_max_height, _active_max_frames
+    _oom_count += 1
+    _last_oom_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    _degraded_mode = True
+
+    shrunk_cap_w = max(384, int(round((_active_max_width * 0.75) / 16) * 16))
+    shrunk_cap_h = max(384, int(round((_active_max_height * 0.75) / 16) * 16))
+    raw_cap_f = max(13, int(_active_max_frames * 0.75))
+    shrunk_cap_f = max(13, ((raw_cap_f - 1) // 4) * 4 + 1)
+
+    _active_max_width = min(_active_max_width, shrunk_cap_w)
+    _active_max_height = min(_active_max_height, shrunk_cap_h)
+    _active_max_frames = min(_active_max_frames, shrunk_cap_f)
+
+    retry_w = _clamp_dim(min(cur_w, max(384, int(cur_w * 0.75))), _active_max_width)
+    retry_h = _clamp_dim(min(cur_h, max(384, int(cur_h * 0.75))), _active_max_height)
+    retry_f = _clamp_frames(min(cur_frames, max(13, int(cur_frames * 0.75))), _active_max_frames)
+
+    print(
+        "[hub-video] CUDA OOM #%d in %s mode -> self-healing (offload=sequential, active_cap=%dx%dx%df, retry=%dx%dx%df)"
+        % (
+            _oom_count,
+            _pipe_offload_mode,
+            _active_max_width,
+            _active_max_height,
+            _active_max_frames,
+            retry_w,
+            retry_h,
+            retry_f,
+        ),
+        flush=True,
+    )
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    if _pipe_offload_mode != "sequential":
+        pipe = _load_pipeline_sync(force_offload="sequential")
+    else:
+        pipe = _load_pipeline_sync()
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return pipe, retry_w, retry_h, retry_f
 
 
 def _b64_to_pil(data: str) -> Image.Image:
@@ -2772,18 +3334,9 @@ def _run_video_job_sync(job_id: str, req: VideoGenerateRequest):
     try:
         out = _exec_once(pipe, w, h, n_frames)
     except torch.cuda.OutOfMemoryError:
-        print("[hub-video] CUDA OOM in %s mode; retrying with sequential offload ..." % _pipe_offload_mode, flush=True)
         job["stage"] = "oom_recovery_sequential_offload"
-        if _pipe_offload_mode != "sequential":
-            pipe = _load_pipeline_sync(force_offload="sequential")
-            retry_w, retry_h, retry_f = w, h, n_frames
-        else:
-            retry_w = _clamp_dim(int(w * 0.75), MAX_WIDTH)
-            retry_h = _clamp_dim(int(h * 0.75), MAX_HEIGHT)
-            retry_f = _clamp_frames(max(9, int(n_frames * 0.75)))
-            job["width"], job["height"], job["frames"] = retry_w, retry_h, retry_f
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        pipe, retry_w, retry_h, retry_f = _handle_oom_self_heal(w, h, n_frames)
+        job["width"], job["height"], job["frames"] = retry_w, retry_h, retry_f
         out = _exec_once(pipe, retry_w, retry_h, retry_f)
 
     if job.get("cancel_requested"):
@@ -2846,9 +3399,16 @@ async def health():
         "loaded_model": SERVED_MODEL if _pipe is not None else None,
         "prewarming": _prewarming,
         "offload_mode": _pipe_offload_mode,
-        "max_width": MAX_WIDTH,
-        "max_height": MAX_HEIGHT,
-        "max_frames": MAX_FRAMES,
+        "max_width": _active_max_width,
+        "max_height": _active_max_height,
+        "max_frames": _active_max_frames,
+        "configured_max_width": MAX_WIDTH,
+        "configured_max_height": MAX_HEIGHT,
+        "configured_max_frames": MAX_FRAMES,
+        "oom_count": _oom_count,
+        "last_oom_at": _last_oom_at,
+        "degraded_mode": _degraded_mode,
+        "active_limits": _active_limits_dict(),
         "cuda": torch.cuda.is_available(),
         "queue_running": _queue_running,
         "queue_pending": _queue_pending,
@@ -2886,6 +3446,11 @@ async def system_stats():
             "ram_free": int(vm.available),
         },
         "devices": devices,
+        "offload_mode": _pipe_offload_mode,
+        "oom_count": _oom_count,
+        "last_oom_at": _last_oom_at,
+        "degraded_mode": _degraded_mode,
+        "active_limits": _active_limits_dict(),
         "queue_running": _queue_running,
         "queue_pending": _queue_pending,
     }
@@ -2899,9 +3464,9 @@ async def generate_video(req: VideoGenerateRequest):
     raw_frames = req.frames if req.frames is not None else req.num_frames
     if raw_frames is None and req.duration is not None:
         raw_frames = round(float(req.duration) * fps) + 1
-    n_frames = _clamp_frames(raw_frames if raw_frames is not None else min(49, MAX_FRAMES))
-    w = _clamp_dim(req.width, MAX_WIDTH)
-    h = _clamp_dim(req.height, MAX_HEIGHT)
+    n_frames = _clamp_frames(raw_frames if raw_frames is not None else min(49, _active_max_frames))
+    w = _clamp_dim(req.width, _active_max_width)
+    h = _clamp_dim(req.height, _active_max_height)
     steps = max(4, min(80, int(req.steps or req.num_inference_steps or 30)))
     seed = req.seed if req.seed >= 0 else random.randint(0, 2**31 - 1)
 
@@ -3030,11 +3595,17 @@ def _hub_video_download_script(
     repo_id: str,
     use_drive_cache: bool = False,
     hub_token: str = "",
+    hf_endpoint: str = "",
+    disk_required_gb: float = 0.0,
+    prefer_fp16: bool = True,
 ) -> str:
     source_repr = ascii(hub_source or "huggingface")
     repo_repr = ascii(repo_id or "Wan-AI/Wan2.1-T2V-1.3B-Diffusers")
     use_drive_repr = repr(bool(use_drive_cache))
     token_repr = ascii(hub_token or "")
+    hf_ep_repr = ascii(hf_endpoint or "")
+    disk_req_val = round(max(0.0, float(disk_required_gb or 0.0)), 2)
+    prefer_fp16_repr = repr(bool(prefer_fp16))
     return f"""import os
 import re
 import shutil
@@ -3046,8 +3617,14 @@ os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 HUB_SOURCE = {source_repr}
 REPO_ID = {repo_repr}
 HUB_TOKEN = {token_repr}
+HF_ENDPOINT = {hf_ep_repr}
+DISK_REQUIRED_GB = {disk_req_val}
+PREFER_FP16 = {prefer_fp16_repr}
 USE_DRIVE_CACHE = {use_drive_repr}
 
+if HF_ENDPOINT:
+    os.environ["HF_ENDPOINT"] = HF_ENDPOINT
+    print("[hub-mirror] Using HF_ENDPOINT=" + HF_ENDPOINT, flush=True)
 if HUB_TOKEN:
     os.environ["HF_TOKEN"] = HUB_TOKEN
     os.environ["HUGGING_FACE_HUB_TOKEN"] = HUB_TOKEN
@@ -3060,6 +3637,8 @@ DRIVE_CACHE_ROOT = os.path.join(DRIVE_MOUNT, "colab2api_cache", "hub-video")
 DRIVE_READY = bool(USE_DRIVE_CACHE and os.path.isdir(DRIVE_MOUNT))
 os.makedirs(LOCAL_ROOT, exist_ok=True)
 {_SYNC_TREE_SNIPPET}
+{_DISK_ENOSPC_HELPER_SNIPPET}
+{_HF_SMART_IGNORE_SNIPPET}
 
 t0 = time.time()
 slug = re.sub(r"[^a-zA-Z0-9._-]+", "__", REPO_ID.strip()).strip("_") or "video_model"
@@ -3069,10 +3648,12 @@ drive_repo = os.path.join(DRIVE_CACHE_ROOT, slug)
 if os.path.isfile(os.path.join(local_repo, "model_index.json")):
     print("[SKIP existing] %s at %s" % (REPO_ID, local_repo), flush=True)
 elif DRIVE_READY and os.path.isfile(os.path.join(drive_repo, "model_index.json")):
+    _check_disk_space_enospc(DISK_REQUIRED_GB)
     print("[DRIVE CACHE HIT] Staging %s -> %s ..." % (REPO_ID, local_repo), flush=True)
     n_copied = _sync_tree(drive_repo, local_repo)
     print("[STAGED] %d files in %.1fs" % (n_copied, time.time() - t0), flush=True)
 else:
+    _check_disk_space_enospc(DISK_REQUIRED_GB)
     print("[DOWNLOADING VIDEO REPO] (%s) %s ..." % (HUB_SOURCE, REPO_ID), flush=True)
     if HUB_SOURCE == "modelscope":
         from modelscope.hub.api import HubApi
@@ -3084,10 +3665,17 @@ else:
     else:
         from huggingface_hub import snapshot_download
 
+        ignore_pats = _compute_hf_ignore_patterns(
+            REPO_ID,
+            token=HUB_TOKEN,
+            is_diffusers=True,
+            prefer_fp16=PREFER_FP16,
+        )
         snapshot_download(
             repo_id=REPO_ID,
             local_dir=local_repo,
             token=(HUB_TOKEN if HUB_TOKEN else False),
+            ignore_patterns=ignore_pats,
         )
     cache_sub = os.path.join(local_repo, ".cache")
     if os.path.exists(cache_sub):
@@ -3124,6 +3712,7 @@ def _hub_video_start_or_refresh_script(
     custom_domain: str = "",
     auth_token: str = "",
     hub_token: str = "",
+    hf_endpoint: str = "",
     refresh_only: bool = False,
 ) -> str:
     server_repr = ascii(HUB_VIDEO_SERVER_SOURCE)
@@ -3133,6 +3722,7 @@ def _hub_video_start_or_refresh_script(
     dtype_repr = ascii(dtype or "auto")
     auth_token_repr = ascii(auth_token or "")
     hub_token_repr = ascii(hub_token or "")
+    hf_ep_repr = ascii(hf_endpoint or "")
     max_w = max(256, min(1280, int(max_width or 720)))
     max_h = max(256, min(1280, int(max_height or 720)))
     max_f = max(9, min(161, int(max_frames or 49)))
@@ -3178,6 +3768,9 @@ SOURCE_FILE = "/content/hub_video_model_source.txt"
 
 WORKER_TOKEN = {auth_token_repr}
 HUB_TOKEN = {hub_token_repr}
+HF_ENDPOINT = {hf_ep_repr}
+if HF_ENDPOINT:
+    os.environ["HF_ENDPOINT"] = HF_ENDPOINT
 DEFAULT_REPO = {repo_repr}
 SERVED_MODEL = {served_repr}
 OFFLOAD_MODE = {offload_repr}
@@ -3241,6 +3834,8 @@ def _launch_worker(log_mode):
     srv_env["HUB_VAE_SLICING"] = "1" if VAE_SLICING else "0"
     srv_env["HUB_DTYPE"] = DTYPE_PREF
     srv_env["PREWARM_HUB_VIDEO"] = "1"
+    if HF_ENDPOINT:
+        srv_env["HF_ENDPOINT"] = HF_ENDPOINT
     if WORKER_TOKEN:
         srv_env["COLAB2API_WORKER_TOKEN"] = WORKER_TOKEN
     if HUB_TOKEN:
@@ -3314,6 +3909,8 @@ def get_hub_runtime_scripts(
                     repo_id=repo_id,
                     use_drive_cache=opts["use_drive_cache"],
                     hub_token=opts["hub_token"],
+                    hf_endpoint=opts["hf_endpoint"],
+                    disk_required_gb=opts["disk_required_gb"],
                 ),
             ),
             (
@@ -3332,6 +3929,7 @@ def get_hub_runtime_scripts(
                     custom_domain=opts["custom_domain"],
                     auth_token=opts["auth_token"],
                     hub_token=opts["hub_token"],
+                    hf_endpoint=opts["hf_endpoint"],
                     refresh_only=False,
                 ),
             ),
@@ -3356,6 +3954,8 @@ def get_hub_runtime_scripts(
                     num_parallel=num_parallel,
                     use_drive_cache=opts["use_drive_cache"],
                     hub_token=opts["hub_token"],
+                    hf_endpoint=opts["hf_endpoint"],
+                    disk_required_gb=opts["disk_required_gb"],
                 ),
             ),
             (
@@ -3369,6 +3969,7 @@ def get_hub_runtime_scripts(
                     cloudflared_token=opts["cloudflared_token"],
                     custom_domain=opts["custom_domain"],
                     auth_token=opts["auth_token"],
+                    hf_endpoint=opts["hf_endpoint"],
                     refresh_only=False,
                 ),
             ),
@@ -3402,6 +4003,9 @@ def get_hub_runtime_scripts(
                     lora_url=opts["lora_url"],
                     use_drive_cache=opts["use_drive_cache"],
                     hub_token=opts["hub_token"],
+                    hf_endpoint=opts["hf_endpoint"],
+                    disk_required_gb=opts["disk_required_gb"],
+                    prefer_fp16=(opts["precision"] != "fp32" and dtype.lower() != "float32"),
                 ),
             ),
             (
@@ -3423,6 +4027,7 @@ def get_hub_runtime_scripts(
                     custom_domain=opts["custom_domain"],
                     auth_token=opts["auth_token"],
                     hub_token=opts["hub_token"],
+                    hf_endpoint=opts["hf_endpoint"],
                     refresh_only=False,
                 ),
             ),
@@ -3447,6 +4052,9 @@ def get_hub_runtime_scripts(
                     repo_id=repo_id,
                     use_drive_cache=opts["use_drive_cache"],
                     hub_token=opts["hub_token"],
+                    hf_endpoint=opts["hf_endpoint"],
+                    disk_required_gb=opts["disk_required_gb"],
+                    prefer_fp16=(opts["precision"] != "fp32" and dtype.lower() != "float32"),
                 ),
             ),
             (
@@ -3466,6 +4074,7 @@ def get_hub_runtime_scripts(
                     custom_domain=opts["custom_domain"],
                     auth_token=opts["auth_token"],
                     hub_token=opts["hub_token"],
+                    hf_endpoint=opts["hf_endpoint"],
                     refresh_only=False,
                 ),
             ),
@@ -3502,6 +4111,7 @@ def get_hub_refresh_tunnel_script(
                 custom_domain=opts["custom_domain"],
                 auth_token=opts["auth_token"],
                 hub_token=opts["hub_token"],
+                hf_endpoint=opts["hf_endpoint"],
                 refresh_only=True,
             ),
         )
@@ -3517,6 +4127,7 @@ def get_hub_refresh_tunnel_script(
                 cloudflared_token=opts["cloudflared_token"],
                 custom_domain=opts["custom_domain"],
                 auth_token=opts["auth_token"],
+                hf_endpoint=opts["hf_endpoint"],
                 refresh_only=True,
             ),
         )
@@ -3540,6 +4151,7 @@ def get_hub_refresh_tunnel_script(
                 custom_domain=opts["custom_domain"],
                 auth_token=opts["auth_token"],
                 hub_token=opts["hub_token"],
+                hf_endpoint=opts["hf_endpoint"],
                 refresh_only=True,
             ),
         )
@@ -3561,8 +4173,27 @@ def get_hub_refresh_tunnel_script(
                 custom_domain=opts["custom_domain"],
                 auth_token=opts["auth_token"],
                 hub_token=opts["hub_token"],
+                hf_endpoint=opts["hf_endpoint"],
                 refresh_only=True,
             ),
         )
 
     raise ValueError(f"Unknown Hub runtime_id: {recipe_id!r}")
+
+
+def get_hub_hot_restart_script(
+    recipe_id: str,
+    *,
+    gpu_tier: str = "L4",
+    extra_config: Optional[Dict[str, Any]] = None,
+    auth_token: Optional[str] = None,
+) -> Tuple[str, str]:
+    """Return `(filename, pure_ascii_script)` that hot-restarts ONLY worker + tunnel with updated vram_limits."""
+    cfg = dict(extra_config or {})
+    if auth_token and not cfg.get("auth_token"):
+        cfg["auth_token"] = auth_token
+    steps = get_hub_runtime_scripts(recipe_id, gpu_tier=gpu_tier, extra_config=cfg)
+    for stage, fname, script in steps:
+        if stage == "starting":
+            return fname, script
+    raise ValueError(f"Hub runtime {recipe_id!r} has no starting step")

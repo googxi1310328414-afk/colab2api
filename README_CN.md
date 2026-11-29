@@ -49,6 +49,7 @@ cp .env.example .env
 
 # 强烈建议在公网或局域网服务器上设置管理员密码：
 # 编辑 .env 设置 COLAB2API_ADMIN_PASSWORD=<强密码>
+# （留空则首次启动时自动生成随机密码，用 `docker compose logs colab2api` 查看）
 docker compose up -d --build
 
 # 验证网关健康状态
@@ -115,11 +116,13 @@ Colab2API 将每个 Google Colab 账号保存在独立的凭证文件（`data/cr
 
 ## 安全与管理员登录锁
 
-- 本地开发默认免密开放，方便快速上手。
-- **部署到局域网或公网 Linux 服务器时，强烈建议开启管理员登录锁**（二选一）：
-  - 在 `.env` 中配置 `COLAB2API_ADMIN_PASSWORD=<强密码>`；或
-  - 进入 Web 控制台 → **日志与设置（Logs & Settings）** → **控制台安全锁** 在线设置。
+- 本地开发（监听 `127.0.0.1`、未设密码）时控制台免密可用，但**只接受网关本机的直接访问**。来自其他机器的请求、带反向代理头（`X-Forwarded-*`、`X-Real-IP`、`Forwarded`）的请求、DNS rebinding 形式的 `Host`，以及跨站 `Origin`，一律返回 `403`。所以别的机器、或者你浏览的某个网页，都无法使用或抢先设置控制台。
+- **对外暴露的网关**（监听 `0.0.0.0` 等非回环地址，或 `COLAB2API_ENV=production`，即 Docker / systemd 的默认配置）不会在无密码状态下运行：如果 `COLAB2API_ADMIN_PASSWORD` 为空，首次启动时会自动生成随机密码，并**在日志中打印一次**（`docker compose logs colab2api`、`journalctl -u colab2api` 或 `data/colab2api.log`）。数据库只保存它的 scrypt 哈希；设置 `COLAB2API_ADMIN_PASSWORD` 后始终以环境变量为准。
+- 设置或修改密码（二选一）：在 `.env` 中配置 `COLAB2API_ADMIN_PASSWORD=<强密码>`；或进入 Web 控制台 → **日志与设置（Logs & Settings）** → **控制台安全锁** 在线设置。对外暴露的网关不允许关闭密码。
 - 开启后，所有 `/admin/api/*` 管理接口均需携带签名 `HttpOnly` Cookie（在 HTTPS 反代下自动附带 `Secure` 属性）或自动化脚本使用的 `X-Admin-Token` 请求头；同时 CORS 会自动收紧，不再使用通配符放行。
+- 可选 `COLAB2API_ALLOWED_HOSTS=gpu.example.com,*.corp.example`：拒绝其他 `Host` 头（回环地址和 `COLAB2API_PUBLIC_BASE_URL` 的域名始终放行）。
+- 仅当网关前面已有外部鉴权（Cloudflare Access、oauth2-proxy 等）时，才可设置 `COLAB2API_INSECURE_NO_ADMIN_AUTH=1`，让管理 API 对所有客户端免密开放。
+- 内置 ComfyUI 配方（`minimax-h3`、`comfyui-base`、导入的工作流）只让 ComfyUI 监听 `127.0.0.1:8187`，前面由一个校验 token 的反代占用 `:8188`（Cloudflare 隧道和 SSH 备用通道都指向这个端口）。请求必须携带节点的 worker token（`Authorization: Bearer ...`，网关会自动带上）；如需在浏览器里打开 ComfyUI 界面，先访问一次 `<隧道地址>/?c2a_token=<token>`（token 即节点的 `extra_config.auth_token`，也保存在 VM 的 `/content/comfyui_worker_token.txt`）。此前已部署的节点在重新部署前保持原有布局。
 
 ---
 

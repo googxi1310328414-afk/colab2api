@@ -25,7 +25,6 @@ from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import AsyncMock, patch
 
 from aiohttp import web
-from fastapi.testclient import TestClient
 
 from colab2api import OUTPUTS_DIR as REAL_OUTPUTS_DIR
 from colab2api import colab_manager as cm_mod
@@ -50,6 +49,7 @@ from colab2api.recipes import (
 from colab2api.router import GatewayRouter, set_router
 from colab2api.schemas import AccountCreate, ApiKeyCreate, ManualNodeCreate, NodeCreate
 from main import create_app
+from tests._local_client import local_test_client
 
 
 def _make_minimal_png(width: int = 4, height: int = 4, rgb: Tuple[int, int, int] = (29, 78, 216)) -> bytes:
@@ -718,7 +718,7 @@ class TestGatewayAPIAndRouting(unittest.TestCase):
             detect_cli=False,
             start_background_loops=False,
         )
-        self._client_cm = TestClient(self.app)
+        self._client_cm = local_test_client(self.app)
         self.client = self._client_cm.__enter__()
         self.default_key = self.db.list_api_keys()[0]
         self.auth_headers = {"Authorization": f"Bearer {self.default_key.key}"}

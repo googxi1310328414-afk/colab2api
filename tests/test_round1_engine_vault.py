@@ -42,8 +42,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from fastapi.testclient import TestClient
-
 from colab2api import DEFAULT_DB_PATH as REAL_DB_PATH
 from colab2api import colab_engine as ce_mod
 from colab2api import colab_manager as cm_mod
@@ -85,6 +83,7 @@ from colab2api.schemas import (
     WebhookCreate,
 )
 from main import create_app
+from tests._local_client import local_test_client
 from tests.test_gateway import FAKE_PNG_BYTES, _MockUpstreamServer
 
 
@@ -1413,7 +1412,7 @@ class TestRound1AdminAPIsAndSecurity(unittest.TestCase):
             detect_cli=False,
             start_background_loops=False,
         )
-        self._client_cm = TestClient(self.app)
+        self._client_cm = local_test_client(self.app)
         self.client = self._client_cm.__enter__()
         self.default_key = self.db.list_api_keys()[0]
         self.auth_headers = {"Authorization": f"Bearer {self.default_key.key}"}
@@ -1495,14 +1494,16 @@ class TestRound1AdminAPIsAndSecurity(unittest.TestCase):
         )
         self.assertEqual(r_wrong_tok.status_code, 401)
 
-        # 2. Fetch genuine server-issued playground_token from /admin/api/dashboard
-        dash = self.client.get(
-            "/admin/api/dashboard",
-            headers={
-                "x-forwarded-proto": "https",
-                "x-forwarded-host": "gpu.linuxbox.example",
-            },
-        )
+        # 2. Fetch genuine server-issued playground_token from /admin/api/dashboard.
+        # Behind a reverse proxy a password-less admin API is refused unless the operator explicitly
+        # opts out (external auth gate); the forwarded headers must still drive gateway_base_url.
+        proxied_headers = {
+            "x-forwarded-proto": "https",
+            "x-forwarded-host": "gpu.linuxbox.example",
+        }
+        self.assertEqual(self.client.get("/admin/api/dashboard", headers=proxied_headers).status_code, 403)
+        with patch.dict(os.environ, {"COLAB2API_INSECURE_NO_ADMIN_AUTH": "1"}):
+            dash = self.client.get("/admin/api/dashboard", headers=proxied_headers)
         self.assertEqual(dash.status_code, 200)
         dash_data = dash.json()
         pg_token = dash_data["playground_token"]

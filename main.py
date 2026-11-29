@@ -18,7 +18,12 @@ from colab2api import BASE_DIR
 from colab2api.admin_auth import (
     AdminAuthMiddleware,
     DynamicCORSMiddleware,
+    TrustedHostGuardMiddleware,
+    ensure_admin_auth_for_exposed_bind,
     ensure_env_admin_password,
+    insecure_no_admin_auth,
+    is_admin_auth_enabled,
+    is_exposed_deployment,
 )
 from colab2api.db import get_db, init_db
 from colab2api.router import get_router
@@ -50,6 +55,28 @@ def _resolve_default_port() -> int:
         return 7860
 
 
+def _print_generated_admin_password(password: str) -> None:
+    """Show a startup-generated admin password exactly once (only its scrypt hash is stored)."""
+    rule = "=" * 72
+    print(
+        "\n".join(
+            [
+                rule,
+                "[Colab2API] This gateway is reachable beyond loopback and no admin password was set,",
+                "[Colab2API] so the admin console has been locked with a generated password:",
+                "",
+                f"    {password}",
+                "",
+                "[Colab2API] It is shown only this once. Change it in the console (Logs & Settings), or set",
+                "[Colab2API] COLAB2API_ADMIN_PASSWORD and restart (the variable always overrides it).",
+                "[Colab2API] 网关监听在非回环地址且未设置管理员密码，已自动生成上面的密码（仅显示这一次）。",
+                rule,
+            ]
+        ),
+        flush=True,
+    )
+
+
 def create_app(
     *,
     db_path: Optional[Path] = None,
@@ -72,6 +99,18 @@ def create_app(
             ensure_env_admin_password()
         except Exception:
             pass
+
+        # Secure default: never serve a password-less admin API beyond loopback. Errors propagate so an
+        # exposed gateway fails closed instead of starting unprotected.
+        generated_password = ensure_admin_auth_for_exposed_bind()
+        if generated_password:
+            _print_generated_admin_password(generated_password)
+        elif is_exposed_deployment() and insecure_no_admin_auth() and not is_admin_auth_enabled():
+            print(
+                "[Colab2API] WARNING: COLAB2API_INSECURE_NO_ADMIN_AUTH=1 - the admin API answers every client "
+                "that can reach this port without a password. Only use this behind an external auth gate.",
+                flush=True,
+            )
 
         if detect_cli:
             try:
@@ -124,9 +163,11 @@ def create_app(
     )
     application.state.playground_token = secrets.token_urlsafe(32)
 
-    # AdminAuthMiddleware runs inside DynamicCORSMiddleware so 401s still carry proper CORS headers
+    # AdminAuthMiddleware runs inside DynamicCORSMiddleware so 401s still carry proper CORS headers;
+    # the optional COLAB2API_ALLOWED_HOSTS guard is outermost and rejects unknown Host headers first.
     application.add_middleware(AdminAuthMiddleware)
     application.add_middleware(DynamicCORSMiddleware)
+    application.add_middleware(TrustedHostGuardMiddleware)
 
     application.include_router(openai_router)
     application.include_router(protocols_router)
@@ -165,6 +206,9 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=_resolve_default_port())
     parser.add_argument("--reload", action="store_true")
     args = parser.parse_args()
+    # The secure-default checks (generated admin password, strict CORS) read the bind address from
+    # the environment, so make the effective --host visible to them (also for --reload workers).
+    os.environ["COLAB2API_HOST"] = args.host
 
     import uvicorn
 

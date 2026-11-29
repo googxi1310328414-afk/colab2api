@@ -1822,11 +1822,14 @@ class ColabEngine:
         "qwen-image-2.1": ("content/qwen_worker_token.txt",),
         "flux-2": ("content/flux2_worker_token.txt",),
         "vllm-openai": ("content/vllm_worker_token.txt",),
+        "minimax-h3": ("content/comfyui_worker_token.txt",),
+        "comfyui-base": ("content/comfyui_worker_token.txt",),
     }
     _ALL_TOKEN_FILES: Tuple[str, ...] = (
         "content/qwen_worker_token.txt",
         "content/flux2_worker_token.txt",
         "content/vllm_worker_token.txt",
+        "content/comfyui_worker_token.txt",
         "content/worker_token.txt",
     )
 

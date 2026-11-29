@@ -42,6 +42,7 @@ cp .env.example .env
 
 # Strongly recommended on internet/LAN servers: set an admin password
 # Edit .env and set COLAB2API_ADMIN_PASSWORD=<strong-password>
+# (if left empty, a random one is generated on first start: see `docker compose logs colab2api`)
 docker compose up -d --build
 
 # Verify gateway health
@@ -108,12 +109,14 @@ Colab2API stores every Google Colab account in an isolated vault file (`data/cre
 
 ## Security & Admin Lock
 
-- By default (local development), Admin Console routes are open for zero-friction onboarding.
-- **For any LAN or public Linux server**, enable **Admin Auth** via either:
-  - Environment variable `COLAB2API_ADMIN_PASSWORD=<strong-password>` in `.env`, OR
-  - Web Console -> **日志与设置 (Logs & Settings)** -> **控制台安全锁 (Admin Auth)**.
+- Local development (bound to `127.0.0.1`, no password): the Admin Console works without a password, but **only for direct requests from the gateway host**. Remote clients, requests that carry reverse-proxy headers (`X-Forwarded-*`, `X-Real-IP`, `Forwarded`), DNS-rebinding `Host` headers and cross-site `Origin`s get `403`, so neither another machine nor a web page you visit can use or claim the console.
+- **Exposed gateways** (non-loopback bind such as `0.0.0.0`, or `COLAB2API_ENV=production`, the Docker/systemd default) never run without a password: if `COLAB2API_ADMIN_PASSWORD` is empty, a random password is generated on first start and **printed once to the log** (`docker compose logs colab2api`, `journalctl -u colab2api`, or `data/colab2api.log`). Only its scrypt hash is stored; setting `COLAB2API_ADMIN_PASSWORD` always overrides it.
+- Set or rotate the password via `COLAB2API_ADMIN_PASSWORD=<strong-password>` in `.env`, or Web Console -> **日志与设置 (Logs & Settings)** -> **控制台安全锁 (Admin Auth)**. Disabling it is refused on exposed gateways.
 - Once enabled, all `/admin/api/*` requests require either the signed `HttpOnly` cookie (`colab2api_admin_session`, automatically marked `Secure` behind HTTPS reverse proxies via `X-Forwarded-Proto: https`) or the `X-Admin-Token` header for CLI/CI scripts.
 - CORS automatically tightens when Admin Auth is enabled or `COLAB2API_ENV=production` / `COLAB2API_ALLOWED_ORIGINS` is set.
+- Optional `COLAB2API_ALLOWED_HOSTS=gpu.example.com,*.corp.example` rejects any other `Host` header (loopback and the `COLAB2API_PUBLIC_BASE_URL` host are always accepted).
+- Only if an external auth gate (Cloudflare Access, oauth2-proxy, ...) protects the gateway: `COLAB2API_INSECURE_NO_ADMIN_AUTH=1` serves the admin API without a password to every client.
+- Built-in ComfyUI recipes (`minimax-h3`, `comfyui-base`, imported workflows) run ComfyUI on `127.0.0.1:8187` only, behind a token-checking proxy on `:8188` (the port the Cloudflare tunnel and SSH fallback use). Requests need the node's worker token (`Authorization: Bearer ...`, sent by the gateway automatically); to open the ComfyUI UI in a browser, visit `<tunnel-url>/?c2a_token=<token>` once (the token is the node's `extra_config.auth_token`, also in `/content/comfyui_worker_token.txt` on the VM). Nodes deployed before this change keep their old layout until redeployed.
 
 ---
 

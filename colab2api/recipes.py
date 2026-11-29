@@ -1093,6 +1093,364 @@ print("DOWNLOAD_MODELS_DONE", flush=True)
 """
 
 
+# ComfyUI has no authentication of its own. Built-in ComfyUI recipes therefore run it on loopback only
+# (COMFYUI_INTERNAL_PORT) and put the Colab2API auth proxy on COMFYUI_PUBLIC_PORT, the port the Cloudflare
+# tunnel and the SSH fallback point at, so every request needs the node's worker token.
+COMFYUI_PUBLIC_PORT = 8188
+COMFYUI_INTERNAL_PORT = 8187
+
+COMFYUI_AUTH_PROXY_SOURCE = r'''"""Colab2API auth proxy: bearer-token gate in front of a loopback-only ComfyUI (HTTP + WebSocket).
+
+Every request must carry the node's worker token, either as `Authorization: Bearer <token>` (what the
+gateway sends) or as the HttpOnly cookie set by opening `/?c2a_token=<token>` once in a browser.
+"""
+import asyncio
+import hmac
+import os
+from http.cookies import SimpleCookie
+
+from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, TCPConnector, WSMsgType, web
+from multidict import CIMultiDict
+
+LISTEN_HOST = os.environ.get("C2A_PROXY_HOST", "0.0.0.0")
+LISTEN_PORT = int(os.environ.get("C2A_PROXY_PORT", "8188"))
+UPSTREAM = os.environ.get("C2A_UPSTREAM", "http://127.0.0.1:8187").rstrip("/")
+TOKEN = os.environ.get("COLAB2API_WORKER_TOKEN", "").strip()
+MAX_BODY = int(os.environ.get("C2A_PROXY_MAX_BODY", str(1024 * 1024 * 1024)))
+COOKIE_NAME = "c2a_comfy_token"
+QUERY_PARAM = "c2a_token"
+SESSION_KEY = web.AppKey("session", ClientSession) if hasattr(web, "AppKey") else "session"
+
+HOP_BY_HOP = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+REQUEST_SKIP = HOP_BY_HOP | {"host", "content-length", "authorization"}
+UNAUTHORIZED_TEXT = (
+    "401 Unauthorized: this ComfyUI is protected by Colab2API.\n"
+    "Send 'Authorization: Bearer <token>', or open this URL once in a browser with ?c2a_token=<token>.\n"
+    "The token is the node's extra_config.auth_token (also in /content/comfyui_worker_token.txt on the VM).\n"
+)
+
+
+def _token_ok(candidate):
+    return bool(candidate) and hmac.compare_digest(candidate.encode("utf-8"), TOKEN.encode("utf-8"))
+
+
+def _presented_token(request):
+    auth = request.headers.get("Authorization", "")
+    if auth[:7].lower() == "bearer ":
+        return auth[7:].strip()
+    return request.cookies.get(COOKIE_NAME, "")
+
+
+def _unauthorized():
+    return web.Response(status=401, text=UNAUTHORIZED_TEXT, headers={"WWW-Authenticate": 'Bearer realm="colab2api"'})
+
+
+def _bad_gateway(exc):
+    return web.Response(status=502, text="502 Bad Gateway: ComfyUI is not reachable (%s)\n" % type(exc).__name__)
+
+
+def _is_https(request):
+    proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+    return proto == "https" or request.secure
+
+
+def _upstream_path(request):
+    url = request.rel_url
+    if QUERY_PARAM in url.query:
+        url = url.with_query([(k, v) for k, v in url.query.items() if k != QUERY_PARAM])
+    return str(url)
+
+
+def _strip_auth_cookie(value):
+    jar = SimpleCookie()
+    try:
+        jar.load(value)
+    except Exception:
+        return value
+    if COOKIE_NAME not in jar:
+        return value
+    return "; ".join(name + "=" + morsel.coded_value for name, morsel in jar.items() if name != COOKIE_NAME)
+
+
+def _forward_headers(request, websocket=False):
+    out = CIMultiDict()
+    for name, value in request.headers.items():
+        low = name.lower()
+        if low in REQUEST_SKIP or (websocket and low.startswith("sec-websocket-")):
+            continue
+        if low == "cookie":
+            value = _strip_auth_cookie(value)
+            if not value:
+                continue
+        out.add(name, value)
+    return out
+
+
+async def _proxy_http(request):
+    body = await request.read() if request.body_exists else None
+    try:
+        upstream = await request.app[SESSION_KEY].request(
+            request.method,
+            UPSTREAM + _upstream_path(request),
+            headers=_forward_headers(request),
+            data=body,
+            allow_redirects=False,
+        )
+    except (ClientError, asyncio.TimeoutError, OSError) as exc:
+        return _bad_gateway(exc)
+    try:
+        resp = web.StreamResponse(status=upstream.status, reason=upstream.reason)
+        for name, value in upstream.headers.items():
+            if name.lower() not in HOP_BY_HOP:
+                resp.headers.add(name, value)
+        await resp.prepare(request)
+        async for chunk in upstream.content.iter_chunked(65536):
+            await resp.write(chunk)
+        await resp.write_eof()
+        return resp
+    finally:
+        upstream.release()
+
+
+async def _pump(src, dst):
+    try:
+        async for msg in src:
+            if msg.type == WSMsgType.TEXT:
+                await dst.send_str(msg.data)
+            elif msg.type == WSMsgType.BINARY:
+                await dst.send_bytes(msg.data)
+            elif msg.type == WSMsgType.ERROR:
+                break
+    except Exception:
+        pass
+
+
+async def _proxy_websocket(request):
+    protocols = [p.strip() for p in request.headers.get("Sec-WebSocket-Protocol", "").split(",") if p.strip()]
+    target = UPSTREAM.replace("https://", "wss://", 1).replace("http://", "ws://", 1) + _upstream_path(request)
+    try:
+        upstream = await request.app[SESSION_KEY].ws_connect(
+            target,
+            headers=_forward_headers(request, websocket=True),
+            protocols=protocols,
+            max_msg_size=0,
+        )
+    except (ClientError, asyncio.TimeoutError, OSError) as exc:
+        return _bad_gateway(exc)
+    downstream = web.WebSocketResponse(protocols=protocols, max_msg_size=0)
+    try:
+        await downstream.prepare(request)
+    except Exception:
+        await upstream.close()
+        raise
+    tasks = [asyncio.ensure_future(_pump(downstream, upstream)), asyncio.ensure_future(_pump(upstream, downstream))]
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await upstream.close()
+        await downstream.close()
+    return downstream
+
+
+async def handle(request):
+    if TOKEN:
+        query_token = request.query.get(QUERY_PARAM)
+        if query_token is not None and request.method in ("GET", "HEAD"):
+            if not _token_ok(query_token):
+                return _unauthorized()
+            resp = web.Response(status=302, headers={"Location": _upstream_path(request)})
+            resp.set_cookie(
+                COOKIE_NAME,
+                TOKEN,
+                max_age=7 * 24 * 3600,
+                path="/",
+                httponly=True,
+                samesite="Lax",
+                secure=_is_https(request),
+            )
+            return resp
+        preflight = request.method == "OPTIONS" and "Access-Control-Request-Method" in request.headers
+        if not preflight and not _token_ok(_presented_token(request)):
+            return _unauthorized()
+    if request.headers.get("Upgrade", "").lower() == "websocket":
+        return await _proxy_websocket(request)
+    return await _proxy_http(request)
+
+
+async def _on_startup(app):
+    app[SESSION_KEY] = ClientSession(
+        timeout=ClientTimeout(total=None, sock_connect=10),
+        auto_decompress=False,
+        cookie_jar=DummyCookieJar(),
+        skip_auto_headers=("Accept-Encoding", "User-Agent"),
+        connector=TCPConnector(limit=0),
+    )
+
+
+async def _on_cleanup(app):
+    await app[SESSION_KEY].close()
+
+
+def main():
+    app = web.Application(client_max_size=MAX_BODY)
+    app.on_startup.append(_on_startup)
+    app.on_cleanup.append(_on_cleanup)
+    app.router.add_route("*", "/{tail:.*}", handle)
+    mode = "Bearer token required" if TOKEN else "WARNING: no worker token, authentication disabled"
+    print("Colab2API ComfyUI auth proxy on %s:%d -> %s (%s)" % (LISTEN_HOST, LISTEN_PORT, UPSTREAM, mode), flush=True)
+    web.run_app(app, host=LISTEN_HOST, port=LISTEN_PORT, access_log=None, print=None)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def _comfyui_runtime_prelude(auth_token: str = "") -> str:
+    """Colab-side helpers shared by ComfyUI start/refresh scripts: worker token file, loopback ComfyUI, auth proxy.
+
+    Needs `json`, `os`, `subprocess`, `sys`, `time`, `urllib.error` and `urllib.request` imported first.
+    """
+    proxy_repr = repr(COMFYUI_AUTH_PROXY_SOURCE)
+    auth_token_repr = repr(auth_token or "")
+    return f"""COMFY_DIR = "/content/ComfyUI"
+COMFY_LOG = "/content/comfyui.log"
+COMFY_PUBLIC_PORT = {COMFYUI_PUBLIC_PORT}
+COMFY_INTERNAL_PORT = {COMFYUI_INTERNAL_PORT}
+PROXY_PATH = "/content/colab2api_comfy_proxy.py"
+PROXY_LOG = "/content/comfyui_proxy.log"
+TOKEN_FILE = "/content/comfyui_worker_token.txt"
+PROXY_SOURCE = {proxy_repr}
+WORKER_TOKEN = {auth_token_repr}
+
+if WORKER_TOKEN:
+    with open(TOKEN_FILE, "w", encoding="utf-8") as tf:
+        tf.write(WORKER_TOKEN + "\\n")
+    try:
+        os.chmod(TOKEN_FILE, 0o600)
+    except OSError:
+        pass
+elif os.path.isfile(TOKEN_FILE):
+    try:
+        WORKER_TOKEN = open(TOKEN_FILE, "r", encoding="utf-8").read().strip()
+    except OSError:
+        pass
+
+
+def _comfy_http_status(port, token=None, timeout=3):
+    headers = {{"Authorization": "Bearer " + token}} if token else {{}}
+    req = urllib.request.Request("http://127.0.0.1:%d/system_stats" % port, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, b""
+    except Exception:
+        return None, b""
+
+
+def _internal_comfy_stats():
+    status, body = _comfy_http_status(COMFY_INTERNAL_PORT)
+    if status != 200:
+        return None
+    try:
+        return json.loads(body.decode("utf-8", errors="replace"))
+    except ValueError:
+        return {{}}
+
+
+def _start_internal_comfy(log_mode):
+    with open(COMFY_LOG, log_mode, encoding="utf-8") as log_f:
+        subprocess.Popen(
+            [
+                sys.executable,
+                os.path.join(COMFY_DIR, "main.py"),
+                "--listen",
+                "127.0.0.1",
+                "--port",
+                str(COMFY_INTERNAL_PORT),
+                "--enable-cors-header",
+            ],
+            cwd=COMFY_DIR,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+
+def _wait_internal_comfy(attempts=90):
+    for _ in range(attempts):
+        stats = _internal_comfy_stats()
+        if stats is not None:
+            return stats
+        time.sleep(2)
+    return None
+
+
+def _proxy_healthy():
+    status, _ = _comfy_http_status(COMFY_PUBLIC_PORT, token=WORKER_TOKEN or None)
+    return status == 200
+
+
+def _start_auth_proxy():
+    subprocess.run("pkill -f '[c]olab2api_comfy_proxy.py' || true", shell=True)
+    time.sleep(1)
+    with open(PROXY_PATH, "w", encoding="utf-8") as pf:
+        pf.write(PROXY_SOURCE)
+    proxy_env = os.environ.copy()
+    proxy_env.update(
+        {{
+            "COLAB2API_WORKER_TOKEN": WORKER_TOKEN,
+            "C2A_PROXY_HOST": "0.0.0.0",
+            "C2A_PROXY_PORT": str(COMFY_PUBLIC_PORT),
+            "C2A_UPSTREAM": "http://127.0.0.1:%d" % COMFY_INTERNAL_PORT,
+        }}
+    )
+    with open(PROXY_LOG, "a", encoding="utf-8") as log_f:
+        subprocess.Popen(
+            [sys.executable, PROXY_PATH],
+            env=proxy_env,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    for _ in range(30):
+        if _proxy_healthy():
+            return True
+        time.sleep(1)
+    if os.path.exists(PROXY_LOG):
+        print(open(PROXY_LOG, errors="replace").read()[-2000:], flush=True)
+    return False
+
+
+def _report_proxy_mode():
+    if not WORKER_TOKEN:
+        print("COMFY_AUTH_PROXY: WARNING - no worker token configured; ComfyUI is reachable without authentication.", flush=True)
+        return
+    status, _ = _comfy_http_status(COMFY_PUBLIC_PORT)
+    if status == 401:
+        print("COMFY_AUTH_PROXY: enforced (requests without the worker token get HTTP 401)", flush=True)
+    else:
+        print("COMFY_AUTH_PROXY: WARNING - unauthenticated probe returned " + str(status), flush=True)
+"""
+
+
 def _comfyui_start_script(
     *,
     cloudflared_token: str = "",
@@ -1100,7 +1458,7 @@ def _comfyui_start_script(
     auth_token: str = "",
 ) -> str:
     tunnel_block = _build_cloudflared_tunnel_snippet(
-        port=8188,
+        port=COMFYUI_PUBLIC_PORT,
         cf_log="/content/cloudflared.log",
         url_file="/content/comfyui_public_url.txt",
         health_path="/system_stats",
@@ -1109,47 +1467,36 @@ def _comfyui_start_script(
         auth_token=auth_token,
         done_marker="START_COMFYUI_DONE",
     )
+    prelude = _comfyui_runtime_prelude(auth_token)
     return f"""import json
 import os
 import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
-COMFY_DIR = "/content/ComfyUI"
-COMFY_LOG = "/content/comfyui.log"
-
+{prelude}
 subprocess.run("pkill -f '[C]omfyUI/main.py' || true", shell=True)
+# Older deployments ran ComfyUI itself on the public port without authentication.
+subprocess.run("pkill -f '[m]ain.py --listen 0.0.0.0 --port 8188' || true", shell=True)
+subprocess.run("pkill -f '[c]olab2api_comfy_proxy.py' || true", shell=True)
 subprocess.run("pkill -f '[c]loudflared tunnel' || true", shell=True)
 time.sleep(2)
 
-with open(COMFY_LOG, "w", encoding="utf-8") as log_f:
-    subprocess.Popen(
-        [sys.executable, "main.py", "--listen", "0.0.0.0", "--port", "8188", "--enable-cors-header"],
-        cwd=COMFY_DIR,
-        stdout=log_f,
-        stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-print("Started ComfyUI, waiting for http://127.0.0.1:8188/system_stats ...", flush=True)
-
-stats = None
-for _ in range(90):
-    try:
-        with urllib.request.urlopen("http://127.0.0.1:8188/system_stats", timeout=3) as resp:
-            if resp.status == 200:
-                stats = json.loads(resp.read().decode("utf-8"))
-                break
-    except Exception:
-        time.sleep(2)
-
+_start_internal_comfy("w")
+print("Started ComfyUI on 127.0.0.1:%d (loopback only), waiting for /system_stats ..." % COMFY_INTERNAL_PORT, flush=True)
+stats = _wait_internal_comfy()
 if stats is None:
     print("ERROR: ComfyUI did not become ready!", flush=True)
     if os.path.exists(COMFY_LOG):
         print(open(COMFY_LOG, errors="replace").read()[-3000:], flush=True)
     raise RuntimeError("ComfyUI failed to start")
+
+if not _start_auth_proxy():
+    raise RuntimeError("Colab2API ComfyUI auth proxy failed to start on port %d" % COMFY_PUBLIC_PORT)
+_report_proxy_mode()
 
 print("=== ComfyUI /system_stats ===", flush=True)
 print(json.dumps(stats, indent=2), flush=True)
@@ -1166,7 +1513,7 @@ def _comfyui_refresh_tunnel_script(
 ) -> str:
     """Non-destructive tunnel refresh for ComfyUI: NEVER kills a healthy ComfyUI process."""
     tunnel_block = _build_cloudflared_tunnel_snippet(
-        port=8188,
+        port=COMFYUI_PUBLIC_PORT,
         cf_log="/content/cloudflared.log",
         url_file="/content/comfyui_public_url.txt",
         health_path="/system_stats",
@@ -1175,47 +1522,41 @@ def _comfyui_refresh_tunnel_script(
         auth_token=auth_token,
         done_marker="REFRESH_TUNNEL_DONE",
     )
+    prelude = _comfyui_runtime_prelude(auth_token)
     return f"""import json
 import os
 import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
-COMFY_DIR = "/content/ComfyUI"
-COMFY_LOG = "/content/comfyui.log"
-
-def _is_comfy_healthy():
-    try:
-        with urllib.request.urlopen("http://127.0.0.1:8188/system_stats", timeout=3) as resp:
-            return resp.status == 200
-    except Exception:
-        return False
-
-if _is_comfy_healthy():
-    print("ComfyUI is already healthy on 127.0.0.1:8188; keeping VRAM weights warm.", flush=True)
+{prelude}
+if _internal_comfy_stats() is not None:
+    print("ComfyUI is already healthy on 127.0.0.1:%d; keeping VRAM weights warm." % COMFY_INTERNAL_PORT, flush=True)
+    if not _proxy_healthy():
+        print("Auth proxy is not answering on port %d; restarting it ..." % COMFY_PUBLIC_PORT, flush=True)
+        if not _start_auth_proxy():
+            raise RuntimeError("Colab2API ComfyUI auth proxy failed to start during tunnel refresh")
+    _report_proxy_mode()
+elif _comfy_http_status(COMFY_PUBLIC_PORT)[0] == 200:
+    # Deployed before the auth proxy existed: ComfyUI itself answers on the public port without auth.
+    print(
+        "WARNING: legacy layout - ComfyUI serves port %d directly WITHOUT authentication. Keeping it to preserve "
+        "loaded weights; redeploy this node to put it behind the Colab2API auth proxy." % COMFY_PUBLIC_PORT,
+        flush=True,
+    )
 else:
-    print("ComfyUI is not listening on 127.0.0.1:8188; starting ComfyUI ...", flush=True)
-    with open(COMFY_LOG, "a", encoding="utf-8") as log_f:
-        subprocess.Popen(
-            [sys.executable, "main.py", "--listen", "0.0.0.0", "--port", "8188", "--enable-cors-header"],
-            cwd=COMFY_DIR,
-            stdout=log_f,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-    ready = False
-    for _ in range(90):
-        if _is_comfy_healthy():
-            ready = True
-            break
-        time.sleep(2)
-    if not ready:
+    print("ComfyUI is not running; starting it on 127.0.0.1:%d behind the auth proxy ..." % COMFY_INTERNAL_PORT, flush=True)
+    _start_internal_comfy("a")
+    if _wait_internal_comfy() is None:
         if os.path.exists(COMFY_LOG):
             print(open(COMFY_LOG, errors="replace").read()[-3000:], flush=True)
         raise RuntimeError("ComfyUI failed to become ready during tunnel refresh")
+    if not _start_auth_proxy():
+        raise RuntimeError("Colab2API ComfyUI auth proxy failed to start during tunnel refresh")
+    _report_proxy_mode()
 
 {tunnel_block}
 """

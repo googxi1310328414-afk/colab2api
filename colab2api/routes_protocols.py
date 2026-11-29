@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
 from colab2api import __version__
+from colab2api.config_io import _sanitize_extra_config
 from colab2api.db import get_db
 from colab2api.rate_limiter import (
     ConcurrencyLimitError,
@@ -1227,6 +1228,17 @@ def _authorize_mcp(
     return True, key_rec, 200, None, {}
 
 
+def _mcp_node_view(node: Any) -> Dict[str, Any]:
+    """Node telemetry for MCP callers (plain API keys): worker / HF / tunnel tokens are redacted.
+
+    Exposing `extra_config.auth_token` would let any API key holder call a GPU worker directly through
+    its public tunnel URL, bypassing the gateway's quotas and the worker auth (incl. the ComfyUI proxy).
+    """
+    data = compute_node_telemetry_extras(node)
+    data["extra_config"] = _sanitize_extra_config(data.get("extra_config"), include_secrets=False)
+    return data
+
+
 async def _execute_mcp_tool(
     tool_name: str,
     arguments: Dict[str, Any],
@@ -1251,7 +1263,7 @@ async def _execute_mcp_tool(
             status=arguments.get("status") or None,
             recipe_id=arguments.get("recipe_id") or None,
         )
-        items = [compute_node_telemetry_extras(n) for n in nodes]
+        items = [_mcp_node_view(n) for n in nodes]
         online_cnt = sum(1 for n in nodes if n.status == "online")
         return True, _mcp_tool_ok({"nodes": items, "count": len(items), "online_count": online_cnt}), None
 
@@ -1424,7 +1436,7 @@ async def _execute_mcp_tool(
                         "ok": True,
                         "node_id": node_id,
                         "status": refreshed.status if refreshed else "stopped",
-                        "node": compute_node_telemetry_extras(refreshed) if refreshed else None,
+                        "node": _mcp_node_view(refreshed) if refreshed else None,
                     }
                 ),
                 None,
@@ -1629,15 +1641,19 @@ async def _execute_mcp_tool(
         except Exception as exc:
             return True, _mcp_tool_error(f"Model Hub deploy failed: {exc}"), raw_ref
 
-        # Redact any worker/hub token fields from the returned node snapshot
+        # Redact any worker/hub token fields via PR #1 `_mcp_node_view` contract
         safe_res = dict(res)
         node_view = safe_res.get("node")
-        if isinstance(node_view, dict) and isinstance(node_view.get("extra_config"), dict):
-            redacted_extra = {
-                k: ("***REDACTED***" if any(s in str(k).lower() for s in ("token", "secret", "password")) else v)
-                for k, v in node_view["extra_config"].items()
-            }
-            safe_res["node"] = {**node_view, "extra_config": redacted_extra}
+        if isinstance(node_view, dict):
+            nid = str(node_view.get("id") or "").strip()
+            rec_obj = db.get_node(nid) if nid else None
+            if rec_obj is not None:
+                safe_res["node"] = _mcp_node_view(rec_obj)
+            elif isinstance(node_view.get("extra_config"), dict):
+                safe_res["node"] = {
+                    **node_view,
+                    "extra_config": _sanitize_extra_config(node_view["extra_config"], include_secrets=False),
+                }
 
         model_used = (
             (safe_res.get("node") or {}).get("extra_config", {}).get("hub_repo_id")
@@ -1654,7 +1670,7 @@ def _read_mcp_resource(uri: str) -> Optional[Dict[str, Any]]:
     if clean == "colab2api://models":
         data: Any = {"models": get_router().list_advertised_models()}
     elif clean == "colab2api://nodes":
-        data = {"nodes": [compute_node_telemetry_extras(n) for n in get_db().list_nodes()]}
+        data = {"nodes": [_mcp_node_view(n) for n in get_db().list_nodes()]}
     elif clean == "colab2api://accounts/cu":
         data = _compute_cu_balance_snapshot()
     elif clean == "colab2api://analytics/24h":

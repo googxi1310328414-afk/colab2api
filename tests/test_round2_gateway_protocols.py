@@ -46,7 +46,6 @@ from typing import Any, Dict, List, Optional
 from unittest.mock import MagicMock, patch
 
 from aiohttp import web
-from fastapi.testclient import TestClient
 from starlette.requests import Request as StarletteRequest
 
 from colab2api.colab_manager import ColabManager, set_colab_manager
@@ -82,6 +81,7 @@ from colab2api.webhooks import (
     set_webhook_dispatcher,
 )
 from main import create_app
+from tests._local_client import local_test_client
 from tests.test_gateway import FAKE_MP4_BYTES, FAKE_PNG_B64, FAKE_PNG_BYTES
 
 
@@ -399,7 +399,7 @@ class _Round2BaseTestCase(unittest.TestCase):
             detect_cli=False,
             start_background_loops=False,
         )
-        self._client_cm = TestClient(self.app)
+        self._client_cm = local_test_client(self.app)
         self.client = self._client_cm.__enter__()
         self.default_key = self.db.list_api_keys()[0]
         self.auth_headers = {"Authorization": f"Bearer {self.default_key.key}"}

@@ -214,8 +214,9 @@ PY
       echo "  MCP Server  : ${base_url}/mcp"
       echo "  Healthcheck : http://127.0.0.1:${PORT}/health"
       if [[ -z "${COLAB2API_ADMIN_PASSWORD:-}" ]]; then
-        echo "  [Security]  : Admin password env not set. For public/LAN servers,"
-        echo "                enable Admin Lock in Settings or set COLAB2API_ADMIN_PASSWORD."
+        echo "  [Security]  : COLAB2API_ADMIN_PASSWORD not set. On a non-loopback bind the first"
+        echo "                start generates an admin password and prints it once to the gateway"
+        echo "                output (daemon mode: ${LOG_FILE}); on loopback only local access works."
       else
         echo "  [Security]  : Admin password protection configured via environment."
       fi

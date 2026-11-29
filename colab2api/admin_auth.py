@@ -1,9 +1,19 @@
-"""Optional Admin Password Protection (scrypt + HMAC-SHA256 HttpOnly cookie / X-Admin-Token) & Dynamic CORS."""
+"""Admin Password Protection (scrypt + HMAC-SHA256 HttpOnly cookie / X-Admin-Token), Secure Defaults & Dynamic CORS.
+
+Secure defaults:
+- A gateway bound to a non-loopback address (or running with COLAB2API_ENV=production) never serves the
+  admin API without a password: if none is configured, one is generated at startup and printed once.
+- While no password is configured, /admin/api/* only answers direct local requests (loopback peer, no
+  reverse-proxy headers, loopback/IP-literal Host to defeat DNS rebinding, no foreign Origin to defeat CSRF).
+- COLAB2API_ALLOWED_HOSTS optionally restricts the accepted Host header for every request.
+- COLAB2API_INSECURE_NO_ADMIN_AUTH=1 is the explicit opt-out for deployments protected by an external gate.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import secrets
@@ -14,7 +24,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from fastapi import Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
+from starlette.datastructures import Headers
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from colab2api.db import Database, get_db, utc_now_iso
@@ -120,8 +131,22 @@ def verify_password(password: str, stored_hash: Optional[str]) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _request_scheme(request: Request) -> str:
+    scope = getattr(request, "scope", None)
+    if isinstance(scope, dict) and scope.get("scheme"):
+        return str(scope["scheme"])
+    return str(getattr(getattr(request, "url", None), "scheme", "") or "http")
+
+
+def _request_path(request: Request) -> str:
+    scope = getattr(request, "scope", None)
+    if isinstance(scope, dict) and "path" in scope:
+        return str(scope.get("path") or "")
+    return str(getattr(getattr(request, "url", None), "path", "") or "")
+
+
 def is_https_request(request: Request) -> bool:
-    """Honor X-Forwarded-Proto / Forwarded headers and request.url.scheme."""
+    """Honor X-Forwarded-Proto / Forwarded headers and request scheme."""
     xf_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
     if xf_proto == "https":
         return True
@@ -136,7 +161,7 @@ def is_https_request(request: Request) -> bool:
     if "proto=https" in fwd:
         return True
 
-    return (request.url.scheme or "").lower() == "https"
+    return _request_scheme(request).lower() == "https"
 
 
 # ---------------------------------------------------------------------------
@@ -177,6 +202,25 @@ def ensure_env_admin_password(db: Optional[Database] = None) -> bool:
     target_db = db or get_db()
     _ensure_session_secret(target_db)
     return True
+
+
+def ensure_admin_auth_for_exposed_bind(db: Optional[Database] = None) -> Optional[str]:
+    """Lock the admin API with a generated password when the gateway is exposed without one.
+
+    Returns the generated plaintext password (the caller shows it exactly once), or None when nothing
+    was generated: a password is already configured, the gateway only binds loopback, or the operator
+    explicitly opted out with COLAB2API_INSECURE_NO_ADMIN_AUTH=1. Only the scrypt hash is stored.
+    """
+    if _env_admin_password():
+        return None
+    target_db = db or get_db()
+    if is_admin_auth_enabled(target_db):
+        return None
+    if not is_exposed_deployment() or insecure_no_admin_auth():
+        return None
+    password = secrets.token_urlsafe(18)
+    setup_admin_password(password, db=target_db)
+    return password
 
 
 def setup_admin_password(
@@ -229,8 +273,7 @@ def verify_admin_password(password: str, *, db: Optional[Database] = None) -> bo
         return False
     env_pw = _env_admin_password()
     if env_pw:
-        if hmac.compare_digest(password, env_pw):
-            return True
+        return hmac.compare_digest(password.encode("utf-8"), env_pw.encode("utf-8"))
     target_db = db or get_db()
     stored = _get_raw_setting(target_db, _SETTING_HASH)
     if stored and verify_password(password, stored):
@@ -316,11 +359,14 @@ def authenticate_admin_request(
 ) -> Tuple[bool, Optional[str], Optional[int]]:
     """Inspect request cookie & X-Admin-Token header.
 
-    Returns `(authenticated, via, expires_at_unix)`.
+    Returns `(authenticated, via, expires_at_unix)`. Without a configured password only direct local
+    requests (see `is_local_admin_request`) count as authenticated, unless the operator opted out.
     """
     target_db = db or get_db()
     if not is_admin_auth_enabled(target_db):
-        return True, "disabled", None
+        if insecure_no_admin_auth() or is_local_admin_request(request):
+            return True, "disabled", None
+        return False, None, None
 
     # 1. X-Admin-Token header (for headless Linux automation scripts / curl)
     x_token = (request.headers.get("x-admin-token") or "").strip()
@@ -387,11 +433,206 @@ def get_auth_status_payload(request: Request, *, db: Optional[Database] = None) 
         "enabled": enabled,
         "authenticated": authed,
         "env_locked": bool(_env_admin_password()),
+        "local_only": (not enabled) and not insecure_no_admin_auth(),
         "via": via,
         "https_detected": is_https_request(request),
         "cookie_name": ADMIN_COOKIE_NAME,
         "session_expires_at": exp_iso,
     }
+
+
+# ---------------------------------------------------------------------------
+# Secure Defaults: Local-Only Open Mode, Host Allowlist & Opt-Out
+# ---------------------------------------------------------------------------
+
+_TRUTHY_ENV_VALUES = ("1", "true", "yes", "on")
+
+# Headers only a reverse proxy or tunnel adds: their presence means the request did not come
+# straight from a browser or script running on the gateway host itself.
+_PROXY_HEADER_NAMES = (
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-scheme",
+    "x-real-ip",
+    "cf-connecting-ip",
+    "true-client-ip",
+)
+
+LOCAL_ONLY_DETAIL = (
+    "未设置管理员密码，管理 API 目前只接受网关本机的直接访问。请设置 COLAB2API_ADMIN_PASSWORD 后重启，"
+    "或在网关本机打开控制台设置密码。 / No admin password is configured, so the admin API only accepts "
+    "direct requests from the gateway host. Set COLAB2API_ADMIN_PASSWORD and restart, or set a password "
+    "from the gateway host."
+)
+
+
+def insecure_no_admin_auth() -> bool:
+    """Explicit opt-out (COLAB2API_INSECURE_NO_ADMIN_AUTH=1): serve the admin API without a password to anyone."""
+    return (os.environ.get("COLAB2API_INSECURE_NO_ADMIN_AUTH") or "").strip().lower() in _TRUTHY_ENV_VALUES
+
+
+def is_exposed_deployment() -> bool:
+    """True when the gateway binds a non-loopback address or runs in production/server mode."""
+    return _is_non_loopback_bind()
+
+
+def _host_only(value: Optional[str]) -> str:
+    """Lowercase host part of a Host header / bind address (port and IPv6 brackets removed)."""
+    raw = (value or "").strip().lower()
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end == -1:
+            return raw
+        tail = raw[end + 1 :]
+        if tail and not (tail.startswith(":") and tail[1:].isdigit()):
+            return raw
+        raw = raw[1:end]
+    elif raw.count(":") == 1:
+        host_part, port_part = raw.split(":", 1)
+        if port_part.isdigit():
+            raw = host_part
+    return raw.rstrip(".")
+
+
+def _parse_ip(host: str) -> Optional[Any]:
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def _is_loopback_host(value: Optional[str]) -> bool:
+    host = _host_only(value)
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    ip = _parse_ip(host)
+    return bool(ip is not None and ip.is_loopback)
+
+
+def _configured_allowed_hosts() -> List[str]:
+    """COLAB2API_ALLOWED_HOSTS entries: exact hosts, `*.example.com` (subdomains only) or `*` (any)."""
+    raw = os.environ.get("COLAB2API_ALLOWED_HOSTS") or ""
+    return [host for host in (_host_only(part) for part in raw.split(",")) if host]
+
+
+def _host_matches(host: str, patterns: List[str]) -> bool:
+    for pat in patterns:
+        if pat == "*" or host == pat:
+            return True
+        if pat.startswith("*.") and host != pat[1:] and not host.startswith(".") and host.endswith(pat[1:]):
+            return True
+    return False
+
+
+def _implicitly_allowed_hosts() -> Set[str]:
+    """Hosts of COLAB2API_PUBLIC_BASE_URL / COLAB2API_ALLOWED_ORIGINS are always acceptable Host values."""
+    hosts: Set[str] = set()
+    urls = [os.environ.get("COLAB2API_PUBLIC_BASE_URL") or ""] + _parse_env_allowed_origins()
+    for url in urls:
+        try:
+            host = urllib.parse.urlparse(url.strip()).hostname
+        except ValueError:
+            host = None
+        if host:
+            hosts.add(host.lower().rstrip("."))
+    return hosts
+
+
+def is_host_header_allowed(host_header: Optional[str]) -> bool:
+    """COLAB2API_ALLOWED_HOSTS check. Without that variable every Host is accepted; loopback always is."""
+    patterns = _configured_allowed_hosts()
+    if not patterns or "*" in patterns:
+        return True
+    host = _host_only(host_header)
+    if not host:
+        return False
+    if _is_loopback_host(host):
+        return True
+    return _host_matches(host, patterns) or host in _implicitly_allowed_hosts()
+
+
+def _local_host_header_ok(host_header: Optional[str]) -> bool:
+    """DNS-rebinding guard: a password-less admin API only answers to loopback / IP-literal / listed hosts."""
+    host = _host_only(host_header)
+    if not host or _is_loopback_host(host) or _parse_ip(host) is not None:
+        return True
+    return _host_matches(host, _configured_allowed_hosts())
+
+
+def _is_trusted_origin(request: Request, origin: str) -> bool:
+    clean = (origin or "").strip().rstrip("/")
+    if not clean or clean.lower() == "null":
+        return False
+    if _is_loopback_origin(clean) or clean in _request_self_origins(request):
+        return True
+    return clean in _parse_env_allowed_origins()
+
+
+def is_local_admin_request(request: Request) -> bool:
+    """True only for requests made directly on the gateway host, not via a proxy or another website.
+
+    Requires a loopback (or unix-socket) peer, no reverse-proxy headers, a Host header that cannot be the
+    result of DNS rebinding, and no cross-site Origin / Sec-Fetch-Site (CSRF from a page the user visits).
+    """
+    client = request.client
+    peer = (client.host if client else "") or ""
+    if peer:
+        peer_ip = _parse_ip(peer)
+        if peer_ip is None or not peer_ip.is_loopback:
+            return False
+    headers = request.headers
+    if any(headers.get(name) for name in _PROXY_HEADER_NAMES):
+        return False
+    if not _local_host_header_ok(headers.get("host")):
+        return False
+    origin = headers.get("origin")
+    if origin is not None:
+        return _is_trusted_origin(request, origin)
+    return (headers.get("sec-fetch-site") or "").strip().lower() != "cross-site"
+
+
+def admin_auth_disable_blocked_reason(request: Request) -> Optional[str]:
+    """Why /auth/disable must be refused for this request, or None when disabling is allowed."""
+    if _env_admin_password() or insecure_no_admin_auth():
+        return None  # env-locked deployments are rejected by disable_admin_auth itself
+    if is_exposed_deployment():
+        return (
+            "此网关监听在非回环地址上（或处于 production 模式），不能关闭管理员密码；如已在前面加了外部鉴权，"
+            "请设置 COLAB2API_INSECURE_NO_ADMIN_AUTH=1。 / This gateway is exposed beyond loopback, so the admin "
+            "password cannot be disabled. If an external auth gate protects it, set COLAB2API_INSECURE_NO_ADMIN_AUTH=1."
+        )
+    if not is_local_admin_request(request):
+        return (
+            "只能在网关本机关闭管理员密码（关闭后管理 API 只接受本机访问）。 / Disable the admin password from the "
+            "gateway host itself: without a password the admin API only answers local requests."
+        )
+    return None
+
+
+class TrustedHostGuardMiddleware:
+    """Pure-ASGI Host header allowlist driven by COLAB2API_ALLOWED_HOSTS (no-op when unset)."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") in ("http", "websocket"):
+            host_header = Headers(scope=scope).get("host")
+            if not is_host_header_allowed(host_header):
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                    return
+                response = PlainTextResponse("Invalid host header", status_code=400)
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
 
 
 # ---------------------------------------------------------------------------
@@ -411,7 +652,7 @@ class AdminAuthMiddleware(BaseHTTPMiddleware):
     """Protects /admin/api/* whenever admin password protection is enabled."""
 
     async def dispatch(self, request: Request, call_next):
-        path = request.url.path or ""
+        path = _request_path(request)
         if not path.startswith("/admin/api"):
             return await call_next(request)
 
@@ -424,9 +665,20 @@ class AdminAuthMiddleware(BaseHTTPMiddleware):
 
         db = get_db()
         if not is_admin_auth_enabled(db):
-            return await call_next(request)
+            # No password configured: open only to direct local requests (this also keeps the
+            # first-time /admin/api/auth/setup call from being claimed by a remote client).
+            if insecure_no_admin_auth() or is_local_admin_request(request):
+                return await call_next(request)
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "detail": LOCAL_ONLY_DETAIL,
+                    "error": "admin_auth_not_configured",
+                    "auth_enabled": False,
+                    "authenticated": False,
+                },
+            )
 
-        # /admin/api/auth/setup is ONLY exempt when auth is currently disabled
         authed, _via, _exp = authenticate_admin_request(request, db=db)
         if not authed:
             return JSONResponse(
@@ -455,8 +707,7 @@ def _parse_env_allowed_origins() -> List[str]:
 def _is_loopback_origin(origin: str) -> bool:
     try:
         parsed = urllib.parse.urlparse(origin)
-        host = (parsed.hostname or "").strip().lower()
-        return host in ("127.0.0.1", "localhost", "::1")
+        return _is_loopback_host(parsed.hostname or "")
     except Exception:
         return False
 
@@ -466,21 +717,22 @@ def _is_non_loopback_bind() -> bool:
     env_mode = (os.environ.get("COLAB2API_ENV") or "").strip().lower()
     if env_mode in ("production", "prod", "server", "docker"):
         return True
-    if host and host not in ("127.0.0.1", "localhost", "::1"):
+    if host and not _is_loopback_host(host):
         return True
     return False
 
 
 def _request_self_origins(request: Request) -> Set[str]:
     origins: Set[str] = set()
-    scheme = "https" if is_https_request(request) else (request.url.scheme or "http")
+    base_scheme = _request_scheme(request) or "http"
+    scheme = "https" if is_https_request(request) else base_scheme
     xf_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
     if xf_host:
         origins.add(f"{scheme}://{xf_host}".rstrip("/"))
     host_hdr = (request.headers.get("host") or "").strip()
     if host_hdr:
         origins.add(f"{scheme}://{host_hdr}".rstrip("/"))
-        origins.add(f"{request.url.scheme or 'http'}://{host_hdr}".rstrip("/"))
+        origins.add(f"{base_scheme}://{host_hdr}".rstrip("/"))
     return origins
 
 
@@ -521,7 +773,10 @@ def resolve_cors_policy(request: Request, origin: str) -> Tuple[Optional[str], b
             return clean_origin, True
         return None, False
 
-    # Default local/unauthenticated developer mode: permissive CORS
+    # Default local/unauthenticated developer mode: permissive CORS for the bearer-token APIs, but the
+    # password-less admin API is only readable by pages served from this machine (or listed origins).
+    if _request_path(request).startswith("/admin/api") and not _is_trusted_origin(request, clean_origin):
+        return None, False
     return clean_origin, True
 
 

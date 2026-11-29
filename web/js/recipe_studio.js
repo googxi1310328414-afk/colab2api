@@ -86,7 +86,7 @@ export function createRecipeStudioController(deps) {
     // Config backup/restore
     pendingImportBundle: null,
     // Admin auth state
-    authStatus: { enabled: false, authenticated: true },
+    authStatus: { enabled: false, authenticated: true, local_only: false },
   };
 
   // ========================================================================
@@ -731,11 +731,17 @@ export function createRecipeStudioController(deps) {
         enabled: Boolean(status?.enabled),
         authenticated: status?.authenticated !== false,
         env_locked: Boolean(status?.env_locked || status?.env_managed || status?.from_env),
+        local_only: Boolean(status?.local_only),
         https_detected: Boolean(status?.https_detected),
       };
       renderAdminAuthCard();
       if (rs.authStatus.enabled && !rs.authStatus.authenticated) {
         showAdminLoginGate("管理员密码保护已启用，请登录后继续管理控制台。");
+      } else if (rs.authStatus.local_only && !rs.authStatus.authenticated) {
+        showAdminLoginGate(
+          "未设置管理员密码，管理 API 目前只接受网关本机直连。请设置 COLAB2API_ADMIN_PASSWORD 后重启，或在网关本机打开控制台设置密码。",
+          { localOnlyBlocked: true }
+        );
       } else {
         hideAdminLoginGate();
       }
@@ -754,7 +760,9 @@ export function createRecipeStudioController(deps) {
     const enabled = Boolean(rs.authStatus.enabled);
 
     if (pill) {
-      pill.textContent = enabled ? "已保护 · 密码锁定" : "未启用 · 开放模式";
+      pill.textContent = enabled
+        ? "已保护 · 密码锁定"
+        : (rs.authStatus.local_only ? "未启用 · 仅本机免密" : "未启用 · 开放模式");
       pill.className = `status-pill ${enabled ? "pill-online" : "pill-idle"}`;
     }
     if (hint) {
@@ -762,7 +770,9 @@ export function createRecipeStudioController(deps) {
         ? (rs.authStatus.env_locked
             ? "当前由环境变量 COLAB2API_ADMIN_PASSWORD 强制保护；所有 /admin/api/* 均要求会话 Cookie 或 X-Admin-Token。"
             : "所有 /admin/api/* 管理接口均受 HttpOnly 签名会话 Cookie 或 X-Admin-Token 保护。")
-        : "默认免密方便本地零门槛启动；部署到公网或团队 Linux 服务器时，强烈建议立即设置管理密码。";
+        : (rs.authStatus.local_only
+            ? "当前未设密码，管理 API 仅接受网关本机直连（远程与反代请求会被拒绝）；如需远程管理，请先设置管理员密码。"
+            : "默认免密方便本地零门槛启动；部署到公网或团队 Linux 服务器时，强烈建议立即设置管理密码。");
     }
     if (setupBtn) setupBtn.textContent = enabled ? "更新管理密码" : "启用管理密码保护";
     if (disableBtn) {
@@ -773,10 +783,22 @@ export function createRecipeStudioController(deps) {
     if (logoutBtn) logoutBtn.classList.toggle("hidden", !enabled);
   }
 
-  function showAdminLoginGate(message = "") {
+  function showAdminLoginGate(message = "", opts = {}) {
     const overlay = $("adminLoginOverlay");
     if (!overlay) return;
+    const localBlocked = Boolean(opts?.localOnlyBlocked);
     overlay.classList.add("open");
+    const inputEl = $("adminLoginPasswordInput");
+    const btnEl = $("btnAdminLoginSubmit");
+    if (inputEl) {
+      inputEl.disabled = localBlocked;
+      const field = inputEl.closest(".form-field");
+      if (field) field.classList.toggle("hidden", localBlocked);
+    }
+    if (btnEl) {
+      btnEl.disabled = localBlocked;
+      btnEl.classList.toggle("hidden", localBlocked);
+    }
     const errEl = $("adminLoginError");
     if (errEl) {
       if (message) {
@@ -786,14 +808,27 @@ export function createRecipeStudioController(deps) {
         errEl.classList.add("hidden");
       }
     }
-    requestAnimationFrame(() => $("adminLoginPasswordInput")?.focus());
+    if (!localBlocked) {
+      requestAnimationFrame(() => $("adminLoginPasswordInput")?.focus());
+    }
   }
 
   function hideAdminLoginGate() {
     const overlay = $("adminLoginOverlay");
     if (!overlay) return;
     overlay.classList.remove("open");
-    if ($("adminLoginPasswordInput")) $("adminLoginPasswordInput").value = "";
+    const inputEl = $("adminLoginPasswordInput");
+    const btnEl = $("btnAdminLoginSubmit");
+    if (inputEl) {
+      inputEl.value = "";
+      inputEl.disabled = false;
+      const field = inputEl.closest(".form-field");
+      if (field) field.classList.remove("hidden");
+    }
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.classList.remove("hidden");
+    }
     $("adminLoginError")?.classList.add("hidden");
   }
 

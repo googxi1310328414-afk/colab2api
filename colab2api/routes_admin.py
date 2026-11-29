@@ -20,6 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from colab2api import OUTPUTS_DIR, config_io, recipe_studio
 from colab2api.admin_auth import (
     ADMIN_COOKIE_NAME,
+    admin_auth_disable_blocked_reason,
     clear_admin_session_cookie,
     create_session_token,
     disable_admin_auth,
@@ -2856,6 +2857,9 @@ async def admin_auth_disable(
     if body.get("password") is not None:
         if not verify_admin_password(str(body.get("password") or ""), db=db):
             raise HTTPException(status_code=401, detail="Invalid admin password")
+    blocked_reason = admin_auth_disable_blocked_reason(request)
+    if blocked_reason:
+        raise HTTPException(status_code=400, detail=blocked_reason)
     try:
         disable_admin_auth(db=db)
     except ValueError as exc:

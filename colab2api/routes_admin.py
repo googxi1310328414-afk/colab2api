@@ -780,6 +780,7 @@ async def search_model_hub(
     fits_gpu: Optional[str] = Query(None),
     limit: int = Query(24, ge=1, le=60),
     sort: str = Query("popular"),
+    refresh: bool = Query(False, description="Bypass the per-site cache and circuit breaker (console refresh button)"),
 ):
     """Unified 4-site open-source Model Hub search (HF / ModelScope / Civitai / Ollama) with GPU budget filtering."""
     from colab2api import recipes as recipes_mod
@@ -792,6 +793,7 @@ async def search_model_hub(
         fits_gpu=fits_gpu,
         limit=limit,
         sort=sort,
+        refresh=refresh,
     )
     return {
         "ok": True,

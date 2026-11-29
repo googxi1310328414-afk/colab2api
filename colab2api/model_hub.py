@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import random
 import re
 import time
 import urllib.parse
@@ -639,6 +640,77 @@ def _make_hub_client(url: str, *, headers: Optional[Dict[str, str]] = None, time
     if proxy:
         kwargs["proxy"] = proxy
     return httpx.AsyncClient(**kwargs)
+
+
+# Transient upstream failures worth retrying: rate limits, gateway errors and Cloudflare 52x (Civitai).
+_HUB_RETRY_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524})
+_HUB_RETRY_EXCEPTIONS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError, httpx.ProxyError)
+_HUB_RETRY_ATTEMPTS = 3
+_HUB_RETRY_BACKOFF_SEC = 0.4
+_HUB_RETRY_AFTER_CAP_SEC = 4.0
+
+
+def _retry_backoff_delay(attempt: int) -> float:
+    """Exponential backoff with jitter: ~0.4s, ~0.8s, ... (scaled by `_HUB_RETRY_BACKOFF_SEC`)."""
+    return _HUB_RETRY_BACKOFF_SEC * (2 ** max(0, attempt - 1)) * (1.0 + random.random() * 0.25)
+
+
+def _retry_after_delay(resp: httpx.Response) -> Optional[float]:
+    raw = (resp.headers.get("retry-after") or "").strip()
+    try:
+        return max(0.0, float(raw)) if raw else None
+    except ValueError:
+        return None  # HTTP-date form: fall back to the regular backoff
+
+
+class _RetryingHubClient:
+    """Async client wrapper whose GET/PUT retry transient failures (timeouts, resets, 429, 5xx).
+
+    The four sites are slow or flaky from many networks (ModelScope regularly takes several seconds,
+    Civitai sits behind Cloudflare, Hugging Face is often reached through a local proxy), so a single
+    hiccup used to drop a whole site to the curated fallback. Connect timeouts get one retry only:
+    a blocked host rarely recovers within seconds and every attempt costs the full connect timeout.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    async def __aenter__(self) -> "_RetryingHubClient":
+        await self._inner.__aenter__()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self._inner.__aexit__(exc_type, exc, tb)
+
+    async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+        return await self._send("get", url, **kwargs)
+
+    async def put(self, url: str, **kwargs: Any) -> httpx.Response:
+        return await self._send("put", url, **kwargs)
+
+    async def _send(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        attempts = max(1, int(_HUB_RETRY_ATTEMPTS))
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                resp = await getattr(self._inner, method)(url, **kwargs)
+            except _HUB_RETRY_EXCEPTIONS as exc:
+                limit = min(attempts, 2) if isinstance(exc, httpx.ConnectTimeout) else attempts
+                if attempt >= limit:
+                    raise
+                await asyncio.sleep(_retry_backoff_delay(attempt))
+                continue
+            if resp.status_code in _HUB_RETRY_STATUSES and attempt < attempts:
+                wait = _retry_after_delay(resp)
+                await asyncio.sleep(min(wait, _HUB_RETRY_AFTER_CAP_SEC) if wait is not None else _retry_backoff_delay(attempt))
+                continue
+            return resp
+
+
+def _hub_client(url: str, *, headers: Optional[Dict[str, str]] = None, timeout: float = 10.0) -> _RetryingHubClient:
+    """Hub HTTP client with transient-failure retries (what every site connector should use)."""
+    return _RetryingHubClient(_make_hub_client(url, headers=headers, timeout=timeout))
 
 
 _TEXT_PIPELINE_TAGS = frozenset(
@@ -1545,20 +1617,239 @@ def _matches_query(card_dict: Dict[str, Any], query: str, modality: str) -> bool
 
 
 # ---------------------------------------------------------------------------
-# ModelHubService
+# Curated Fallback Cards (used when a site is unreachable and nothing better is cached)
 # ---------------------------------------------------------------------------
 
 
-class ModelHubService:
-    """Async multi-site open-source Model Hub client with TTL caching and graceful isolation."""
+def _hf_fallback_cards(query: str, modality: str, limit: int) -> List[Dict[str, Any]]:
+    cards = [
+        _build_card(
+            source="huggingface",
+            repo_id=item["repo_id"],
+            name=item["name"],
+            author=item["author"],
+            description=item["description"],
+            pipeline_tag=item["pipeline_tag"],
+            tags=item["tags"],
+            gated=item.get("gated", False),
+            downloads=item["downloads"],
+            likes=item["likes"],
+            param_billions=item["param_billions"],
+            weight_bytes=item["weight_bytes"],
+            url=f"https://huggingface.co/{item['repo_id']}",
+        )
+        for item in _HF_FALLBACK_CATALOG
+    ]
+    return [c for c in cards if _matches_query(c, query, modality)][:limit]
 
-    def __init__(self, *, cache_ttl_sec: int = 300, max_cache_entries: int = 256) -> None:
+
+def _modelscope_fallback_cards(query: str, modality: str, limit: int) -> List[Dict[str, Any]]:
+    cards = [
+        _build_card(
+            source="modelscope",
+            repo_id=item["repo_id"],
+            name=item["name"],
+            author=item["author"],
+            description=item["description"],
+            pipeline_tag=item["pipeline_tag"],
+            tags=item["tags"],
+            downloads=item["downloads"],
+            likes=item["likes"],
+            param_billions=item["param_billions"],
+            weight_bytes=item["weight_bytes"],
+            url=f"https://modelscope.cn/models/{item['repo_id']}",
+        )
+        for item in _MODELSCOPE_FALLBACK_CATALOG
+    ]
+    return [c for c in cards if _matches_query(c, query, modality)][:limit]
+
+
+def _civitai_fallback_cards(query: str, modality: str, limit: int) -> List[Dict[str, Any]]:
+    if modality == "text":
+        return []
+    cards = [
+        _build_card(
+            source="civitai",
+            repo_id=item["repo_id"],
+            name=item["name"],
+            author=item["author"],
+            description=item["description"],
+            pipeline_tag="text-to-image",
+            base_model=item["base_model"],
+            tags=item["tags"],
+            downloads=item["downloads"],
+            likes=item["likes"],
+            weight_bytes=item["weight_bytes"],
+            is_single_file=not item["is_lora"],
+            is_lora=item["is_lora"],
+            file_url=item["file_url"],
+            url=f"https://civitai.com/models/{item['repo_id']}",
+        )
+        for item in _CIVITAI_FALLBACK_CATALOG
+    ]
+    return [c for c in cards if _matches_query(c, query, modality)][:limit]
+
+
+def _ollama_curated_cards(query: str, modality: str) -> List[Dict[str, Any]]:
+    if modality in ("image", "video"):
+        return []
+    cards: List[Dict[str, Any]] = []
+    for item in OLLAMA_CURATED_CATALOG:
+        card = _build_card(
+            source="ollama",
+            repo_id=item["repo_id"],
+            name=item["name"],
+            author=item["author"],
+            description=item["description"],
+            pipeline_tag="text-generation",
+            tags=item["tags"],
+            downloads=item["downloads"],
+            likes=item["likes"],
+            param_billions=item["param_billions"],
+            weight_bytes=item["weight_bytes"],
+            precision="q4_k_m",
+            is_gguf=True,
+            url=f"https://ollama.com/library/{item['repo_id'].split(':')[0]}",
+        )
+        if _matches_query(card, query, modality):
+            cards.append(card)
+    return cards
+
+
+def _site_fallback_cards(site: str, query: str, modality: str, limit: int) -> List[Dict[str, Any]]:
+    if site == "huggingface":
+        return _hf_fallback_cards(query, modality, limit)
+    if site == "modelscope":
+        return _modelscope_fallback_cards(query, modality, limit)
+    if site == "civitai":
+        return _civitai_fallback_cards(query, modality, limit)
+    return _ollama_curated_cards(query, modality)[:limit]
+
+
+# ---------------------------------------------------------------------------
+# ModelHubService
+# ---------------------------------------------------------------------------
+
+# Per-site circuit breaker: after this many consecutive failed fetches (each already retried), skip the
+# site for a cool-down that doubles per further failure, so a blocked host doesn't stall every search.
+_SITE_BREAKER_THRESHOLD = 2
+_SITE_BREAKER_BASE_SEC = 30.0
+_SITE_BREAKER_MAX_SEC = 300.0
+
+# ModelScope task names per Hub modality (multiple values are OR-ed by the dolphin search API).
+_MODELSCOPE_TASK_FILTERS: Dict[str, Tuple[str, ...]] = {
+    "text": ("text-generation", "image-text-to-text"),
+    "image": ("text-to-image-synthesis", "image-to-image"),
+    "video": ("text-to-video-synthesis", "image-to-video"),
+}
+_MODELSCOPE_GENERATIVE_TASKS: Tuple[str, ...] = tuple(
+    task for tasks in _MODELSCOPE_TASK_FILTERS.values() for task in tasks
+)
+
+
+class ModelHubService:
+    """Async multi-site open-source Model Hub client with TTL caching and graceful isolation.
+
+    Search results are cached per site, and only when the live fetch succeeded: a site that failed is
+    retried on the next search instead of being pinned to its curated fallback for the whole TTL. When a
+    live fetch fails, the last good result for the same query (up to `stale_ttl_sec` old) is served and
+    marked `stale`. Each site gets `site_deadline_sec` per search; a slower fetch keeps running in the
+    background (shared by identical concurrent searches) and fills the cache for the next request.
+    """
+
+    def __init__(
+        self,
+        *,
+        cache_ttl_sec: int = 300,
+        max_cache_entries: int = 256,
+        stale_ttl_sec: int = 6 * 3600,
+        site_deadline_sec: float = 12.0,
+    ) -> None:
         self._cache_ttl = max(10, int(cache_ttl_sec))
         self._max_entries = max(32, int(max_cache_entries))
         self._cache: Dict[str, Tuple[float, Any]] = {}
+        self._stale_ttl = max(self._cache_ttl, int(stale_ttl_sec))
+        self._site_deadline = max(0.05, float(site_deadline_sec))
+        self._site_results: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+        self._inflight: Dict[str, Tuple[Any, "asyncio.Task[Any]"]] = {}
+        self._site_failures: Dict[str, int] = {}
+        self._site_open_until: Dict[str, float] = {}
 
     def clear_cache(self) -> None:
         self._cache.clear()
+        self._site_results.clear()
+        self._site_failures.clear()
+        self._site_open_until.clear()
+
+    # ------------------------------------------------------------------
+    # Per-site search result cache, single-flight fetches & circuit breaker
+    # ------------------------------------------------------------------
+
+    def _site_result_get(self, key: str, max_age: float) -> Optional[Tuple[float, List[Dict[str, Any]]]]:
+        entry = self._site_results.get(key)
+        if entry is None:
+            return None
+        if time.monotonic() - entry[0] > max_age:
+            if max_age >= self._stale_ttl:
+                self._site_results.pop(key, None)
+            return None
+        return entry
+
+    def _site_result_set(self, key: str, items: List[Dict[str, Any]]) -> None:
+        if key not in self._site_results and len(self._site_results) >= self._max_entries:
+            oldest = sorted(self._site_results.items(), key=lambda kv: kv[1][0])[: max(1, self._max_entries // 4)]
+            for k, _ in oldest:
+                self._site_results.pop(k, None)
+        self._site_results[key] = (time.monotonic(), list(items))
+
+    def _site_breaker_remaining(self, site: str) -> float:
+        return max(0.0, self._site_open_until.get(site, 0.0) - time.monotonic())
+
+    def _record_site_outcome(self, site: str, ok: bool) -> None:
+        if ok:
+            self._site_failures.pop(site, None)
+            self._site_open_until.pop(site, None)
+            return
+        failures = self._site_failures.get(site, 0) + 1
+        self._site_failures[site] = failures
+        if failures >= _SITE_BREAKER_THRESHOLD:
+            cool_down = min(
+                _SITE_BREAKER_MAX_SEC,
+                _SITE_BREAKER_BASE_SEC * (2 ** (failures - _SITE_BREAKER_THRESHOLD)),
+            )
+            self._site_open_until[site] = time.monotonic() + cool_down
+
+    def _site_fetch_task(self, key: str, site: str, start_fetch: Any) -> "asyncio.Task[Any]":
+        """Start (or join) the live fetch for `key`, so identical concurrent searches share one request."""
+        loop = asyncio.get_running_loop()
+        entry = self._inflight.get(key)
+        if entry is not None and entry[0] is loop and not entry[1].done():
+            return entry[1]
+
+        async def _fetch_and_record() -> Tuple[List[Dict[str, Any]], bool, Optional[str]]:
+            try:
+                items, fb, err = await start_fetch()
+            except Exception:
+                self._record_site_outcome(site, False)
+                raise
+            ok = (not fb) and err is None
+            if ok:
+                self._site_result_set(key, items)
+            self._record_site_outcome(site, ok)
+            return items, fb, err
+
+        task = loop.create_task(_fetch_and_record())
+        self._inflight[key] = (loop, task)
+
+        def _forget(done: "asyncio.Task[Any]") -> None:
+            current = self._inflight.get(key)
+            if current is not None and current[1] is done:
+                self._inflight.pop(key, None)
+            if not done.cancelled():
+                done.exception()  # mark retrieved: failures are reported through the awaiting search
+
+        task.add_done_callback(_forget)
+        return task
 
     def _cache_get(self, key: str) -> Optional[Any]:
         entry = self._cache.get(key)
@@ -1590,8 +1881,13 @@ class ModelHubService:
         fits_gpu: Optional[str] = None,
         limit: int = 24,
         sort: str = "popular",
+        refresh: bool = False,
     ) -> Dict[str, Any]:
-        """Search across one or all 4 open-source model hubs with optional GPU budget filtering."""
+        """Search across one or all 4 open-source model hubs with optional GPU budget filtering.
+
+        `refresh=True` skips the fresh cache and the per-site circuit breaker (the console's refresh
+        button), so a site that just recovered shows live results immediately.
+        """
         query = (q or "").strip()
         src_clean = (source or "all").strip().lower()
         mod_clean = (modality or "all").strip().lower()
@@ -1614,11 +1910,6 @@ class ModelHubService:
 
         fetch_limit = min(40, max(per_site_limit * 2, 16)) if fits_gpu_clean else per_site_limit
 
-        cache_key = f"search|{query.lower()}|{src_clean}|{mod_clean}|{fits_gpu_clean or ''}|{eff_limit}|{sort_clean}"
-        cached = self._cache_get(cache_key)
-        if cached is not None:
-            return cached
-
         def _card_fits_gpu(card: Dict[str, Any], target_gpu: str) -> bool:
             matrix = (card.get("vram_estimate") or {}).get("gpu_matrix") or []
             for row in matrix:
@@ -1626,38 +1917,75 @@ class ModelHubService:
                     return bool(row.get("can_deploy"))
             return False
 
+        def _start_fetch(site: str) -> Any:
+            if site == "huggingface":
+                return self._search_huggingface(query, mod_clean, fetch_limit, sort_clean)
+            if site == "modelscope":
+                return self._search_modelscope(query, mod_clean, fetch_limit, sort_clean)
+            if site == "civitai":
+                return self._search_civitai(query, mod_clean, fetch_limit, sort_clean)
+            return self._search_ollama(query, mod_clean, fetch_limit)
+
         async def _run_site(site: str) -> Tuple[str, List[Dict[str, Any]], Dict[str, Any]]:
             t0 = time.perf_counter()
-            try:
-                if site == "huggingface":
-                    items, fb, err = await self._search_huggingface(query, mod_clean, fetch_limit, sort_clean)
-                elif site == "modelscope":
-                    items, fb, err = await self._search_modelscope(query, mod_clean, fetch_limit, sort_clean)
-                elif site == "civitai":
-                    items, fb, err = await self._search_civitai(query, mod_clean, fetch_limit, sort_clean)
-                else:
-                    items, fb, err = await self._search_ollama(query, mod_clean, fetch_limit)
+            key = f"site|{site}|{query.lower()}|{mod_clean}|{fetch_limit}|{sort_clean}"
+
+            def _status(items: List[Dict[str, Any]], **meta: Any) -> Tuple[str, List[Dict[str, Any]], Dict[str, Any]]:
                 if fits_gpu_clean:
-                    items = [c for c in items if _card_fits_gpu(c, fits_gpu_clean)][:per_site_limit]
+                    picked = [c for c in items if _card_fits_gpu(c, fits_gpu_clean)][:per_site_limit]
                 else:
-                    items = items[:per_site_limit]
-                latency_ms = int((time.perf_counter() - t0) * 1000)
-                return site, items, {
-                    "ok": err is None,
-                    "count": len(items),
-                    "latency_ms": latency_ms,
-                    "fallback": fb,
-                    "error": err,
-                }
-            except Exception as exc:
-                latency_ms = int((time.perf_counter() - t0) * 1000)
-                return site, [], {
+                    picked = list(items[:per_site_limit])
+                status: Dict[str, Any] = {
                     "ok": False,
-                    "count": 0,
-                    "latency_ms": latency_ms,
+                    "count": len(picked),
+                    "latency_ms": int((time.perf_counter() - t0) * 1000),
                     "fallback": False,
-                    "error": _format_exc(exc, 200),
+                    "error": None,
+                    "cached": False,
+                    "stale": False,
+                    "pending": False,
                 }
+                status.update(meta)
+                return site, picked, status
+
+            def _degraded(
+                error: str,
+                *,
+                fallback_items: Optional[List[Dict[str, Any]]] = None,
+                pending: bool = False,
+            ) -> Tuple[str, List[Dict[str, Any]], Dict[str, Any]]:
+                # Prefer the last good live result for this exact query over the small curated catalog.
+                stale = self._site_result_get(key, self._stale_ttl)
+                if stale is not None:
+                    age_sec = int(time.monotonic() - stale[0])
+                    return _status(stale[1], stale=True, stale_age_sec=age_sec, error=error, pending=pending)
+                if fallback_items is None:
+                    fallback_items = _site_fallback_cards(site, query, mod_clean, fetch_limit)
+                return _status(fallback_items, fallback=True, error=error, pending=pending)
+
+            if not refresh:
+                fresh = self._site_result_get(key, self._cache_ttl)
+                if fresh is not None:
+                    return _status(fresh[1], ok=True, cached=True)
+                cool_down = self._site_breaker_remaining(site)
+                if cool_down > 0:
+                    return _degraded(
+                        f"该站点最近连续请求失败，已暂停实时请求约 {int(cool_down) + 1}s（点击刷新可立即重试）"
+                    )
+
+            try:
+                task = self._site_fetch_task(key, site, lambda: _start_fetch(site))
+                items, fb, err = await asyncio.wait_for(asyncio.shield(task), timeout=self._site_deadline)
+            except asyncio.TimeoutError:
+                return _degraded(
+                    f"站点响应超过 {self._site_deadline:g}s，仍在后台加载，稍后刷新即可看到实时结果",
+                    pending=True,
+                )
+            except Exception as exc:
+                return _degraded(_format_exc(exc, 200))
+            if fb or err is not None:
+                return _degraded(err or "unknown error", fallback_items=items)
+            return _status(items, ok=True)
 
         raw_results = await asyncio.gather(*(_run_site(s) for s in target_sources), return_exceptions=True)
 
@@ -1710,7 +2038,6 @@ class ModelHubService:
             "items": merged,
             "sources": sources_status,
         }
-        self._cache_set(cache_key, payload)
         return payload
 
     async def inspect_model(
@@ -1746,6 +2073,7 @@ class ModelHubService:
         cache_key = f"inspect_raw|{resolved_src}|{repo_id}|{extras.get('version_id', '')}|{extras.get('filename', '')}"
         raw_meta = self._cache_get(cache_key)
         live_error: Optional[str] = None
+        partial_meta = False
 
         if raw_meta is None:
             try:
@@ -1770,7 +2098,10 @@ class ModelHubService:
                     )
                 else:
                     raw_meta = await self._inspect_ollama(repo_id)
-                self._cache_set(cache_key, raw_meta)
+                raw_meta = dict(raw_meta)
+                partial_meta = bool(raw_meta.pop("_partial", False))
+                if not partial_meta:
+                    self._cache_set(cache_key, raw_meta)
             except Exception as exc:
                 live_error = _format_exc(exc, 240)
                 raw_meta = self._fallback_inspect_meta(resolved_src, repo_id, extras)
@@ -1847,6 +2178,8 @@ class ModelHubService:
         )
         if live_error:
             card["inspect_warning"] = f"远端元数据拉取受限，已基于名称与启发式规则估算：{live_error}"
+        elif partial_meta:
+            card["inspect_warning"] = "模型文件列表暂时获取失败，权重大小按启发式估算；稍后重新检查即可获得精确值。"
         return card
 
     # ------------------------------------------------------------------
@@ -1881,7 +2214,7 @@ class ModelHubService:
             params["filter"] = "text-to-video"
 
         try:
-            async with _make_hub_client(url, timeout=9.0) as client:
+            async with _hub_client(url, timeout=9.0) as client:
                 resp = await client.get(url, params=params)
                 resp.raise_for_status()
                 rows = resp.json()
@@ -1944,26 +2277,7 @@ class ModelHubService:
                     break
             return cards, False, None
         except Exception as exc:
-            fb_cards = [
-                _build_card(
-                    source="huggingface",
-                    repo_id=item["repo_id"],
-                    name=item["name"],
-                    author=item["author"],
-                    description=item["description"],
-                    pipeline_tag=item["pipeline_tag"],
-                    tags=item["tags"],
-                    gated=item.get("gated", False),
-                    downloads=item["downloads"],
-                    likes=item["likes"],
-                    param_billions=item["param_billions"],
-                    weight_bytes=item["weight_bytes"],
-                    url=f"https://huggingface.co/{item['repo_id']}",
-                )
-                for item in _HF_FALLBACK_CATALOG
-            ]
-            filtered = [c for c in fb_cards if _matches_query(c, query, modality)][:limit]
-            return filtered, True, _format_exc(exc, 180)
+            return _hf_fallback_cards(query, modality, limit), True, _format_exc(exc, 180)
 
     async def _inspect_huggingface(
         self,
@@ -1975,7 +2289,7 @@ class ModelHubService:
         clean_id = repo_id.strip().strip("/")
         url = f"https://huggingface.co/api/models/{clean_id}"
         headers = {"Authorization": f"Bearer {token.strip()}"} if (token and token.strip()) else None
-        async with _make_hub_client(url, headers=headers, timeout=10.0) as client:
+        async with _hub_client(url, headers=headers, timeout=10.0) as client:
             resp = await client.get(url, params={"blobs": "true"})
             resp.raise_for_status()
             data = resp.json()
@@ -2060,8 +2374,17 @@ class ModelHubService:
             "SingleCriterion": [],
             "Name": query,
         }
+        # Filter by task on the server: filtering one unfiltered page client-side left image/video
+        # searches with 0-1 results. Default browse sticks to the generative tasks the Hub can deploy.
+        task_filter = _MODELSCOPE_TASK_FILTERS.get(modality)
+        if task_filter is None and modality == "all" and not query:
+            task_filter = _MODELSCOPE_GENERATIVE_TASKS
+        if task_filter:
+            payload["Criterion"] = [
+                {"category": "tasks", "predicate": "contains", "values": list(task_filter), "sub_values": []}
+            ]
         try:
-            async with _make_hub_client(url, timeout=8.0) as client:
+            async with _hub_client(url, timeout=8.0) as client:
                 resp = await client.put(url, json=payload)
                 if resp.status_code >= 400:
                     # Secondary GET endpoint fallback
@@ -2138,24 +2461,7 @@ class ModelHubService:
                     break
             return cards, False, None
         except Exception as exc:
-            fb_cards = [
-                _build_card(
-                    source="modelscope",
-                    repo_id=item["repo_id"],
-                    name=item["name"],
-                    author=item["author"],
-                    description=item["description"],
-                    pipeline_tag=item["pipeline_tag"],
-                    tags=item["tags"],
-                    downloads=item["downloads"],
-                    likes=item["likes"],
-                    param_billions=item["param_billions"],
-                    weight_bytes=item["weight_bytes"],
-                    url=f"https://modelscope.cn/models/{item['repo_id']}",
-                )
-                for item in _MODELSCOPE_FALLBACK_CATALOG
-            ]
-            filtered = [c for c in fb_cards if _matches_query(c, query, modality)][:limit]
+            filtered = _modelscope_fallback_cards(query, modality, limit)
             return filtered, True, _format_exc(exc, 180)
 
     async def _inspect_modelscope(
@@ -2168,7 +2474,7 @@ class ModelHubService:
         clean_id = repo_id.strip().strip("/")
         url = f"https://modelscope.cn/api/v1/models/{clean_id}"
         headers = {"Authorization": f"Bearer {token.strip()}"} if (token and token.strip()) else None
-        async with _make_hub_client(url, headers=headers, timeout=9.0) as client:
+        async with _hub_client(url, headers=headers, timeout=9.0) as client:
             r_meta = await client.get(url)
             r_meta.raise_for_status()
             meta_body = r_meta.json()
@@ -2177,6 +2483,9 @@ class ModelHubService:
                 data = {}
 
             files_list: List[Dict[str, Any]] = []
+            # A transient failure here (timeout, 429/5xx after retries) must not be cached for the whole
+            # TTL: the weights would silently read as unknown and VRAM estimates would flip between views.
+            files_partial = True
             try:
                 r_files = await client.get(
                     f"{url}/repo/files",
@@ -2195,6 +2504,9 @@ class ModelHubService:
                                         "size": int(entry.get("Size") or 0),
                                     }
                                 )
+                    files_partial = False
+                elif r_files.status_code in (401, 403, 404):
+                    files_partial = False  # deterministic answer (private/gated/missing), fine to cache
             except Exception:
                 pass
 
@@ -2242,6 +2554,7 @@ class ModelHubService:
             "files": w_files,
             "variants": variants,
             "url": f"https://modelscope.cn/models/{clean_id}",
+            "_partial": files_partial,
         }
 
     # ------------------------------------------------------------------
@@ -2376,7 +2689,7 @@ class ModelHubService:
             params["types"] = "Checkpoint"
 
         try:
-            async with _make_hub_client(url, timeout=14.0) as client:
+            async with _hub_client(url, timeout=14.0) as client:
                 resp = await client.get(url, params=params)
                 resp.raise_for_status()
                 body = resp.json()
@@ -2400,28 +2713,7 @@ class ModelHubService:
                     break
             return cards, False, None
         except Exception as exc:
-            fb_cards = [
-                _build_card(
-                    source="civitai",
-                    repo_id=item["repo_id"],
-                    name=item["name"],
-                    author=item["author"],
-                    description=item["description"],
-                    pipeline_tag="text-to-image",
-                    base_model=item["base_model"],
-                    tags=item["tags"],
-                    downloads=item["downloads"],
-                    likes=item["likes"],
-                    weight_bytes=item["weight_bytes"],
-                    is_single_file=not item["is_lora"],
-                    is_lora=item["is_lora"],
-                    file_url=item["file_url"],
-                    url=f"https://civitai.com/models/{item['repo_id']}",
-                )
-                for item in _CIVITAI_FALLBACK_CATALOG
-            ]
-            filtered = [c for c in fb_cards if _matches_query(c, query, modality)][:limit]
-            return filtered, True, _format_exc(exc, 180)
+            return _civitai_fallback_cards(query, modality, limit), True, _format_exc(exc, 180)
 
     async def _inspect_civitai(
         self,
@@ -2435,7 +2727,7 @@ class ModelHubService:
         if repo_id.startswith("version:") or (version_id and not repo_id.isdigit()):
             vid = version_id or repo_id.split(":", 1)[1]
             v_url = f"https://civitai.com/api/v1/model-versions/{vid}"
-            async with _make_hub_client(v_url, headers=headers, timeout=15.0) as client:
+            async with _hub_client(v_url, headers=headers, timeout=15.0) as client:
                 r_ver = await client.get(v_url)
                 r_ver.raise_for_status()
                 v_data = r_ver.json()
@@ -2460,7 +2752,7 @@ class ModelHubService:
                 }
 
         url = f"https://civitai.com/api/v1/models/{repo_id}"
-        async with _make_hub_client(url, headers=headers, timeout=15.0) as client:
+        async with _hub_client(url, headers=headers, timeout=15.0) as client:
             resp = await client.get(url)
             resp.raise_for_status()
             body = resp.json()
@@ -2485,35 +2777,15 @@ class ModelHubService:
         if modality in ("image", "video"):
             return [], False, None
 
-        cards: List[Dict[str, Any]] = []
-        seen_repos = set()
-        for item in OLLAMA_CURATED_CATALOG:
-            card = _build_card(
-                source="ollama",
-                repo_id=item["repo_id"],
-                name=item["name"],
-                author=item["author"],
-                description=item["description"],
-                pipeline_tag="text-generation",
-                tags=item["tags"],
-                downloads=item["downloads"],
-                likes=item["likes"],
-                param_billions=item["param_billions"],
-                weight_bytes=item["weight_bytes"],
-                precision="q4_k_m",
-                is_gguf=True,
-                url=f"https://ollama.com/library/{item['repo_id'].split(':')[0]}",
-            )
-            if _matches_query(card, query, modality):
-                cards.append(card)
-                seen_repos.add(item["repo_id"].split(":")[0].lower())
+        cards: List[Dict[str, Any]] = _ollama_curated_cards(query, modality)
+        seen_repos = {str(c["repo_id"]).split(":")[0].lower() for c in cards}
 
         # If user searched for a model not covered by curated entries, also query ollama.com/search
         live_err: Optional[str] = None
         if query and len(cards) < limit:
             search_url = "https://ollama.com/search"
             try:
-                async with _make_hub_client(
+                async with _hub_client(
                     search_url,
                     headers={"Accept": "text/html,application/xhtml+xml"},
                     timeout=7.0,
@@ -2566,7 +2838,7 @@ class ModelHubService:
         namespace = model_name if "/" in model_name else f"library/{model_name}"
         manifest_url = f"https://registry.ollama.ai/v2/{namespace}/manifests/{tag}"
         try:
-            async with _make_hub_client(
+            async with _hub_client(
                 manifest_url,
                 headers={"Accept": "application/vnd.docker.distribution.manifest.v2+json"},
                 timeout=8.0,
@@ -2597,7 +2869,7 @@ class ModelHubService:
         if "/" not in model_name:
             tags_url = f"https://ollama.com/library/{model_name}/tags"
             try:
-                async with _make_hub_client(
+                async with _hub_client(
                     tags_url,
                     headers={"Accept": "text/html,application/xhtml+xml"},
                     timeout=5.0,

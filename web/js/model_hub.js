@@ -305,6 +305,13 @@ export function createModelHubController(deps) {
   // ========================================================================
   // 1. 4-SITE SEARCH & PER-SITE LIVE STATUS TELEMETRY
   // ========================================================================
+  function formatHubAge(seconds) {
+    const sec = Math.max(0, Math.round(seconds));
+    if (sec < 60) return `${sec} 秒`;
+    if (sec < 3600) return `${Math.round(sec / 60)} 分钟`;
+    return `${(sec / 3600).toFixed(1)} 小时`;
+  }
+
   function updateSiteStatusIndicators(statusesMap) {
     const map = statusesMap && typeof statusesMap === "object" ? statusesMap : {};
     mh.sourceStatuses = map;
@@ -323,21 +330,34 @@ export function createModelHubController(deps) {
       const isObj = typeof info === "object" && info !== null;
       const ok = isObj ? info.ok !== false : String(info).toLowerCase() === "ok";
       const isFallback = isObj ? Boolean(info.fallback) : false;
+      const isStale = isObj ? Boolean(info.stale) : false;
+      const isPending = isObj ? Boolean(info.pending) : false;
+      const isCached = isObj ? Boolean(info.cached) : false;
       const errMsg = isObj ? info.error || info.message || info.note || "" : "";
       const count = isObj && typeof info.count === "number" ? info.count : null;
       const ms = isObj && typeof info.latency_ms === "number" ? `${Math.round(info.latency_ms)}ms` : "";
+      const label = SOURCE_META[site].label;
+      const countText = count !== null ? ` (${count} 项)` : "";
+      const pendingText = isPending ? "，后台仍在加载，稍后自动刷新" : "";
 
-      if (!ok) {
-        dot.className = "status-dot dot-danger";
-        dot.title = `${SOURCE_META[site].label}: 请求失败${errMsg ? ` (${errMsg})` : ""}`;
-        degradedMessages.push(`${SOURCE_META[site].label}: ${errMsg || "暂时不可达"}`);
+      // Degraded states (stale cache / curated fallback) still show results, so they are amber;
+      // red is reserved for a failed site with nothing to show.
+      if (isStale) {
+        const ageText = formatHubAge(Number(info.stale_age_sec || 0));
+        dot.className = "status-dot dot-amber";
+        dot.title = `${label}: 实时请求失败，暂用 ${ageText}前的结果${countText}${errMsg ? ` · ${errMsg}` : ""}`;
+        degradedMessages.push(`${label}: 暂用 ${ageText}前的结果${pendingText}（${errMsg || "实时请求失败"}）`);
       } else if (isFallback) {
         dot.className = "status-dot dot-amber";
-        dot.title = `${SOURCE_META[site].label}: 已回退精选目录${count !== null ? ` (${count} 项)` : ""}${errMsg ? ` · ${errMsg}` : ""}`;
-        degradedMessages.push(`${SOURCE_META[site].label}: ${errMsg || "已自动回退至内置精选目录"}`);
+        dot.title = `${label}: 已回退精选目录${countText}${errMsg ? ` · ${errMsg}` : ""}`;
+        degradedMessages.push(`${label}: ${errMsg || "已自动回退至内置精选目录"}${pendingText}`);
+      } else if (!ok) {
+        dot.className = "status-dot dot-danger";
+        dot.title = `${label}: 请求失败${errMsg ? ` (${errMsg})` : ""}`;
+        degradedMessages.push(`${label}: ${errMsg || "暂时不可达"}`);
       } else {
         dot.className = "status-dot dot-online";
-        dot.title = `${SOURCE_META[site].label}: 实时在线${count !== null ? ` (${count} 项)` : ""}${ms ? ` · ${ms}` : ""}`;
+        dot.title = `${label}: 实时在线${countText}${isCached ? " · 5 分钟内缓存" : ms ? ` · ${ms}` : ""}`;
       }
     }
 
@@ -369,8 +389,23 @@ export function createModelHubController(deps) {
       .join("");
   }
 
-  async function loadHubSearch(silent = false) {
+  // A site slower than the server-side per-site deadline keeps loading in the background; re-query
+  // quietly (answered from the freshly filled cache) so its live results show up on their own.
+  const HUB_PENDING_RELOAD_DELAY_MS = 4000;
+  const HUB_PENDING_RELOAD_MAX = 2;
+
+  function scheduleHubPendingReload(seq, sources, autoReloads) {
+    const pending = Object.values(sources || {}).some((s) => s && typeof s === "object" && s.pending);
+    if (!pending || autoReloads >= HUB_PENDING_RELOAD_MAX) return;
+    setTimeout(() => {
+      if (seq !== mh.searchSeq) return; // another search started meanwhile
+      loadHubSearch(true, { autoReloads: autoReloads + 1 });
+    }, HUB_PENDING_RELOAD_DELAY_MS);
+  }
+
+  async function loadHubSearch(silent = false, opts = {}) {
     const seq = ++mh.searchSeq;
+    const autoReloads = Number(opts?.autoReloads || 0);
     mh.searching = true;
     if (!mh.items.length || !silent) {
       renderSearchSkeleton();
@@ -387,6 +422,7 @@ export function createModelHubController(deps) {
       });
       if (mh.query.trim()) qs.set("q", mh.query.trim());
       if (mh.fitsGpu) qs.set("fits_gpu", mh.fitsGpu);
+      if (opts?.refresh) qs.set("refresh", "1");
 
       const data = await apiFetch(`/admin/api/hub/search?${qs.toString()}`);
       if (seq !== mh.searchSeq) return;
@@ -406,6 +442,7 @@ export function createModelHubController(deps) {
 
       updateSiteStatusIndicators(data?.sources || {});
       renderHubGrid();
+      scheduleHubPendingReload(seq, data?.sources || {}, autoReloads);
     } catch (err) {
       if (seq !== mh.searchSeq) return;
       if (summaryEl) summaryEl.textContent = "检索失败";
@@ -424,7 +461,7 @@ export function createModelHubController(deps) {
               </div>
             </div>
           </div>`;
-        $("btnHubRetryLoad")?.addEventListener("click", () => loadHubSearch(false));
+        $("btnHubRetryLoad")?.addEventListener("click", () => loadHubSearch(false, { refresh: true }));
       }
     } finally {
       if (seq === mh.searchSeq) mh.searching = false;
@@ -2562,7 +2599,7 @@ export function createModelHubController(deps) {
       loadHubSearch(false);
     };
     $("btnHubSearch")?.addEventListener("click", triggerSearch);
-    $("btnHubRefresh")?.addEventListener("click", () => loadHubSearch(false));
+    $("btnHubRefresh")?.addEventListener("click", () => loadHubSearch(false, { refresh: true }));
     $("hubSearchInput")?.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
         e.preventDefault();

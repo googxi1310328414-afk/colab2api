@@ -68,7 +68,13 @@ flowchart LR
   - Text (Ollama / GGUF): `("text", "hub-llm-ollama", "openai_http", 8193)`
   - Image (Diffusers / Single-file): `("image", "hub-image-diffusers", "qwen_http", 8191)`
   - Video (Diffusers): `("video", "hub-video-diffusers", "video_http", 8192)`
-- **Resilience**: `httpx.AsyncClient` respecting gateway proxy (`get_proxy_for_url`) with loopback bypass, short timeouts, 5-minute in-memory TTL cache, and per-site error isolation so 1 slow/unreachable site never breaks the other 3.
+- **Resilience**: `httpx.AsyncClient` respecting gateway proxy (`get_proxy_for_url`) with loopback bypass and short timeouts, plus:
+  - transient-failure retries (`_RetryingHubClient`): timeouts, network/proxy errors, `429` (honoring `Retry-After`, capped) and `5xx`/Cloudflare `52x` get up to 3 attempts with jittered backoff; connect timeouts get a single retry;
+  - per-site caching of **successful** live results only (5 min), so a failed site is retried on the next search instead of being pinned to its curated fallback; when a live fetch fails, the last good result for the same query (up to 6 h old) is served and flagged `stale`;
+  - single-flight fetches (identical concurrent searches share one request), a 12 s per-site deadline after which the search answers with `pending` while the fetch finishes in the background and fills the cache, and a per-site circuit breaker (2 consecutive failures → 30 s cool-down, doubling up to 5 min);
+  - `GET /admin/api/hub/search?refresh=1` (the console refresh button) bypasses the fresh cache and the breaker;
+  - ModelScope modality filters are sent server-side (`Criterion` on `tasks`), and inspections whose file listing failed transiently are not cached;
+  - per-site error isolation so 1 slow/unreachable site never breaks the other 3.
 
 ### 2.3 Ephemeral Hub Runtimes (`colab2api/hub_runtimes.py`)
 All generated remote scripts are strictly **100% pure ASCII**, verified via `src.encode("ascii")` and `ast.parse(src)`, and preserve `recipes.py` production hardening (`HF_XET_HIGH_PERFORMANCE=1`, `HF_HUB_DISABLE_IMPLICIT_TOKEN=1`, atomic `/tmp/cloudflared.<pid>` -> `mv -f`, bracket-safe `pkill -f '[x]...'`, 10s heartbeat `run()`, `0o600` token files, Colab native `torch` preservation, non-destructive tunnel refresh).

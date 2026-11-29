@@ -93,6 +93,7 @@ from colab2api.schemas import (
 )
 from colab2api.webhooks import WebhookDispatcher, set_webhook_dispatcher
 from main import create_app
+from tests._local_client import local_test_client
 from tests.test_gateway import FAKE_MP4_BYTES, FAKE_PNG_B64, FAKE_PNG_BYTES
 
 
@@ -553,7 +554,7 @@ class _Round3BaseTestCase(unittest.TestCase):
             detect_cli=False,
             start_background_loops=False,
         )
-        self._client_cm = TestClient(self.app)
+        self._client_cm = local_test_client(self.app)
         self.client = self._client_cm.__enter__()
         self.default_key = self.db.list_api_keys()[0]
         self.auth_headers = {"Authorization": f"Bearer {self.default_key.key}"}
@@ -1232,8 +1233,9 @@ class TestAdminAuthAndDynamicCors(_Round3BaseTestCase):
                 401,
             )
 
-        # 4. X-Admin-Token header access (both persistent admin_token and active session token)
-        with TestClient(self.app) as script_client:
+        # 4. X-Admin-Token header access (both persistent admin_token and active session token).
+        # Disabling the password is only allowed from the gateway host, so this script runs locally.
+        with local_test_client(self.app) as script_client:
             self.assertEqual(
                 script_client.get("/admin/api/dashboard", headers={"X-Admin-Token": admin_token}).status_code,
                 200,
@@ -1252,8 +1254,11 @@ class TestAdminAuthAndDynamicCors(_Round3BaseTestCase):
             self.assertEqual(dis.status_code, 200)
             self.assertFalse(dis.json()["enabled"])
 
-        with TestClient(self.app) as open_client:
+        with local_test_client(self.app) as open_client:
             self.assertEqual(open_client.get("/admin/api/dashboard").status_code, 200)
+        # ... but only for local requests: a remote client stays locked out without a password
+        with TestClient(self.app) as remote_client:
+            self.assertEqual(remote_client.get("/admin/api/dashboard").status_code, 403)
 
         # 6. COLAB2API_ADMIN_PASSWORD env var enforces lock & blocks /auth/disable
         with patch.dict(os.environ, {"COLAB2API_ADMIN_PASSWORD": "EnvSuperLock#2026"}):

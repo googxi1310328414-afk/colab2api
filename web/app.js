@@ -416,6 +416,18 @@ async function apiFetch(url, options = {}) {
       String(detail).includes("admin_auth_required")
     ) {
       recipeStudio?.showAdminLoginGate("管理员密码保护已启用，请登录后继续管理控制台。");
+    } else if (
+      res.status === 403 &&
+      typeof url === "string" &&
+      url.startsWith("/admin/api") &&
+      body &&
+      typeof body === "object" &&
+      body.error === "admin_auth_not_configured"
+    ) {
+      recipeStudio?.showAdminLoginGate(
+        typeof detail === "string" ? detail : "未设置管理员密码，管理 API 目前只接受网关本机直连。",
+        { localOnlyBlocked: true }
+      );
     }
     const err = new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
     err.status = res.status;
@@ -4223,7 +4235,7 @@ async function boot() {
   syncDynamicRecipeSelects();
 
   const auth = await recipeStudio.loadAdminAuthStatus();
-  if (!auth.enabled || auth.authenticated) {
+  if (auth.authenticated || (!auth.enabled && !auth.local_only)) {
     await loadInitialConsoleData();
   }
 

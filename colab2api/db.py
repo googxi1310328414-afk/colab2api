@@ -34,6 +34,8 @@ from colab2api.schemas import (
     GroupRecord,
     GroupUpdate,
     HourlyMetricRecord,
+    HubBookmarkCreate,
+    HubBookmarkRecord,
     JobRecord,
     ModelMappingCreate,
     ModelMappingRecord,
@@ -433,6 +435,28 @@ CREATE TABLE IF NOT EXISTS custom_recipes (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS hub_bookmarks (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL DEFAULT 'huggingface',
+    repo_id TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    modality TEXT NOT NULL DEFAULT 'text',
+    runtime_id TEXT,
+    variant_id TEXT,
+    preferred_gpu TEXT,
+    precision TEXT NOT NULL DEFAULT 'auto',
+    offload_mode TEXT NOT NULL DEFAULT 'auto',
+    base_model_repo TEXT,
+    lora_scale REAL NOT NULL DEFAULT 0.85,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    is_starred INTEGER NOT NULL DEFAULT 0,
+    deploy_count INTEGER NOT NULL DEFAULT 0,
+    last_deployed_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(source, repo_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_nodes_status ON nodes(status);
 CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_type ON jobs(job_type);
@@ -443,6 +467,8 @@ CREATE INDEX IF NOT EXISTS idx_model_mappings_alias ON model_mappings(alias);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, priority DESC, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_tasks_batch ON tasks(batch_id);
 CREATE INDEX IF NOT EXISTS idx_metrics_hourly_bucket ON metrics_hourly(bucket);
+CREATE INDEX IF NOT EXISTS idx_hub_bookmarks_starred ON hub_bookmarks(is_starred DESC, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_hub_bookmarks_deployed ON hub_bookmarks(last_deployed_at DESC);
 """
 
 # Strictly additive v2 column migrations guarded via PRAGMA table_info(...)
@@ -3092,6 +3118,364 @@ class Database:
         with self._lock:
             with self._connect() as conn:
                 cur = conn.execute("DELETE FROM custom_recipes WHERE id = ?", (recipe_id,))
+                return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Model Hub Bookmarks & Recent Deploy History (independent table)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _sanitize_hub_bookmark_config(raw: Any) -> Dict[str, Any]:
+        if not isinstance(raw, dict):
+            return {}
+        clean: Dict[str, Any] = {}
+        for k, v in raw.items():
+            ks = str(k or "").strip()
+            if not ks:
+                continue
+            low = ks.lower()
+            if any(sec in low for sec in ("token", "secret", "password", "api_key")):
+                continue
+            clean[ks] = v
+        return clean
+
+    @staticmethod
+    def _row_to_hub_bookmark(row: sqlite3.Row) -> HubBookmarkRecord:
+        return HubBookmarkRecord(
+            id=row["id"],
+            source=row["source"] or "huggingface",
+            repo_id=row["repo_id"],
+            name=row["name"] or "",
+            modality=row["modality"] or "text",
+            runtime_id=row["runtime_id"],
+            variant_id=row["variant_id"],
+            preferred_gpu=row["preferred_gpu"],
+            precision=row["precision"] or "auto",
+            offload_mode=row["offload_mode"] or "auto",
+            base_model_repo=row["base_model_repo"],
+            lora_scale=float(row["lora_scale"] if row["lora_scale"] is not None else 0.85),
+            config=_safe_json_loads(row["config_json"], {}),
+            is_starred=bool(row["is_starred"]),
+            deploy_count=int(row["deploy_count"] or 0),
+            last_deployed_at=row["last_deployed_at"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def list_hub_bookmarks(
+        self,
+        *,
+        starred_only: bool = False,
+        recent_only: bool = False,
+        limit: int = 100,
+    ) -> List[HubBookmarkRecord]:
+        clauses: List[str] = []
+        if starred_only:
+            clauses.append("is_starred = 1")
+        if recent_only:
+            clauses.append("(deploy_count > 0 OR last_deployed_at IS NOT NULL)")
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        lim = max(1, min(500, int(limit or 100)))
+        sql = (
+            f"SELECT * FROM hub_bookmarks {where_sql} "
+            "ORDER BY is_starred DESC, COALESCE(last_deployed_at, '') DESC, updated_at DESC "
+            "LIMIT ?"
+        )
+        with self._lock:
+            with self._connect() as conn:
+                rows = conn.execute(sql, (lim,)).fetchall()
+                return [self._row_to_hub_bookmark(r) for r in rows]
+
+    def get_hub_bookmark(self, bookmark_id: str) -> Optional[HubBookmarkRecord]:
+        bid = (bookmark_id or "").strip()
+        if not bid:
+            return None
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute("SELECT * FROM hub_bookmarks WHERE id = ?", (bid,)).fetchone()
+                return self._row_to_hub_bookmark(row) if row else None
+
+    def get_hub_bookmark_by_repo(self, source: str, repo_id: str) -> Optional[HubBookmarkRecord]:
+        src = (source or "huggingface").strip().lower()
+        rid = (repo_id or "").strip()
+        if not rid:
+            return None
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT * FROM hub_bookmarks WHERE source = ? AND repo_id = ?",
+                    (src, rid),
+                ).fetchone()
+                return self._row_to_hub_bookmark(row) if row else None
+
+    def upsert_hub_bookmark(
+        self,
+        data: Union[HubBookmarkCreate, Dict[str, Any]],
+    ) -> HubBookmarkRecord:
+        payload = (
+            data.model_dump(exclude_unset=True)
+            if isinstance(data, HubBookmarkCreate)
+            else dict(data)
+        )
+        src = str(payload.get("source") or "huggingface").strip().lower() or "huggingface"
+        rid = str(payload.get("repo_id") or "").strip()
+        if not rid:
+            raise ValueError("repo_id is required")
+
+        now = utc_now_iso()
+        req_id = str(payload.get("id") or "").strip() or None
+        raw_gpu = payload.get("preferred_gpu")
+        eff_gpu = str(raw_gpu).strip().upper() if raw_gpu else None
+        raw_scale = payload.get("lora_scale")
+        try:
+            eff_scale = round(max(0.05, min(2.0, float(raw_scale))), 2) if raw_scale is not None else 0.85
+        except (TypeError, ValueError):
+            eff_scale = 0.85
+
+        with self._lock:
+            with self._connect() as conn:
+                existing_row = None
+                if req_id:
+                    existing_row = conn.execute(
+                        "SELECT * FROM hub_bookmarks WHERE id = ?", (req_id,)
+                    ).fetchone()
+                if existing_row is None:
+                    existing_row = conn.execute(
+                        "SELECT * FROM hub_bookmarks WHERE source = ? AND repo_id = ?",
+                        (src, rid),
+                    ).fetchone()
+
+                if existing_row is not None:
+                    existing = self._row_to_hub_bookmark(existing_row)
+                    merged_cfg = dict(existing.config or {})
+                    if "config" in payload and isinstance(payload["config"], dict):
+                        merged_cfg.update(self._sanitize_hub_bookmark_config(payload["config"]))
+                    new_name = (
+                        str(payload["name"]).strip()
+                        if payload.get("name") is not None and str(payload["name"]).strip()
+                        else existing.name or rid.split("/")[-1]
+                    )
+                    new_mod = (
+                        str(payload["modality"]).strip().lower()
+                        if payload.get("modality")
+                        else existing.modality
+                    )
+                    new_runtime = (
+                        str(payload["runtime_id"]).strip() or None
+                        if "runtime_id" in payload
+                        else existing.runtime_id
+                    )
+                    new_variant = (
+                        str(payload["variant_id"]).strip() or None
+                        if "variant_id" in payload
+                        else existing.variant_id
+                    )
+                    new_gpu = eff_gpu if "preferred_gpu" in payload else existing.preferred_gpu
+                    new_prec = (
+                        str(payload["precision"]).strip() or "auto"
+                        if payload.get("precision")
+                        else existing.precision
+                    )
+                    new_offload = (
+                        str(payload["offload_mode"]).strip() or "auto"
+                        if payload.get("offload_mode")
+                        else existing.offload_mode
+                    )
+                    new_base = (
+                        str(payload["base_model_repo"]).strip() or None
+                        if "base_model_repo" in payload
+                        else existing.base_model_repo
+                    )
+                    new_scale = eff_scale if "lora_scale" in payload else existing.lora_scale
+                    new_starred = (
+                        bool(payload["is_starred"])
+                        if payload.get("is_starred") is not None
+                        else existing.is_starred
+                    )
+                    conn.execute(
+                        """
+                        UPDATE hub_bookmarks
+                        SET name = ?, modality = ?, runtime_id = ?, variant_id = ?,
+                            preferred_gpu = ?, precision = ?, offload_mode = ?,
+                            base_model_repo = ?, lora_scale = ?, config_json = ?,
+                            is_starred = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            new_name,
+                            new_mod,
+                            new_runtime,
+                            new_variant,
+                            new_gpu,
+                            new_prec,
+                            new_offload,
+                            new_base,
+                            new_scale,
+                            json.dumps(merged_cfg, ensure_ascii=False),
+                            1 if new_starred else 0,
+                            now,
+                            existing.id,
+                        ),
+                    )
+                    row = conn.execute(
+                        "SELECT * FROM hub_bookmarks WHERE id = ?", (existing.id,)
+                    ).fetchone()
+                    assert row is not None
+                    return self._row_to_hub_bookmark(row)
+
+                bid = req_id or f"hb-{uuid.uuid4().hex[:10]}"
+                starred_flag = bool(payload["is_starred"]) if payload.get("is_starred") is not None else True
+                clean_cfg = self._sanitize_hub_bookmark_config(payload.get("config"))
+                name_val = str(payload.get("name") or "").strip() or rid.split("/")[-1]
+                mod_val = str(payload.get("modality") or "text").strip().lower() or "text"
+                conn.execute(
+                    """
+                    INSERT INTO hub_bookmarks (
+                        id, source, repo_id, name, modality, runtime_id, variant_id,
+                        preferred_gpu, precision, offload_mode, base_model_repo, lora_scale,
+                        config_json, is_starred, deploy_count, last_deployed_at,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        bid,
+                        src,
+                        rid,
+                        name_val,
+                        mod_val,
+                        str(payload["runtime_id"]).strip() if payload.get("runtime_id") else None,
+                        str(payload["variant_id"]).strip() if payload.get("variant_id") else None,
+                        eff_gpu,
+                        str(payload.get("precision") or "auto").strip() or "auto",
+                        str(payload.get("offload_mode") or "auto").strip() or "auto",
+                        str(payload["base_model_repo"]).strip() if payload.get("base_model_repo") else None,
+                        eff_scale,
+                        json.dumps(clean_cfg, ensure_ascii=False),
+                        1 if starred_flag else 0,
+                        0,
+                        None,
+                        now,
+                        now,
+                    ),
+                )
+                row = conn.execute("SELECT * FROM hub_bookmarks WHERE id = ?", (bid,)).fetchone()
+                assert row is not None
+                return self._row_to_hub_bookmark(row)
+
+    def record_hub_deploy_history(
+        self,
+        *,
+        source: str,
+        repo_id: str,
+        name: str = "",
+        modality: str = "text",
+        runtime_id: Optional[str] = None,
+        variant_id: Optional[str] = None,
+        preferred_gpu: Optional[str] = None,
+        precision: str = "auto",
+        offload_mode: str = "auto",
+        base_model_repo: Optional[str] = None,
+        lora_scale: float = 0.85,
+        config: Optional[Dict[str, Any]] = None,
+    ) -> HubBookmarkRecord:
+        """Auto-record or increment a Model Hub deployment entry while strictly preserving `is_starred`."""
+        src = (source or "huggingface").strip().lower() or "huggingface"
+        rid = (repo_id or "").strip()
+        if not rid:
+            raise ValueError("repo_id is required")
+
+        now = utc_now_iso()
+        eff_gpu = (preferred_gpu or "").strip().upper() or None
+        clean_cfg = self._sanitize_hub_bookmark_config(config)
+        try:
+            eff_scale = round(max(0.05, min(2.0, float(lora_scale))), 2)
+        except (TypeError, ValueError):
+            eff_scale = 0.85
+
+        with self._lock:
+            with self._connect() as conn:
+                existing_row = conn.execute(
+                    "SELECT * FROM hub_bookmarks WHERE source = ? AND repo_id = ?",
+                    (src, rid),
+                ).fetchone()
+                if existing_row is not None:
+                    existing = self._row_to_hub_bookmark(existing_row)
+                    merged_cfg = dict(existing.config or {})
+                    merged_cfg.update(clean_cfg)
+                    conn.execute(
+                        """
+                        UPDATE hub_bookmarks
+                        SET name = ?, modality = ?, runtime_id = ?, variant_id = ?,
+                            preferred_gpu = ?, precision = ?, offload_mode = ?,
+                            base_model_repo = ?, lora_scale = ?, config_json = ?,
+                            deploy_count = ?, last_deployed_at = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            (name or "").strip() or existing.name or rid.split("/")[-1],
+                            (modality or "").strip().lower() or existing.modality,
+                            (runtime_id or "").strip() or existing.runtime_id,
+                            (variant_id or "").strip() or existing.variant_id,
+                            eff_gpu or existing.preferred_gpu,
+                            (precision or "").strip() or existing.precision,
+                            (offload_mode or "").strip() or existing.offload_mode,
+                            (base_model_repo or "").strip() or existing.base_model_repo,
+                            eff_scale,
+                            json.dumps(merged_cfg, ensure_ascii=False),
+                            int(existing.deploy_count or 0) + 1,
+                            now,
+                            now,
+                            existing.id,
+                        ),
+                    )
+                    row = conn.execute(
+                        "SELECT * FROM hub_bookmarks WHERE id = ?", (existing.id,)
+                    ).fetchone()
+                    assert row is not None
+                    return self._row_to_hub_bookmark(row)
+
+                bid = f"hb-{uuid.uuid4().hex[:10]}"
+                conn.execute(
+                    """
+                    INSERT INTO hub_bookmarks (
+                        id, source, repo_id, name, modality, runtime_id, variant_id,
+                        preferred_gpu, precision, offload_mode, base_model_repo, lora_scale,
+                        config_json, is_starred, deploy_count, last_deployed_at,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        bid,
+                        src,
+                        rid,
+                        (name or "").strip() or rid.split("/")[-1],
+                        (modality or "text").strip().lower() or "text",
+                        (runtime_id or "").strip() or None,
+                        (variant_id or "").strip() or None,
+                        eff_gpu,
+                        (precision or "auto").strip() or "auto",
+                        (offload_mode or "auto").strip() or "auto",
+                        (base_model_repo or "").strip() or None,
+                        eff_scale,
+                        json.dumps(clean_cfg, ensure_ascii=False),
+                        0,
+                        1,
+                        now,
+                        now,
+                        now,
+                    ),
+                )
+                row = conn.execute("SELECT * FROM hub_bookmarks WHERE id = ?", (bid,)).fetchone()
+                assert row is not None
+                return self._row_to_hub_bookmark(row)
+
+    def delete_hub_bookmark(self, bookmark_id: str) -> bool:
+        bid = (bookmark_id or "").strip()
+        if not bid:
+            return False
+        with self._lock:
+            with self._connect() as conn:
+                cur = conn.execute("DELETE FROM hub_bookmarks WHERE id = ?", (bid,))
                 return cur.rowcount > 0
 
     # ------------------------------------------------------------------

@@ -10,7 +10,7 @@ import json
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
 from colab2api import __version__
@@ -28,7 +28,7 @@ from colab2api.routes_openai import (
     get_playground_token,
     resolve_public_base_url,
 )
-from colab2api.schemas import ApiKeyRecord
+from colab2api.schemas import ApiKeyRecord, HubDeployRequest
 
 router = APIRouter(tags=["Multi-Protocol & MCP"])
 
@@ -910,6 +910,204 @@ MCP_TOOLS_SPEC: List[Dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "search_model_hub",
+        "description": "Search open-source AI models across HuggingFace, ModelScope, Civitai, and Ollama with pre-flight VRAM & disk summaries and optional Colab GPU budget filtering (fits_gpu).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search keywords (leave empty for curated popular models).",
+                    "default": "",
+                },
+                "source": {
+                    "type": "string",
+                    "description": "Source hub filter: all, huggingface, modelscope, civitai, or ollama.",
+                    "default": "all",
+                },
+                "modality": {
+                    "type": "string",
+                    "description": "Modality filter: all, text, image, or video.",
+                    "default": "all",
+                },
+                "fits_gpu": {
+                    "type": "string",
+                    "description": "Optional Colab GPU budget filter (T4, L4, A100, H100, G4) keeping only deployable models.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of model cards to return (1-60).",
+                    "default": 10,
+                },
+                "sort": {
+                    "type": "string",
+                    "description": "Sort order (popular, recent, downloads, likes).",
+                    "default": "popular",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "estimate_model_vram",
+        "description": "Inspect any HuggingFace, ModelScope, Civitai, or Ollama model URL/ID and compute its pre-flight VRAM matrix, disk/cold-start/CU resource_plan, compatibility checks, and quantization variants.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query_or_url": {
+                    "type": "string",
+                    "description": "Model URL or repo_id (e.g. 'Qwen/Qwen2.5-7B-Instruct', 'qwen3:8b', or full hub URL).",
+                },
+                "source": {
+                    "type": "string",
+                    "description": "Optional hub source hint (huggingface, modelscope, civitai, ollama).",
+                },
+                "selected_gpu": {
+                    "type": "string",
+                    "description": "Optional target Colab GPU tier to evaluate (T4, L4, A100, H100, G4).",
+                },
+                "precision": {
+                    "type": "string",
+                    "description": "Precision / quantization preset (auto, bf16, fp16, fp8, int8, awq, int4, q4_k_m, q8_0).",
+                    "default": "auto",
+                },
+                "offload_mode": {
+                    "type": "string",
+                    "description": "CPU offload mode (auto, none, model, sequential).",
+                    "default": "auto",
+                },
+                "variant_id": {
+                    "type": "string",
+                    "description": "Optional variant ID (GGUF filename, Ollama tag, or Civitai version ID).",
+                },
+                "base_model_repo": {
+                    "type": "string",
+                    "description": "Optional paired base model repo_id when estimating a LoRA adapter.",
+                },
+                "context_length": {
+                    "type": "integer",
+                    "description": "Optional LLM context length for KV-cache estimation.",
+                    "default": 8192,
+                },
+                "max_resolution": {
+                    "type": "integer",
+                    "description": "Optional max image/video resolution in pixels.",
+                },
+                "max_frames": {
+                    "type": "integer",
+                    "description": "Optional max video frames.",
+                    "default": 49,
+                },
+                "token": {
+                    "type": "string",
+                    "description": "Optional hub access token for gated model metadata inspection.",
+                },
+            },
+            "required": ["query_or_url"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "deploy_hub_model",
+        "description": "Deploy an open-source model from HuggingFace, ModelScope, Civitai, or Ollama onto a Colab GPU node with strict pre-flight VRAM, Colab disk, and LoRA base-model guardrails.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query_or_url": {
+                    "type": "string",
+                    "description": "Model URL or repo_id to deploy.",
+                },
+                "gpu_tier": {
+                    "type": "string",
+                    "description": "Target Colab GPU tier (T4, L4, A100, H100, G4).",
+                },
+                "source": {
+                    "type": "string",
+                    "description": "Optional hub source hint (huggingface, modelscope, civitai, ollama).",
+                },
+                "precision": {
+                    "type": "string",
+                    "description": "Precision / quantization preset (default: auto).",
+                    "default": "auto",
+                },
+                "offload_mode": {
+                    "type": "string",
+                    "description": "CPU offload mode (auto, none, model, sequential).",
+                    "default": "auto",
+                },
+                "variant_id": {
+                    "type": "string",
+                    "description": "Optional variant ID (GGUF filename, Ollama tag, or Civitai version ID).",
+                },
+                "base_model_repo": {
+                    "type": "string",
+                    "description": "Required paired base model repo_id when deploying a LoRA adapter.",
+                },
+                "lora_scale": {
+                    "type": "number",
+                    "description": "LoRA adapter weight scale (0.05-2.0, default 0.85).",
+                    "default": 0.85,
+                },
+                "is_lora": {
+                    "type": "boolean",
+                    "description": "Optional explicit LoRA flag.",
+                },
+                "allow_vram_overflow": {
+                    "type": "boolean",
+                    "description": "Expert override to bypass VRAM/disk guardrail blocks (default: false).",
+                    "default": False,
+                },
+                "auto_deploy": {
+                    "type": "boolean",
+                    "description": "Start Colab VM deployment immediately (default: true; false registers node only).",
+                    "default": True,
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Optional custom display name for the ephemeral GPU node.",
+                },
+                "account_id": {
+                    "type": "string",
+                    "description": "Optional Colab account ID to provision on.",
+                },
+                "served_model_name": {
+                    "type": "string",
+                    "description": "Optional custom model ID advertised in /v1/models.",
+                },
+                "context_length": {
+                    "type": "integer",
+                    "description": "Optional LLM context length.",
+                    "default": 8192,
+                },
+                "max_resolution": {
+                    "type": "integer",
+                    "description": "Optional max image/video resolution.",
+                },
+                "max_frames": {
+                    "type": "integer",
+                    "description": "Optional max video frames.",
+                    "default": 49,
+                },
+                "drive_cache_enabled": {
+                    "type": "boolean",
+                    "description": "Enable Google Drive weight caching on the remote VM.",
+                    "default": False,
+                },
+                "auto_idle_minutes": {
+                    "type": "integer",
+                    "description": "Auto-idle shutdown timeout in minutes (default: 30).",
+                    "default": 30,
+                },
+                "token": {
+                    "type": "string",
+                    "description": "Optional HF/Civitai token for gated downloads.",
+                },
+            },
+            "required": ["query_or_url", "gpu_tier"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 MCP_RESOURCES_SPEC: List[Dict[str, Any]] = [
@@ -965,6 +1163,7 @@ def _mcp_tool_error(message: str, details: Optional[Dict[str, Any]] = None) -> D
         payload.update(details)
     return {
         "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+        "structuredContent": payload,
         "isError": True,
     }
 
@@ -1035,7 +1234,7 @@ async def _execute_mcp_tool(
     request: Request,
     key_rec: Optional[ApiKeyRecord],
 ) -> Tuple[bool, Dict[str, Any], Optional[str]]:
-    """Execute one of the 7 MCP tools. Returns `(found, result_dict, model_used_or_none)`."""
+    """Execute one of the 10 MCP tools. Returns `(found, result_dict, model_used_or_none)`."""
     db = get_db()
     gw_router = get_router()
     rl = get_rate_limiter()
@@ -1233,6 +1432,220 @@ async def _execute_mcp_tool(
         except Exception as exc:
             return True, _mcp_tool_error(f"Failed to stop GPU node '{node_id}': {exc}"), None
 
+    if tool_name == "search_model_hub":
+        from colab2api.model_hub import get_model_hub
+
+        query = str(arguments.get("query") or arguments.get("q") or "").strip()
+        source = str(arguments.get("source") or "all").strip().lower()
+        modality = str(arguments.get("modality") or "all").strip().lower()
+        raw_fits = str(arguments.get("fits_gpu") or "").strip().upper()
+        fits_gpu = raw_fits if raw_fits and raw_fits != "ALL" else None
+        try:
+            limit = max(1, min(60, int(arguments.get("limit") or 10)))
+        except (TypeError, ValueError):
+            limit = 10
+        sort = str(arguments.get("sort") or "popular").strip().lower()
+        try:
+            res = await get_model_hub().search_models(
+                q=query,
+                source=source,
+                modality=modality,
+                fits_gpu=fits_gpu,
+                limit=limit,
+                sort=sort,
+            )
+            return True, _mcp_tool_ok({"ok": True, **res}), None
+        except Exception as exc:
+            return True, _mcp_tool_error(f"Model Hub search failed: {exc}"), None
+
+    if tool_name == "estimate_model_vram":
+        from colab2api.model_hub import get_model_hub
+        from colab2api.vram_estimator import validate_vram_guardrail
+
+        query = str(
+            arguments.get("query_or_url")
+            or arguments.get("url")
+            or arguments.get("repo_id")
+            or ""
+        ).strip()
+        if not query:
+            return True, _mcp_tool_error("'query_or_url' is required", {"code": "invalid_params"}), None
+
+        sel_gpu = str(arguments.get("selected_gpu") or arguments.get("gpu_tier") or "").strip().upper() or None
+        source_hint = str(arguments.get("source") or "").strip().lower() or None
+        precision = str(arguments.get("precision") or "auto").strip() or "auto"
+        offload_mode = str(arguments.get("offload_mode") or "auto").strip() or "auto"
+        variant_id = str(arguments.get("variant_id") or "").strip() or None
+        base_model_repo = str(arguments.get("base_model_repo") or "").strip() or None
+        try:
+            ctx_len = int(arguments.get("context_length") or 8192)
+        except (TypeError, ValueError):
+            ctx_len = 8192
+        raw_res = arguments.get("max_resolution")
+        max_res = int(raw_res) if raw_res is not None else None
+        try:
+            max_frames = int(arguments.get("max_frames") or 49)
+        except (TypeError, ValueError):
+            max_frames = 49
+        token = str(arguments.get("token") or "").strip() or None
+
+        try:
+            card = await get_model_hub().inspect_model(
+                query,
+                source=source_hint,
+                precision=precision,
+                offload_mode=offload_mode,
+                context_length=ctx_len,
+                max_resolution=max_res,
+                max_frames=max_frames,
+                selected_gpu=sel_gpu,
+                token=token,
+                variant_id=variant_id,
+                base_model_repo=base_model_repo,
+            )
+        except ValueError as exc:
+            return True, _mcp_tool_error(str(exc), {"code": "invalid_params"}), query
+        except Exception as exc:
+            return True, _mcp_tool_error(f"Model inspection/VRAM estimation failed: {exc}"), query
+
+        vram_est = card.get("vram_estimate") if isinstance(card.get("vram_estimate"), dict) else {}
+        resource_plan = card.get("resource_plan") or vram_est.get("resource_plan")
+        target_gpu = sel_gpu or str(vram_est.get("recommended_gpu") or "L4").upper()
+        guard_ok, guard_err, guard_details = validate_vram_guardrail(
+            vram_est,
+            target_gpu,
+            allow_vram_overflow=False,
+        )
+        return (
+            True,
+            _mcp_tool_ok(
+                {
+                    "ok": True,
+                    "source": card.get("source"),
+                    "repo_id": card.get("repo_id"),
+                    "name": card.get("name"),
+                    "modality": card.get("modality"),
+                    "runtime_id": card.get("runtime_id"),
+                    "is_lora": bool(card.get("is_lora", False)),
+                    "base_model": card.get("base_model"),
+                    "gated": bool(card.get("gated", False)),
+                    "requires_token": bool(card.get("requires_token", False)),
+                    "recommended_gpu": vram_est.get("recommended_gpu"),
+                    "recommended_quant": vram_est.get("recommended_quant"),
+                    "vram_estimate": vram_est,
+                    "resource_plan": resource_plan,
+                    "compatibility": card.get("compatibility") or vram_est.get("compatibility"),
+                    "gpu_matrix": vram_est.get("gpu_matrix") or [],
+                    "variants": card.get("variants") or [],
+                    "selected_variant_id": card.get("selected_variant_id"),
+                    "suggested_base_models": card.get("suggested_base_models")
+                    or vram_est.get("suggested_base_models")
+                    or [],
+                    "guardrail": {
+                        "ok": guard_ok,
+                        "error": guard_err,
+                        **guard_details,
+                    },
+                }
+            ),
+            str(card.get("repo_id") or query),
+        )
+
+    if tool_name == "deploy_hub_model":
+        from colab2api.routes_admin import execute_hub_deploy
+
+        raw_ref = str(
+            arguments.get("query_or_url")
+            or arguments.get("repo_id")
+            or arguments.get("url")
+            or ""
+        ).strip()
+        if not raw_ref:
+            return True, _mcp_tool_error("'query_or_url' is required", {"code": "invalid_params"}), None
+
+        gpu_tier = str(arguments.get("gpu_tier") or arguments.get("selected_gpu") or "").strip().upper()
+        if not gpu_tier:
+            return True, _mcp_tool_error("'gpu_tier' is required", {"code": "invalid_params"}), raw_ref
+
+        source_hint = str(arguments.get("source") or "").strip().lower() or None
+        req_kwargs: Dict[str, Any] = {
+            "source": source_hint,
+            "repo_id": raw_ref,
+            "query_or_url": raw_ref,
+            "gpu_tier": gpu_tier,
+            "precision": str(arguments.get("precision") or "auto").strip() or "auto",
+            "offload_mode": str(arguments.get("offload_mode") or "auto").strip() or "auto",
+            "allow_vram_overflow": bool(arguments.get("allow_vram_overflow", False)),
+            "auto_deploy": bool(arguments.get("auto_deploy", True)),
+            "drive_cache_enabled": bool(arguments.get("drive_cache_enabled", False)),
+        }
+        for opt_key in (
+            "variant_id",
+            "base_model_repo",
+            "name",
+            "account_id",
+            "served_model_name",
+            "token",
+        ):
+            val = arguments.get(opt_key)
+            if val is not None and str(val).strip():
+                req_kwargs[opt_key] = str(val).strip()
+        if arguments.get("is_lora") is not None:
+            req_kwargs["is_lora"] = bool(arguments["is_lora"])
+        if arguments.get("lora_scale") is not None:
+            try:
+                req_kwargs["lora_scale"] = float(arguments["lora_scale"])
+            except (TypeError, ValueError):
+                pass
+        if arguments.get("context_length") is not None:
+            try:
+                req_kwargs["context_length"] = int(arguments["context_length"])
+            except (TypeError, ValueError):
+                pass
+        if arguments.get("max_resolution") is not None:
+            try:
+                req_kwargs["max_resolution"] = int(arguments["max_resolution"])
+            except (TypeError, ValueError):
+                pass
+        if arguments.get("max_frames") is not None:
+            try:
+                req_kwargs["max_frames"] = int(arguments["max_frames"])
+            except (TypeError, ValueError):
+                pass
+        if arguments.get("auto_idle_minutes") is not None:
+            try:
+                req_kwargs["auto_idle_minutes"] = int(arguments["auto_idle_minutes"])
+            except (TypeError, ValueError):
+                pass
+
+        try:
+            deploy_req = HubDeployRequest(**req_kwargs)
+            res = await execute_hub_deploy(deploy_req)
+        except HTTPException as exc:
+            if isinstance(exc.detail, dict):
+                msg = str(exc.detail.get("message") or exc.detail.get("error") or "Model Hub deploy blocked")
+                return True, _mcp_tool_error(msg, dict(exc.detail)), raw_ref
+            return True, _mcp_tool_error(str(exc.detail or "Model Hub deploy failed"), {"status_code": exc.status_code}), raw_ref
+        except Exception as exc:
+            return True, _mcp_tool_error(f"Model Hub deploy failed: {exc}"), raw_ref
+
+        # Redact any worker/hub token fields from the returned node snapshot
+        safe_res = dict(res)
+        node_view = safe_res.get("node")
+        if isinstance(node_view, dict) and isinstance(node_view.get("extra_config"), dict):
+            redacted_extra = {
+                k: ("***REDACTED***" if any(s in str(k).lower() for s in ("token", "secret", "password")) else v)
+                for k, v in node_view["extra_config"].items()
+            }
+            safe_res["node"] = {**node_view, "extra_config": redacted_extra}
+
+        model_used = (
+            (safe_res.get("node") or {}).get("extra_config", {}).get("hub_repo_id")
+            if isinstance(safe_res.get("node"), dict)
+            else None
+        ) or raw_ref
+        return True, _mcp_tool_ok(safe_res), str(model_used)
+
     return False, {}, None
 
 
@@ -1295,7 +1708,7 @@ async def _dispatch_mcp_rpc(
                     "name": "colab2api",
                     "version": __version__,
                 },
-                "instructions": "Use Colab2API MCP tools to inspect GPU nodes, check Colab CU balance, and generate images/videos.",
+                "instructions": "Use Colab2API MCP tools to search the 4-hub Model Hub, estimate VRAM/disk/CU plans, deploy guarded Colab GPU nodes, inspect nodes & CU balance, and generate images/videos.",
             },
         )
 

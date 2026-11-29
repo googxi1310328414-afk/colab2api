@@ -22,7 +22,7 @@ NodeStatus = Literal[
     "offline",
     "error",
 ]
-BackendType = Literal["comfyui", "qwen_http", "openai_http"]
+BackendType = Literal["comfyui", "qwen_http", "openai_http", "video_http"]
 TunnelMode = Literal["cloudflared_quick", "cloudflared_named", "colab_proxy", "ssh_tunnel"]
 CircuitState = Literal["closed", "open", "half_open"]
 RoutingStrategy = Literal[
@@ -95,7 +95,7 @@ class RecipeSpec(BaseModel):
     name: str
     short_description: str
     description: str
-    backend_type: str = "comfyui"  # "comfyui" | "qwen_http" | "openai_http"
+    backend_type: str = "comfyui"  # "comfyui" | "qwen_http" | "openai_http" | "video_http"
     category: str = "video"  # "video" | "image" | "general" | "llm"
     recommended_gpu: str = "G4"
     supported_gpus: List[str] = Field(default_factory=list)
@@ -266,6 +266,7 @@ class NodeCreate(BaseModel):
     drive_cache_enabled: bool = False
     wake_on_demand: bool = False
     auto_deploy: bool = True
+    allow_vram_overflow: bool = False
     models: Optional[List[str]] = None
     extra_config: Dict[str, Any] = Field(default_factory=dict)
 
@@ -312,7 +313,7 @@ class NodeRecord(BaseModel):
     source: str = "colab"  # "colab" | "manual"
     account_id: Optional[str] = None
     recipe_id: str = "minimax-h3"
-    backend_type: str = "comfyui"  # "comfyui" | "qwen_http" | "openai_http"
+    backend_type: str = "comfyui"  # "comfyui" | "qwen_http" | "openai_http" | "video_http"
     gpu_tier: str = "G4"
     high_mem: bool = False
     status: str = "stopped"
@@ -879,6 +880,7 @@ class GatewaySettings(BaseModel):
     sticky_session_ttl_sec: int = 900
     circuit_failure_threshold: int = 2
     wake_on_demand_timeout_sec: int = 0
+    vram_high_watermark_pct: float = 92.0
 
 
 class SettingsUpdate(BaseModel):
@@ -892,3 +894,142 @@ class SettingsUpdate(BaseModel):
     sticky_session_ttl_sec: Optional[int] = None
     circuit_failure_threshold: Optional[int] = None
     wake_on_demand_timeout_sec: Optional[int] = None
+    vram_high_watermark_pct: Optional[float] = None
+
+
+# ---------------------------------------------------------------------------
+# Model Hub & VRAM Guardrail Schemas (v3.1)
+# ---------------------------------------------------------------------------
+
+
+class HubInspectRequest(BaseModel):
+    query_or_url: Optional[str] = None
+    url: Optional[str] = None
+    repo_id: Optional[str] = None
+    source: Optional[str] = None
+    precision: str = "auto"
+    quantization: Optional[str] = None
+    offload_mode: str = "auto"
+    context_length: int = 8192
+    max_resolution: Optional[int] = None
+    max_frames: int = 49
+    selected_gpu: Optional[str] = None
+    gpu_tier: Optional[str] = None
+    token: Optional[str] = None
+    variant_id: Optional[str] = None
+    base_model_repo: Optional[str] = None
+
+
+class HubEstimateRequest(BaseModel):
+    modality: str = "text"
+    source: str = "huggingface"
+    repo_id: str = ""
+    name: str = ""
+    runtime_id: Optional[str] = None
+    architecture: Optional[str] = None
+    weight_bytes: Optional[int] = None
+    param_billions: Optional[float] = None
+    precision: str = "auto"
+    quantization: Optional[str] = None
+    offload_mode: str = "auto"
+    context_length: int = 8192
+    max_resolution: Optional[int] = None
+    max_frames: int = 49
+    selected_gpu: Optional[str] = None
+    gpu_tier: Optional[str] = None
+    gated: bool = False
+    requires_token: bool = False
+    has_token: bool = False
+    is_lora: bool = False
+    base_model: Optional[str] = None
+    base_model_repo: Optional[str] = None
+    lora_scale: float = 0.85
+    variant_id: Optional[str] = None
+
+
+class HubDeployRequest(BaseModel):
+    source: Optional[str] = None
+    repo_id: str = ""
+    query_or_url: Optional[str] = None
+    url: Optional[str] = None
+    name: Optional[str] = None
+    modality: Optional[str] = None
+    runtime_id: Optional[str] = None
+    account_id: Optional[str] = None
+    gpu_tier: Optional[str] = None
+    high_mem: bool = False
+    precision: str = "auto"
+    quantization: Optional[str] = None
+    offload_mode: str = "auto"
+    context_length: int = 8192
+    max_resolution: Optional[int] = None
+    max_frames: int = 49
+    weight_bytes: Optional[int] = None
+    param_billions: Optional[float] = None
+    architecture: Optional[str] = None
+    base_model: Optional[str] = None
+    is_gguf: Optional[bool] = None
+    is_single_file: Optional[bool] = None
+    gguf_filename: Optional[str] = None
+    variant_id: Optional[str] = None
+    is_lora: Optional[bool] = None
+    base_model_repo: Optional[str] = None
+    lora_scale: float = 0.85
+    gated: bool = False
+    requires_token: bool = False
+    allow_vram_overflow: bool = False
+    auto_deploy: bool = True
+    drive_cache_enabled: bool = False
+    auto_idle_minutes: int = 30
+    priority: int = 10
+    weight: int = 100
+    max_concurrency: int = 1
+    group_id: str = "default"
+    tags: List[str] = Field(default_factory=list)
+    tunnel_mode: str = "cloudflared_quick"
+    wake_on_demand: bool = False
+    token: Optional[str] = None
+    fallback_gpus: List[str] = Field(default_factory=list)
+    lora_url: Optional[str] = None
+    lora_repo: Optional[str] = None
+    file_url: Optional[str] = None
+    served_model_name: Optional[str] = None
+    extra_config: Dict[str, Any] = Field(default_factory=dict)
+
+
+class HubBookmarkCreate(BaseModel):
+    id: Optional[str] = None
+    source: str = "huggingface"
+    repo_id: str = Field(..., min_length=1)
+    name: Optional[str] = None
+    modality: str = "text"
+    runtime_id: Optional[str] = None
+    variant_id: Optional[str] = None
+    preferred_gpu: Optional[str] = None
+    precision: str = "auto"
+    offload_mode: str = "auto"
+    base_model_repo: Optional[str] = None
+    lora_scale: float = 0.85
+    config: Dict[str, Any] = Field(default_factory=dict)
+    is_starred: Optional[bool] = None
+
+
+class HubBookmarkRecord(BaseModel):
+    id: str
+    source: str = "huggingface"
+    repo_id: str
+    name: str = ""
+    modality: str = "text"
+    runtime_id: Optional[str] = None
+    variant_id: Optional[str] = None
+    preferred_gpu: Optional[str] = None
+    precision: str = "auto"
+    offload_mode: str = "auto"
+    base_model_repo: Optional[str] = None
+    lora_scale: float = 0.85
+    config: Dict[str, Any] = Field(default_factory=dict)
+    is_starred: bool = False
+    deploy_count: int = 0
+    last_deployed_at: Optional[str] = None
+    created_at: str
+    updated_at: str

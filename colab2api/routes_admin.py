@@ -57,6 +57,10 @@ from colab2api.schemas import (
     DriveConsentRequest,
     GroupCreate,
     GroupUpdate,
+    HubBookmarkCreate,
+    HubDeployRequest,
+    HubEstimateRequest,
+    HubInspectRequest,
     ManualNodeCreate,
     ModelMappingCreate,
     ModelMappingUpdate,
@@ -742,6 +746,677 @@ async def delete_studio_recipe(recipe_id: str):
 
 
 # ---------------------------------------------------------------------------
+# Open-Source Model Hub & Pre-Flight VRAM Guardrail (v3.1)
+# ---------------------------------------------------------------------------
+
+
+def _lookup_curated_hub_hints(source: str, repo_id: str) -> Dict[str, Any]:
+    """Return instant zero-network curated/cached metadata hints for known models."""
+    from colab2api import model_hub as hub_mod
+
+    src = (source or "huggingface").strip().lower()
+    rid_low = (repo_id or "").strip().lower()
+    if not rid_low:
+        return {}
+
+    catalog_map = {
+        "ollama": hub_mod.OLLAMA_CURATED_CATALOG,
+        "huggingface": getattr(hub_mod, "_HF_FALLBACK_CATALOG", ()),
+        "modelscope": getattr(hub_mod, "_MODELSCOPE_FALLBACK_CATALOG", ()),
+        "civitai": getattr(hub_mod, "_CIVITAI_FALLBACK_CATALOG", ()),
+    }
+    for item in catalog_map.get(src, ()):
+        if str(item.get("repo_id") or "").strip().lower() == rid_low:
+            return dict(item)
+    return {}
+
+
+@admin_router.get("/hub/search")
+async def search_model_hub(
+    q: str = Query(""),
+    source: str = Query("all"),
+    modality: str = Query("all"),
+    fits_gpu: Optional[str] = Query(None),
+    limit: int = Query(24, ge=1, le=60),
+    sort: str = Query("popular"),
+):
+    """Unified 4-site open-source Model Hub search (HF / ModelScope / Civitai / Ollama) with GPU budget filtering."""
+    from colab2api import recipes as recipes_mod
+    from colab2api.model_hub import get_model_hub
+
+    res = await get_model_hub().search_models(
+        q=q,
+        source=source,
+        modality=modality,
+        fits_gpu=fits_gpu,
+        limit=limit,
+        sort=sort,
+    )
+    return {
+        "ok": True,
+        **res,
+        "gpus": [g.model_dump() for g in recipes_mod.list_gpus()],
+    }
+
+
+@admin_router.post("/hub/inspect")
+async def inspect_hub_model(payload: HubInspectRequest):
+    """Inspect any model URL or repo_id across the 4 hubs and return metadata + VRAM matrix + resource_plan."""
+    from colab2api import recipes as recipes_mod
+    from colab2api.model_hub import get_model_hub
+
+    query = (payload.query_or_url or payload.url or payload.repo_id or "").strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="请提供模型链接 (URL) 或模型 ID (repo_id)")
+
+    sel_gpu = (payload.selected_gpu or payload.gpu_tier or "").strip().upper() or None
+    try:
+        card = await get_model_hub().inspect_model(
+            query,
+            source=payload.source,
+            precision=payload.precision,
+            quantization=payload.quantization,
+            offload_mode=payload.offload_mode,
+            context_length=payload.context_length,
+            max_resolution=payload.max_resolution,
+            max_frames=payload.max_frames,
+            selected_gpu=sel_gpu,
+            token=payload.token,
+            variant_id=payload.variant_id,
+            base_model_repo=payload.base_model_repo,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"模型元数据解析失败: {exc}")
+
+    vram_est = card.get("vram_estimate") if isinstance(card.get("vram_estimate"), dict) else {}
+    resource_plan = card.get("resource_plan") or vram_est.get("resource_plan")
+    bm = get_db().get_hub_bookmark_by_repo(
+        str(card.get("source") or "huggingface"),
+        str(card.get("repo_id") or ""),
+    )
+
+    return {
+        **card,
+        "ok": True,
+        "model": card,
+        "vram_estimate": card.get("vram_estimate"),
+        "resource_plan": resource_plan,
+        "compatibility": card.get("compatibility"),
+        "variants": card.get("variants") or [],
+        "selected_variant_id": card.get("selected_variant_id"),
+        "suggested_base_models": card.get("suggested_base_models") or [],
+        "bookmark": bm.model_dump() if bm else None,
+        "gpus": [g.model_dump() for g in recipes_mod.list_gpus()],
+    }
+
+
+@admin_router.post("/hub/estimate")
+async def estimate_hub_model_vram(payload: HubEstimateRequest):
+    """Fast local interactive VRAM + disk/CU resource-plan re-calculation when toggling GPU/precision/offload/limits."""
+    from colab2api.vram_estimator import estimate_model_vram, validate_vram_guardrail
+
+    sel_gpu = (payload.selected_gpu or payload.gpu_tier or "").strip().upper() or None
+    estimate = estimate_model_vram(
+        modality=payload.modality,
+        repo_id=payload.repo_id,
+        name=payload.name or payload.repo_id,
+        weight_bytes=payload.weight_bytes,
+        param_billions=payload.param_billions,
+        precision=payload.precision,
+        quantization=payload.quantization,
+        offload_mode=payload.offload_mode,
+        context_length=payload.context_length,
+        max_resolution=payload.max_resolution,
+        max_frames=payload.max_frames,
+        selected_gpu=sel_gpu,
+        architecture=payload.architecture,
+        source=payload.source,
+        runtime_id=payload.runtime_id,
+        gated=payload.gated,
+        requires_token=payload.requires_token,
+        has_token=payload.has_token,
+        is_lora=payload.is_lora,
+        base_model=payload.base_model,
+        base_model_repo=payload.base_model_repo,
+    )
+    target_gpu = sel_gpu or str(estimate.get("recommended_gpu") or "L4")
+    guard_ok, guard_err, guard_details = validate_vram_guardrail(
+        estimate,
+        target_gpu,
+        allow_vram_overflow=False,
+    )
+    return {
+        **estimate,
+        "ok": True,
+        "vram_estimate": estimate,
+        "resource_plan": estimate.get("resource_plan"),
+        "compatibility": estimate.get("compatibility"),
+        "suggested_base_models": estimate.get("suggested_base_models") or [],
+        "guardrail": {
+            "ok": guard_ok,
+            "error": guard_err,
+            **guard_details,
+        },
+    }
+
+
+async def execute_hub_deploy(payload: HubDeployRequest) -> Dict[str, Any]:
+    """Shared Model Hub deployment pipeline (used by both Admin API and MCP `deploy_hub_model`)."""
+    from colab2api import recipes as recipes_mod
+    from colab2api.colab_manager import VramGuardrailError, get_colab_manager
+    from colab2api.hub_runtimes import HUB_RUNTIME_SPECS, is_hub_runtime
+    from colab2api.model_hub import (
+        RUNTIME_ROUTING,
+        classify_model,
+        get_model_hub,
+        parse_model_reference,
+    )
+    from colab2api.vram_estimator import (
+        estimate_model_vram,
+        get_suggested_base_models,
+        validate_vram_guardrail,
+    )
+
+    raw_ref = (payload.repo_id or payload.query_or_url or payload.url or "").strip()
+    if not raw_ref:
+        raise HTTPException(status_code=400, detail="repo_id 或模型 URL 不能为空")
+
+    try:
+        eff_source, eff_repo_id, ref_extras = parse_model_reference(
+            raw_ref,
+            source=payload.source,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    if payload.account_id and not get_db().get_account(payload.account_id):
+        raise HTTPException(status_code=404, detail=f"Account '{payload.account_id}' not found")
+
+    req_variant = (payload.variant_id or "").strip() or None
+    if req_variant:
+        if eff_source == "ollama":
+            base_name = eff_repo_id.split(":", 1)[0]
+            eff_repo_id = req_variant if ":" in req_variant else f"{base_name}:{req_variant}"
+        elif eff_source == "civitai":
+            ref_extras["version_id"] = req_variant
+        else:
+            ref_extras["filename"] = req_variant
+
+    hub = get_model_hub()
+    hints = _lookup_curated_hub_hints(eff_source, eff_repo_id)
+
+    # Reuse already-cached inspect result if present (zero network overhead)
+    cached_raw = hub._cache_get(
+        f"inspect_raw|{eff_source}|{eff_repo_id}|{ref_extras.get('version_id', '')}|{ref_extras.get('filename', '')}"
+    )
+    if isinstance(cached_raw, dict):
+        hints = {**hints, **cached_raw}
+
+    # Fast-fail when caller explicitly flags is_lora=True without base_model_repo (avoids unneeded remote inspect)
+    if payload.is_lora is True and not (payload.base_model_repo or "").strip():
+        base_hint = (payload.base_model or payload.architecture or "").strip() or None
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "lora_base_required",
+                "message": "LoRA 适配器不能独立运行，请先选择或填写兼容的基座模型仓库 (base_model_repo)。",
+                "base_model": base_hint,
+                "suggested_base_models": get_suggested_base_models(base_hint),
+            },
+        )
+
+    # For Civitai models deployed directly by ID without file_url, inspect to resolve download URL & bytes
+    eff_file_url = (payload.file_url or ref_extras.get("file_url") or hints.get("file_url") or "").strip() or None
+    if eff_source == "civitai" and not eff_file_url:
+        try:
+            inspected = await hub.inspect_model(
+                eff_repo_id,
+                source="civitai",
+                precision=payload.precision,
+                quantization=payload.quantization,
+                offload_mode=payload.offload_mode,
+                selected_gpu=payload.gpu_tier,
+                token=payload.token,
+                variant_id=req_variant,
+                base_model_repo=payload.base_model_repo,
+            )
+            hints = {**hints, **inspected}
+            eff_file_url = str(inspected.get("file_url") or "").strip() or None
+        except Exception:
+            pass
+
+    eff_name = (payload.name or "").strip() or str(hints.get("name") or eff_repo_id.split("/")[-1])
+    eff_weight_bytes = payload.weight_bytes if payload.weight_bytes is not None else hints.get("weight_bytes")
+    eff_param_b = payload.param_billions if payload.param_billions is not None else hints.get("param_billions")
+    eff_arch = (payload.architecture or payload.base_model or hints.get("architecture") or hints.get("base_model") or "").strip() or None
+    eff_base_model = (payload.base_model or hints.get("base_model") or eff_arch or "").strip() or None
+    eff_is_lora = (
+        bool(payload.is_lora)
+        if payload.is_lora is not None
+        else bool(hints.get("is_lora", False))
+    )
+    eff_base_model_repo = (payload.base_model_repo or "").strip() or None
+    try:
+        eff_lora_scale = round(max(0.05, min(2.0, float(payload.lora_scale if payload.lora_scale is not None else 0.85))), 2)
+    except (TypeError, ValueError):
+        eff_lora_scale = 0.85
+
+    if eff_is_lora and not eff_base_model_repo:
+        suggested_bases = get_suggested_base_models(eff_base_model or eff_arch)
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "lora_base_required",
+                "message": "LoRA 适配器不能独立运行，请先选择或填写兼容的基座模型仓库 (base_model_repo)。",
+                "base_model": eff_base_model,
+                "suggested_base_models": suggested_bases,
+            },
+        )
+
+    eff_gguf_filename = (
+        payload.gguf_filename
+        or (req_variant if (req_variant and req_variant.lower().endswith(".gguf")) else None)
+        or ref_extras.get("filename")
+        or hints.get("gguf_filename")
+        or ""
+    ).strip() or None
+    eff_is_gguf = (
+        bool(payload.is_gguf)
+        if payload.is_gguf is not None
+        else bool(
+            hints.get("is_gguf")
+            or eff_source == "ollama"
+            or "gguf" in f"{eff_repo_id} {eff_gguf_filename or ''}".lower()
+        )
+    )
+    eff_is_single_file = (
+        bool(payload.is_single_file)
+        if payload.is_single_file is not None
+        else bool(
+            (not eff_is_lora)
+            and (hints.get("is_single_file") or eff_source == "civitai" or bool(eff_file_url))
+        )
+    )
+
+    classified = classify_model(
+        source=eff_source,
+        repo_id=eff_repo_id,
+        name=eff_name,
+        pipeline_tag=str(hints.get("pipeline_tag") or ""),
+        tags=list(hints.get("tags") or []),
+        base_model=eff_base_model or "",
+        is_gguf=eff_is_gguf,
+    )
+
+    eff_runtime_id = (payload.runtime_id or "").strip()
+    eff_modality = (payload.modality or "").strip().lower()
+    if eff_runtime_id:
+        if not is_hub_runtime(eff_runtime_id):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported Model Hub runtime_id '{eff_runtime_id}'. Allowed: {', '.join(HUB_RUNTIME_SPECS.keys())}",
+            )
+        if eff_modality not in ("text", "image", "video"):
+            eff_modality = RUNTIME_ROUTING[eff_runtime_id][0]
+    else:
+        if eff_is_lora:
+            eff_modality = "image"
+            eff_runtime_id = "hub-image-diffusers"
+        elif eff_modality in ("text", "image", "video"):
+            if eff_modality == "video":
+                eff_runtime_id = "hub-video-diffusers"
+            elif eff_modality == "image":
+                eff_runtime_id = "hub-image-diffusers"
+            else:
+                eff_runtime_id = "hub-llm-ollama" if eff_is_gguf else "hub-llm-vllm"
+        else:
+            eff_modality = classified["modality"]
+            eff_runtime_id = classified["runtime_id"]
+
+    req_gpu = (payload.gpu_tier or "").strip().upper() or None
+    if req_gpu and req_gpu not in recipes_mod.GPU_CATALOG and req_gpu not in ("V5E1", "V6E1"):
+        raise HTTPException(status_code=400, detail=f"不支持的 GPU 规格: '{req_gpu}'")
+
+    eff_gated = bool(payload.gated or hints.get("gated", False))
+    eff_requires_token = bool(payload.requires_token or hints.get("requires_token", False) or eff_gated)
+    has_token = bool(payload.token and payload.token.strip())
+
+    estimate = estimate_model_vram(
+        modality=eff_modality,
+        repo_id=eff_repo_id,
+        name=eff_name,
+        weight_bytes=eff_weight_bytes,
+        param_billions=eff_param_b,
+        precision=payload.precision,
+        quantization=payload.quantization,
+        offload_mode=payload.offload_mode,
+        context_length=payload.context_length,
+        max_resolution=payload.max_resolution,
+        max_frames=payload.max_frames,
+        selected_gpu=req_gpu,
+        architecture=eff_arch,
+        source=eff_source,
+        runtime_id=eff_runtime_id,
+        gated=eff_gated,
+        requires_token=eff_requires_token,
+        has_token=has_token,
+        is_lora=eff_is_lora,
+        base_model=eff_base_model,
+        base_model_repo=eff_base_model_repo,
+    )
+
+    eff_gpu_tier = req_gpu or str(estimate.get("recommended_gpu") or "L4").upper()
+    if req_gpu is None:
+        estimate = estimate_model_vram(
+            modality=eff_modality,
+            repo_id=eff_repo_id,
+            name=eff_name,
+            weight_bytes=eff_weight_bytes,
+            param_billions=eff_param_b,
+            precision=payload.precision,
+            quantization=payload.quantization,
+            offload_mode=payload.offload_mode,
+            context_length=payload.context_length,
+            max_resolution=payload.max_resolution,
+            max_frames=payload.max_frames,
+            selected_gpu=eff_gpu_tier,
+            architecture=eff_arch,
+            source=eff_source,
+            runtime_id=eff_runtime_id,
+            gated=eff_gated,
+            requires_token=eff_requires_token,
+            has_token=has_token,
+            is_lora=eff_is_lora,
+            base_model=eff_base_model,
+            base_model_repo=eff_base_model_repo,
+        )
+
+    guard_ok, guard_err, guard_details = validate_vram_guardrail(
+        estimate,
+        eff_gpu_tier,
+        allow_vram_overflow=bool(payload.allow_vram_overflow),
+    )
+    if not guard_ok:
+        err_code = str(guard_details.get("code") or "vram_exceeded")
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": guard_err or "显存/磁盘预检拦截：超出目标 GPU 或 Colab 磁盘安全上限",
+                "code": err_code,
+                "vram_estimate": estimate,
+                "resource_plan": estimate.get("resource_plan"),
+                "compatibility": estimate.get("compatibility"),
+                "recommended_gpu": guard_details.get("recommended_gpu") or estimate.get("recommended_gpu"),
+                "recommended_quant": guard_details.get("recommended_quant") or estimate.get("recommended_quant"),
+                "recommended_offload": guard_details.get("recommended_offload") or estimate.get("offload_effective"),
+                "gpu_tier": eff_gpu_tier,
+                "status": guard_details.get("status", "blocked"),
+                "estimated_vram_gb": guard_details.get("estimated_vram_gb"),
+                "usable_vram_gb": guard_details.get("usable_vram_gb"),
+                "utilization_pct": guard_details.get("utilization_pct"),
+                "headroom_gb": guard_details.get("headroom_gb"),
+                "disk_required_gb": guard_details.get("disk_required_gb"),
+                "disk_status": guard_details.get("disk_status"),
+                "allow_vram_overflow": False,
+            },
+        )
+
+    served_model_name = (payload.served_model_name or "").strip() or eff_repo_id
+    safe_limits = dict(guard_details.get("safe_limits") or estimate.get("safe_runtime_limits") or {})
+    r_plan = estimate.get("resource_plan") if isinstance(estimate.get("resource_plan"), dict) else {}
+    vram_summary = {
+        "weights_gb": estimate.get("weights_gb"),
+        "total_full_gb": estimate.get("total_full_gb"),
+        "total_offload_gb": estimate.get("total_offload_gb"),
+        "effective_vram_gb": estimate.get("effective_vram_gb"),
+        "disk_required_gb": estimate.get("disk_required_gb"),
+        "disk_status": r_plan.get("disk_status") or guard_details.get("disk_status"),
+        "disk_utilization_pct": r_plan.get("disk_utilization_pct"),
+        "estimated_cold_start_min": r_plan.get("estimated_cold_start_min"),
+        "cu_per_hr": r_plan.get("cu_per_hr"),
+        "precision_effective": estimate.get("precision_effective"),
+        "offload_effective": estimate.get("offload_effective"),
+        "gpu_tier": eff_gpu_tier,
+        "status": guard_details.get("status"),
+        "utilization_pct": guard_details.get("utilization_pct"),
+        "headroom_gb": guard_details.get("headroom_gb"),
+        "recommended_gpu": estimate.get("recommended_gpu"),
+        "recommended_quant": estimate.get("recommended_quant"),
+    }
+
+    extra_cfg: Dict[str, Any] = dict(payload.extra_config or {})
+    extra_cfg.update(
+        {
+            "hub_ephemeral": True,
+            "hub_source": eff_source,
+            "hub_repo_id": eff_repo_id,
+            "hub_model_id": f"{eff_source}:{eff_repo_id}",
+            "hub_modality": eff_modality,
+            "served_model_name": served_model_name,
+            "precision": estimate.get("precision_effective") or payload.precision,
+            "offload_mode": estimate.get("offload_effective") or payload.offload_mode,
+            "vram_limits": safe_limits,
+            "vram_estimate_summary": vram_summary,
+            "resource_plan": r_plan,
+            "compatibility": estimate.get("compatibility"),
+            "allow_vram_overflow": bool(payload.allow_vram_overflow),
+            "vram_guardrail_verified": True,
+            "is_single_file": eff_is_single_file,
+            "is_lora": eff_is_lora,
+            "lora_scale": eff_lora_scale,
+        }
+    )
+    if req_variant:
+        extra_cfg["variant_id"] = req_variant
+    if eff_base_model_repo:
+        extra_cfg["base_model_repo"] = eff_base_model_repo
+    if eff_weight_bytes is not None:
+        extra_cfg["weight_bytes"] = int(eff_weight_bytes)
+    if eff_param_b is not None:
+        extra_cfg["param_billions"] = float(eff_param_b)
+    if eff_arch:
+        extra_cfg["architecture"] = eff_arch
+    if eff_base_model:
+        extra_cfg["base_model"] = eff_base_model
+    if eff_file_url:
+        extra_cfg["file_url"] = eff_file_url
+    if eff_gguf_filename:
+        extra_cfg["gguf_filename"] = eff_gguf_filename
+    if payload.lora_url:
+        extra_cfg["lora_url"] = payload.lora_url.strip()
+    elif eff_is_lora and eff_file_url:
+        extra_cfg["lora_url"] = eff_file_url
+    if payload.lora_repo:
+        extra_cfg["lora_repo"] = payload.lora_repo.strip()
+    elif eff_is_lora and not eff_file_url and eff_source in ("huggingface", "modelscope"):
+        extra_cfg["lora_repo"] = eff_repo_id
+    if payload.token and payload.token.strip():
+        tok_clean = payload.token.strip()
+        extra_cfg["hub_token"] = tok_clean
+        if eff_source == "huggingface":
+            extra_cfg["hf_token"] = tok_clean
+    if payload.fallback_gpus:
+        extra_cfg["fallback_gpus"] = [
+            str(g).strip().upper() for g in payload.fallback_gpus if str(g or "").strip()
+        ]
+    if payload.context_length:
+        extra_cfg["context_length"] = int(payload.context_length)
+    if payload.max_resolution is not None:
+        extra_cfg["max_resolution"] = int(payload.max_resolution)
+    if payload.max_frames:
+        extra_cfg["max_frames"] = int(payload.max_frames)
+
+    node_models: List[str] = [served_model_name]
+    if eff_repo_id and eff_repo_id not in node_models:
+        node_models.append(eff_repo_id)
+
+    tags: List[str] = ["model-hub", f"source:{eff_source}", f"modality:{eff_modality}"]
+    if eff_is_lora:
+        tags.append("lora")
+    for t in payload.tags or []:
+        ts = str(t or "").strip()
+        if ts and ts not in tags:
+            tags.append(ts)
+
+    short_label = (payload.name or "").strip() or f"{served_model_name.split('/')[-1][:36]} ({eff_gpu_tier})"
+    node_create = NodeCreate(
+        name=short_label,
+        account_id=payload.account_id,
+        recipe_id=eff_runtime_id,
+        gpu_tier=eff_gpu_tier,
+        high_mem=payload.high_mem,
+        auto_idle_minutes=payload.auto_idle_minutes,
+        priority=payload.priority,
+        weight=payload.weight,
+        max_concurrency=payload.max_concurrency,
+        group_id=payload.group_id,
+        tags=tags,
+        tunnel_mode=payload.tunnel_mode,
+        drive_cache_enabled=payload.drive_cache_enabled,
+        wake_on_demand=payload.wake_on_demand,
+        auto_deploy=payload.auto_deploy,
+        allow_vram_overflow=payload.allow_vram_overflow,
+        models=node_models,
+        extra_config=extra_cfg,
+    )
+
+    mgr = get_colab_manager()
+    try:
+        node = await _maybe_await(mgr.create_colab_node(node_create))
+    except VramGuardrailError as exc:
+        raise HTTPException(status_code=400, detail=exc.to_http_detail())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"创建模型广场节点失败: {exc}")
+
+    # Auto-record/increment recent deploy history in independent `hub_bookmarks` table (preserving `is_starred`!)
+    bookmark_rec = None
+    try:
+        bookmark_cfg: Dict[str, Any] = {
+            "served_model_name": served_model_name,
+            "context_length": int(payload.context_length) if payload.context_length else None,
+            "max_resolution": int(payload.max_resolution) if payload.max_resolution is not None else None,
+            "max_frames": int(payload.max_frames) if payload.max_frames else None,
+            "is_lora": eff_is_lora,
+            "base_model": eff_base_model,
+            "architecture": eff_arch,
+            "gguf_filename": eff_gguf_filename,
+            "file_url": eff_file_url,
+            "drive_cache_enabled": bool(payload.drive_cache_enabled),
+            "auto_idle_minutes": int(payload.auto_idle_minutes),
+        }
+        bookmark_cfg = {k: v for k, v in bookmark_cfg.items() if v is not None}
+        bookmark_rec = get_db().record_hub_deploy_history(
+            source=eff_source,
+            repo_id=eff_repo_id,
+            name=eff_name,
+            modality=eff_modality,
+            runtime_id=eff_runtime_id,
+            variant_id=req_variant,
+            preferred_gpu=eff_gpu_tier,
+            precision=str(estimate.get("precision_effective") or payload.precision or "auto"),
+            offload_mode=str(estimate.get("offload_effective") or payload.offload_mode or "auto"),
+            base_model_repo=eff_base_model_repo,
+            lora_scale=eff_lora_scale,
+            config=bookmark_cfg,
+        )
+    except Exception:
+        bookmark_rec = None
+
+    return {
+        "ok": True,
+        "node": _serialize_node(node),
+        "vram_estimate": estimate,
+        "resource_plan": r_plan,
+        "compatibility": estimate.get("compatibility"),
+        "bookmark": bookmark_rec.model_dump() if bookmark_rec else None,
+        "guardrail": {
+            "ok": True,
+            **guard_details,
+        },
+        "deploy_started": bool(payload.auto_deploy),
+    }
+
+
+@admin_router.post("/hub/deploy")
+async def deploy_hub_model(payload: HubDeployRequest):
+    """Validate LoRA pairing & VRAM/disk guardrail, inject safe limits, and deploy an ephemeral Model Hub node."""
+    return await execute_hub_deploy(payload)
+
+
+@admin_router.get("/hub/bookmarks")
+async def list_hub_bookmarks(
+    starred_only: bool = Query(False),
+    recent_only: bool = Query(False),
+    limit: int = Query(100, ge=1, le=500),
+):
+    """List saved Model Hub starred bookmarks and recent deploy history (independent from custom_recipes)."""
+    db = get_db()
+    all_items = db.list_hub_bookmarks(limit=500)
+    starred_count = sum(1 for b in all_items if b.is_starred)
+    recent_count = sum(1 for b in all_items if (b.deploy_count or 0) > 0 or bool(b.last_deployed_at))
+    if starred_only or recent_only:
+        items = db.list_hub_bookmarks(
+            starred_only=starred_only,
+            recent_only=recent_only,
+            limit=limit,
+        )
+    else:
+        items = all_items[:limit]
+    return {
+        "ok": True,
+        "items": [b.model_dump() for b in items],
+        "starred_count": starred_count,
+        "recent_count": recent_count,
+        "total": len(items),
+    }
+
+
+@admin_router.post("/hub/bookmarks")
+async def upsert_hub_bookmark(payload: HubBookmarkCreate):
+    """Create, star/unstar, or update a Model Hub bookmark without touching Recipe Studio."""
+    from colab2api.model_hub import parse_model_reference
+
+    raw_repo = (payload.repo_id or "").strip()
+    if not raw_repo:
+        raise HTTPException(status_code=400, detail="repo_id 不能为空")
+
+    eff_source = (payload.source or "huggingface").strip().lower() or "huggingface"
+    eff_repo_id = raw_repo
+    if raw_repo.startswith(("http://", "https://")):
+        try:
+            eff_source, eff_repo_id, _ = parse_model_reference(raw_repo, source=payload.source)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    data = payload.model_dump(exclude_unset=True)
+    data["source"] = eff_source
+    data["repo_id"] = eff_repo_id
+    if payload.is_starred is None:
+        data["is_starred"] = True
+
+    try:
+        rec = get_db().upsert_hub_bookmark(data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {
+        "ok": True,
+        "bookmark": rec.model_dump(),
+    }
+
+
+@admin_router.delete("/hub/bookmarks/{bookmark_id}")
+async def delete_hub_bookmark(bookmark_id: str):
+    """Delete a saved Model Hub bookmark / history entry."""
+    if not get_db().delete_hub_bookmark(bookmark_id):
+        raise HTTPException(status_code=404, detail=f"Hub bookmark '{bookmark_id}' not found")
+    return {"ok": True, "deleted": bookmark_id}
+
+
+# ---------------------------------------------------------------------------
 # GPU Nodes & Channels
 # ---------------------------------------------------------------------------
 
@@ -764,11 +1439,13 @@ async def list_nodes(
 
 @admin_router.post("/nodes")
 async def create_node(payload: NodeCreate):
-    from colab2api.colab_manager import get_colab_manager
+    from colab2api.colab_manager import VramGuardrailError, get_colab_manager
 
     mgr = get_colab_manager()
     try:
         node = await _maybe_await(mgr.create_colab_node(payload))
+    except VramGuardrailError as exc:
+        raise HTTPException(status_code=400, detail=exc.to_http_detail())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
@@ -1406,9 +2083,23 @@ async def playground_generate(request: Request):
     model = str(params.get("model") or "").strip()
     if not task_type:
         ml = model.lower()
+        gw_r = get_router()
+        matched_btype = ""
+        if model:
+            for n in get_db().list_nodes():
+                if gw_r.node_supports_model(n, model):
+                    matched_btype = (n.backend_type or "").lower()
+                    if n.status == "online" and n.public_url:
+                        break
         if edit_images or "edit" in ml:
             task_type = "image_edit"
-        elif any(tok in ml for tok in ("qwen-image", "qwen_image", "image", "flux", "dall-e", "imagen")):
+        elif matched_btype == "video_http":
+            task_type = "video"
+        elif matched_btype == "qwen_http":
+            task_type = "image"
+        elif any(tok in ml for tok in ("minimax", "h3", "video", "wan2", "cogvideo", "ltx")):
+            task_type = "video"
+        elif any(tok in ml for tok in ("qwen-image", "qwen_image", "image", "flux", "dall-e", "imagen", "sdxl")):
             task_type = "image"
         else:
             spec = recipe_studio.resolve_any_model_recipe(model) if model else None
@@ -1482,6 +2173,11 @@ async def playground_generate(request: Request):
             width=int(params.get("width", 1344)),
             height=int(params.get("height", 768)),
             duration=float(params.get("duration", 5.0)),
+            frames=int(params["frames"]) if params.get("frames") else None,
+            fps=int(params["fps"]) if params.get("fps") else 16,
+            steps=int(params["steps"]) if params.get("steps") else None,
+            cfg_scale=float(params["cfg_scale"]) if params.get("cfg_scale") is not None else None,
+            negative_prompt=str(params.get("negative_prompt") or ""),
             seed=int(params.get("seed", -1)),
             first_frame=first_frame if mode in ("i2v", "fl2v") else None,
             last_frame=last_frame if mode == "fl2v" else None,
@@ -2187,6 +2883,14 @@ async def update_settings(payload: SettingsUpdate):
                 detail=f"Invalid routing_strategy '{strat}'. Allowed: {', '.join(VALID_ROUTING_STRATEGIES)}",
             )
         payload = payload.model_copy(update={"routing_strategy": strat})
+    if payload.vram_high_watermark_pct is not None:
+        wm = float(payload.vram_high_watermark_pct)
+        if wm < 50.0 or wm > 99.9:
+            raise HTTPException(
+                status_code=400,
+                detail="vram_high_watermark_pct must be between 50.0 and 99.9",
+            )
+        payload = payload.model_copy(update={"vram_high_watermark_pct": round(wm, 1)})
     updated = get_db().update_settings(payload).model_dump()
     updated["detected_system_proxy"] = get_configured_proxy() or get_system_proxy()
     return updated

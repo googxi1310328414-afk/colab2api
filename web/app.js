@@ -17,6 +17,7 @@ import {
 import { createCommandPalette, confirmActionModal } from "./js/command_palette.js";
 import { createRecipeStudioController } from "./js/recipe_studio.js";
 import { createLogInspectorController } from "./js/log_inspector.js";
+import { createModelHubController } from "./js/model_hub.js";
 
 // Synchronized with colab2api/recipes.py GPU_CATALOG ground truth
 const FALLBACK_GPUS = [
@@ -100,12 +101,13 @@ const VIEW_META = {
   dashboard: { title: "总览 Dashboard", sub: "实时计算单元、SVG 遥测图表、GPU 节点池与多协议路由监控" },
   nodes: { title: "算力节点 Nodes", sub: "一键编排 Google Colab GPU 实例、熔断保护与 3 标签工程工作台" },
   recipes: { title: "配方市场 Recipe Studio", sub: "内置旗舰配方（FLUX.2 / vLLM）、自定义脚本与 ComfyUI Workflow JSON 导入" },
+  "model-hub": { title: "开源模型广场 Model Hub", sub: "直连 Hugging Face / ModelScope / Civitai / Ollama，实时显存评估与防 OOM 一键部署" },
   accounts: { title: "账号池 Accounts", sub: "多账号独立 OAuth 保险库与云端游离会话防漏保护" },
   routing: { title: "路由与映射 Routing & Mappings", sub: "5 种智能负载均衡策略、渠道分组与模型别名重定向" },
   tasks: { title: "任务队列 Task Queue & Batch", sub: "异步生成队列、多提示词批量提交、自动重试与配额退还" },
   webhooks: { title: "告警通知 Webhooks", sub: "飞书 / Slack / Discord / Generic 运维与计费异常实时推送" },
   keys: { title: "令牌与接入 Keys & Docs", sub: "令牌限速治理与 OpenAI / Gemini / MCP 一键复制接入配置" },
-  playground: { title: "在线演练场 Playground", sub: "MiniMax-H3 音视频、Qwen-Image 分屏对比/批量网格与 Raw API / MCP 实时调试" },
+  playground: { title: "在线演练场 Playground", sub: "MiniMax-H3 / Hub 音视频、图像生成改图、LLM 流式对话与 Raw API / MCP 实时调试" },
   logs: { title: "日志与设置 Logs & Settings", sub: "审计日志 Payload 检查器/重放、配置导入导出与控制台管理员安全锁" },
 };
 
@@ -120,6 +122,12 @@ const QWEN_PRESETS = {
   poster: '极简瑞士国际主义设计风格展览海报，清爽矿石灰背景，大号粗黑中文标题「云端算力工坊」，副标题「2026 开放生成式媒体网关」，几何钴蓝色网格与精细等宽参数标注，印刷级锐度。',
   arch: "Architectural daylight photograph of a cantilevered concrete and glass studio overlooking alpine mist, crisp shadows, medium format Hasselblad color science, natural atmosphere.",
   edit_sunset: "保持画面主体与构图不变，将整体光线调整为温暖的黄金时刻日落逆光，天空加入柔和的琥珀色云层与自然空气透视。",
+};
+
+const CHAT_PRESETS = {
+  intro: "请用 2 句话简洁介绍你的身份、专长以及部署在 Colab2API 云端 GPU 网关上的优势。",
+  code: "用 Python 写一个支持指数退避重试的 async httpx 请求包装函数，带完整类型标注与简洁注释。",
+  translate: "请将以下术语准确翻译为中文并各附一句技术解释：KV Cache, Flash Attention, Sequential CPU Offload, Speculative Decoding。",
 };
 
 const STATUS_LABELS = {
@@ -210,6 +218,12 @@ const state = {
     editSourceMap: new Map(),
     generating: false,
   },
+  chat: {
+    messages: [],
+    streaming: false,
+    abortController: null,
+    lastReply: "",
+  },
 
   // Theme & Anti-Flicker Render Signatures
   theme: "light",
@@ -264,6 +278,7 @@ let routingViews = null;
 let commandPalette = null;
 let recipeStudio = null;
 let logInspector = null;
+let modelHub = null;
 
 // ==========================================================================
 // DUAL THEME CONTROLLER (Mineral Light Studio <-> Obsidian Precision Dark)
@@ -505,6 +520,7 @@ function switchView(view) {
   if (view === "dashboard") { loadDashboard(); loadAnalytics(); }
   else if (view === "nodes") loadNodes();
   else if (view === "recipes") recipeStudio?.loadAllRecipes();
+  else if (view === "model-hub") modelHub?.onViewActivated();
   else if (view === "accounts") loadAccounts();
   else if (view === "routing") { loadSettings(); routingViews?.loadRoutingView(); }
   else if (view === "tasks") routingViews?.loadTasksView();
@@ -867,7 +883,11 @@ function renderDashboard() {
   const interestingNodes = state.nodes.filter((n) => n.status === "online" || DEPLOYING_SET.has(n.status));
   const listToShow = interestingNodes.length ? interestingNodes : state.nodes.slice(0, 4);
   const dashNodesSig = JSON.stringify(
-    listToShow.map((n) => [n.id, n.name, n.status, n.vram_used_gb, n.vram_total_gb, n.queue_running, n.queue_pending, n.auto_idle_minutes])
+    listToShow.map((n) => [
+      n.id, n.name, n.status, n.vram_used_gb, n.vram_total_gb,
+      n.vram_utilization_pct, n.vram_watermark_alert,
+      n.queue_running, n.queue_pending, n.auto_idle_minutes,
+    ])
   );
   if (dashNodesSig !== state.lastDashNodesSig || !dashNodes.children.length) {
     state.lastDashNodesSig = dashNodesSig;
@@ -929,10 +949,37 @@ function renderDashboard() {
   }
 }
 
+function vramWatermarkPillHtml(node) {
+  const alert = String(node?.vram_watermark_alert || "ok").toLowerCase();
+  const throttled = Boolean(node?.vram_throttled);
+  if (alert !== "high" && alert !== "critical" && !throttled) return "";
+  const pct =
+    typeof node?.vram_utilization_pct === "number"
+      ? `${Math.round(node.vram_utilization_pct)}%`
+      : node?.vram_total_gb > 0
+      ? `${Math.round((node.vram_used_gb / node.vram_total_gb) * 100)}%`
+      : "";
+  const cls = alert === "critical" ? "pill-error" : "pill-busy";
+  const tip = `当前实时显存占用 ${pct || "高水位"}，路由层已自动将该节点有效并发限制为 ${node?.effective_max_concurrency ?? 1} 以防止 OOM`;
+  return `<span class="status-pill ${cls}" title="${escapeHtml(tip)}">显存高水位 (自动限并发=1)</span>`;
+}
+
 function renderDashNodeItem(n) {
-  const vramPct = n.vram_total_gb > 0 ? Math.min(100, Math.round((n.vram_used_gb / n.vram_total_gb) * 100)) : 0;
+  const vramPct =
+    typeof n.vram_utilization_pct === "number"
+      ? Math.min(100, Math.round(n.vram_utilization_pct))
+      : n.vram_total_gb > 0
+      ? Math.min(100, Math.round((n.vram_used_gb / n.vram_total_gb) * 100))
+      : 0;
+  const wmAlert = String(n.vram_watermark_alert || "ok").toLowerCase();
+  const barCls = wmAlert === "critical" ? "critical" : (wmAlert === "high" || vramPct > 85 ? "high" : "");
   const modelsHtml = (n.models || []).slice(0, 3).map((m) => `<span class="model-chip">${escapeHtml(m)}</span>`).join("");
-  const studioTarget = n.recipe_id === "qwen-image-2.1" ? "qwen" : "minimax";
+  const studioTarget =
+    n.recipe_id === "qwen-image-2.1" || n.backend_type === "qwen_http"
+      ? "qwen"
+      : n.backend_type === "openai_http"
+      ? "chat"
+      : "minimax";
   return `
     <div class="dash-node-item">
       <div class="node-card-top">
@@ -940,6 +987,7 @@ function renderDashNodeItem(n) {
           <div class="node-title-row">
             <span class="node-name">${escapeHtml(n.name)}</span>
             ${statusPillHtml(n.status)}
+            ${vramWatermarkPillHtml(n)}
             <span class="source-tag">${n.source === "manual" ? "外部渠道" : "Colab"}</span>
           </div>
           <div class="node-meta-line mono">
@@ -961,7 +1009,7 @@ function renderDashNodeItem(n) {
             <span>显存占用</span>
             <span>${fmtNum(n.vram_used_gb, 1)} / ${fmtNum(n.vram_total_gb, 1)} GB (${vramPct}%)</span>
           </div>
-          <div class="progress-track"><div class="progress-fill ${vramPct > 85 ? "high" : ""}" style="width:${vramPct}%"></div></div>
+          <div class="progress-track"><div class="progress-fill ${barCls}" style="width:${vramPct}%"></div></div>
         </div>` : ""}
     </div>`;
 }
@@ -1013,7 +1061,9 @@ function renderNodes(force = false) {
     sel: [...state.selectedNodeIds].sort(),
     rows: list.map((n) => [
       n.id, n.name, n.status, n.circuit_state, n.stage, n.public_url,
-      n.vram_used_gb, n.vram_total_gb, n.queue_running, n.queue_pending,
+      n.vram_used_gb, n.vram_total_gb, n.vram_utilization_pct, n.vram_watermark_alert,
+      n.vram_throttled, n.effective_max_concurrency,
+      n.queue_running, n.queue_pending,
       n.error_message, n.pending_drive_auth_url, n.priority, n.weight,
       n.max_concurrency, n.group_id, n.wake_on_demand, n.auto_idle_minutes,
     ]),
@@ -1051,12 +1101,33 @@ function renderNodes(force = false) {
       isOnline ? "is-online" : isDeploying ? "is-deploying" : isError ? "is-error" : "",
       isSelected ? "is-selected" : "",
     ].filter(Boolean).join(" ");
-    const vramPct = n.vram_total_gb > 0 ? Math.min(100, Math.round((n.vram_used_gb / n.vram_total_gb) * 100)) : 0;
+    const vramPct =
+      typeof n.vram_utilization_pct === "number"
+        ? Math.min(100, Math.round(n.vram_utilization_pct))
+        : n.vram_total_gb > 0
+        ? Math.min(100, Math.round((n.vram_used_gb / n.vram_total_gb) * 100))
+        : 0;
+    const wmAlert = String(n.vram_watermark_alert || "ok").toLowerCase();
+    const isHighWatermark = Boolean(n.vram_throttled) || wmAlert === "high" || wmAlert === "critical";
+    const effConc = n.effective_max_concurrency ?? (isHighWatermark ? 1 : (n.max_concurrency ?? 1));
+    const barCls = wmAlert === "critical" ? "critical" : (isHighWatermark || vramPct > 85 ? "high" : "");
     const acc = state.accounts.find((a) => a.id === n.account_id);
     const modelsHtml = (n.models || []).map((m) => `<span class="model-chip">${escapeHtml(m)}</span>`).join("");
     const tagsList = Array.isArray(n.tags) ? n.tags : [];
     const fbGpus = Array.isArray(n.extra_config?.fallback_gpus) ? n.extra_config.fallback_gpus : [];
+    const hubSource = n.extra_config?.hub_source;
+    const hubRepoId = n.extra_config?.hub_repo_id || n.extra_config?.hub_model_id;
+    const loraBase = n.extra_config?.is_lora ? n.extra_config?.base_model_repo : "";
     const tagsHtml = [
+      hubSource
+        ? `<span class="tag-chip tag-drive" title="${escapeHtml(hubRepoId || "")}">Model Hub · ${escapeHtml(hubSource)}</span>`
+        : "",
+      loraBase
+        ? `<span class="tag-chip" title="LoRA scale ${escapeHtml(n.extra_config?.lora_scale ?? 0.85)}">LoRA 底座: ${escapeHtml(loraBase)}</span>`
+        : "",
+      n.extra_config?.allow_vram_overflow
+        ? `<span class="tag-chip tag-wake">专家覆盖显存</span>`
+        : "",
       n.source === "colab" && n.colab_endpoint && n.status !== "stopped"
         ? `<span class="tag-chip tag-wake">云端实例存活: ${escapeHtml(n.colab_endpoint)}</span>`
         : "",
@@ -1077,6 +1148,7 @@ function renderNodes(force = false) {
               <span class="node-name">${escapeHtml(n.name)}</span>
               ${statusPillHtml(n.status)}
               ${circuitPillHtml(n)}
+              ${vramWatermarkPillHtml(n)}
               <span class="source-tag">${n.source === "manual" ? "外部渠道" : "Colab 托管"}</span>
             </div>
             <div class="node-meta-line mono">
@@ -1109,11 +1181,11 @@ function renderNodes(force = false) {
 
         <div class="vram-telemetry">
           <div class="vram-row mono">
-            <span>VRAM ${n.vram_total_gb > 0 ? `${fmtNum(n.vram_used_gb, 1)} / ${fmtNum(n.vram_total_gb, 1)} GB` : "-- / -- GB"}</span>
-            <span>队列 ${n.queue_running || 0} 运行 / ${n.queue_pending || 0} 排队 · 并发 ${n.max_concurrency ?? 1}</span>
+            <span>VRAM ${n.vram_total_gb > 0 ? `${fmtNum(n.vram_used_gb, 1)} / ${fmtNum(n.vram_total_gb, 1)} GB (${vramPct}%)` : "-- / -- GB"}</span>
+            <span>队列 ${n.queue_running || 0} 运行 / ${n.queue_pending || 0} 排队 · 并发 ${isHighWatermark ? `${effConc} (原 ${n.max_concurrency ?? 1})` : effConc}</span>
           </div>
           <div class="progress-track">
-            <div class="progress-fill ${vramPct > 85 ? "high" : ""}" style="width:${vramPct}%"></div>
+            <div class="progress-fill ${barCls}" style="width:${vramPct}%"></div>
           </div>
           <div class="vram-row">
             <span class="field-hint">${escapeHtml(computeIdleCountdown(n))}</span>
@@ -2242,12 +2314,12 @@ function renderDocModelsTable() {
     const targetRef = m.alias_of || id;
     const endpoint = targetRef.includes("edit")
       ? "POST /v1/images/edits · /v1beta:generateContent"
-      : targetRef.startsWith("qwen") || targetRef.startsWith("flux")
-      ? "POST /v1/images/generations · /v1beta:predict"
-      : targetRef.startsWith("minimax")
-      ? "POST /v1/videos/generations · /v1beta:generateContent"
-      : targetRef.startsWith("vllm") || m.recipe_id === "vllm-openai"
+      : m.recipe_id === "hub-llm-vllm" || m.recipe_id === "hub-llm-ollama" || targetRef.startsWith("vllm") || m.recipe_id === "vllm-openai"
       ? "POST /v1/chat/completions (SSE Stream)"
+      : m.recipe_id === "hub-video-diffusers" || targetRef.startsWith("minimax")
+      ? "POST /v1/videos/generations · /v1beta:generateContent"
+      : m.recipe_id === "hub-image-diffusers" || targetRef.startsWith("qwen") || targetRef.startsWith("flux")
+      ? "POST /v1/images/generations · /v1beta:predict"
       : "POST /v1/images/generations · /v1/chat/completions";
     return `
       <tr>
@@ -2350,21 +2422,109 @@ function switchPlaygroundStudio(studio) {
   });
   $("pgStudioMinimax").classList.toggle("hidden", studio !== "minimax");
   $("pgStudioQwen").classList.toggle("hidden", studio !== "qwen");
+  $("pgStudioChat")?.classList.toggle("hidden", studio !== "chat");
   $("pgStudioRaw")?.classList.toggle("hidden", studio !== "raw");
   if (studio === "raw") renderRawKeyOptions();
+  if (studio === "chat") renderChatModelOptions();
+  if (studio === "minimax") renderVideoPlaygroundModels();
   updatePlaygroundNodeBanner();
 }
 
 function findMatchingOnlineNodes(studio) {
-  const recipeNeed = studio === "qwen" ? "qwen-image-2.1" : "minimax-h3";
+  if (studio === "chat") {
+    return (state.nodes || []).filter((n) => {
+      if (n.status !== "online") return false;
+      if (n.backend_type === "openai_http") return true;
+      return ["vllm-openai", "hub-llm-vllm", "hub-llm-ollama"].includes(n.recipe_id);
+    });
+  }
+  if (studio === "qwen") {
+    return (state.nodes || []).filter((n) => {
+      if (n.status !== "online") return false;
+      if (n.recipe_id === "qwen-image-2.1" || n.backend_type === "qwen_http") return true;
+      return (n.models || []).some((m) => m.startsWith("qwen") || m.startsWith("flux"));
+    });
+  }
   return (state.nodes || []).filter((n) => {
     if (n.status !== "online") return false;
-    if (n.recipe_id === recipeNeed) return true;
-    const ms = n.models || [];
-    return studio === "qwen"
-      ? ms.some((m) => m.startsWith("qwen"))
-      : ms.some((m) => m.startsWith("minimax"));
+    if (
+      n.recipe_id === "minimax-h3" ||
+      n.recipe_id === "hub-video-diffusers" ||
+      n.backend_type === "video_http"
+    ) {
+      return true;
+    }
+    return (n.models || []).some((m) => m.startsWith("minimax"));
   });
+}
+
+function renderVideoPlaygroundModels() {
+  const sel = $("h3VideoModelSelect");
+  const hint = $("h3VideoModelHint");
+  if (!sel) return;
+  const prev = sel.value;
+  const opts = [
+    `<option value="__minimax_auto__">minimax-h3 (MiniMax-H3 随精度自动选择)</option>`,
+  ];
+  const seen = new Set(["minimax-h3", "minimax-h3-bf16", "minimax-h3-int8", "minimax-h3-turbo"]);
+  let hubVideoCount = 0;
+
+  for (const n of state.nodes || []) {
+    if (n.status !== "online") continue;
+    const isVideoHttp = n.backend_type === "video_http" || n.recipe_id === "hub-video-diffusers";
+    if (!isVideoHttp) continue;
+    const models = Array.isArray(n.models) && n.models.length ? n.models : [n.extra_config?.hub_repo_id || n.name];
+    for (const m of models) {
+      if (!m || seen.has(m)) continue;
+      seen.add(m);
+      hubVideoCount++;
+      opts.push(
+        `<option value="${escapeHtml(m)}">${escapeHtml(m)} (Hub Video · ${escapeHtml(n.gpu_tier || "GPU")})</option>`
+      );
+    }
+  }
+  sel.innerHTML = opts.join("");
+  if (prev && [...sel.options].some((o) => o.value === prev)) {
+    sel.value = prev;
+  }
+  if (hint) {
+    hint.textContent = hubVideoCount > 0 ? `含 ${hubVideoCount} 个在线 Hub 视频模型` : "自动匹配在线视频节点";
+  }
+}
+
+function renderChatModelOptions() {
+  const sel = $("chatModelSelect");
+  const cntHint = $("chatOnlineCountHint");
+  if (!sel) return;
+  const prev = sel.value;
+  const onlineLlmNodes = findMatchingOnlineNodes("chat");
+  const seen = new Set();
+  const opts = [];
+
+  for (const n of onlineLlmNodes) {
+    const models = Array.isArray(n.models) && n.models.length
+      ? n.models
+      : [n.extra_config?.served_model_name || n.extra_config?.hub_repo_id || n.recipe_id || "vllm-openai"];
+    const eng = n.recipe_id === "hub-llm-ollama" ? "Ollama" : "vLLM";
+    for (const m of models) {
+      if (!m || seen.has(m)) continue;
+      seen.add(m);
+      opts.push(
+        `<option value="${escapeHtml(m)}">${escapeHtml(m)} (${eng} · ${escapeHtml(n.gpu_tier || "GPU")} 在线)</option>`
+      );
+    }
+  }
+
+  if (!opts.length) {
+    opts.push(`<option value="vllm-openai">vllm-openai (暂无在线 LLM 节点)</option>`);
+  }
+  sel.innerHTML = opts.join("");
+  if (prev && [...sel.options].some((o) => o.value === prev)) {
+    sel.value = prev;
+  }
+  if (cntHint) {
+    cntHint.textContent = `${onlineLlmNodes.length} 个在线 LLM 节点`;
+  }
 }
 
 function updatePlaygroundNodeBanner() {
@@ -2372,6 +2532,9 @@ function updatePlaygroundNodeBanner() {
   const dot = $("pgNodeDot");
   const label = $("pgNodeLabel");
   const banner = $("pgNoNodeBanner");
+
+  renderVideoPlaygroundModels();
+  renderChatModelOptions();
 
   if (studio === "raw") {
     dot.className = "status-dot dot-cobalt";
@@ -2390,14 +2553,244 @@ function updatePlaygroundNodeBanner() {
     banner.classList.add("hidden");
   } else {
     dot.className = "status-dot dot-amber";
-    const needLabel = studio === "qwen" ? "Qwen-Image-2.1" : "MiniMax-H3";
+    const needLabel =
+      studio === "qwen"
+        ? "图像生成"
+        : studio === "chat"
+        ? "文本对话 LLM (vLLM / Ollama)"
+        : "音视频生成";
     label.textContent = `暂无在线 ${needLabel} 节点`;
     $("pgNoNodeTitle").textContent = `当前没有在线的 ${needLabel} 算力节点`;
     $("pgNoNodeDesc").textContent =
       studio === "qwen"
-        ? "推荐使用 L4 (24GB) 或 G4 (96GB) 一键部署 Qwen-Image-2.1，即可启用 8 步 Turbo 生图、批量网格与分屏改图对比。"
-        : "下方本地片库中的历史视频仍可直接播放与下载。如需生成新音视频，请一键部署 MiniMax-H3 (推荐 G4 96GB) 或接入外部地址。";
+        ? "推荐使用 L4 (24GB) 或 G4 (96GB) 一键部署 Qwen-Image-2.1，或前往「开源模型广场」一键部署 Diffusers 图像模型。"
+        : studio === "chat"
+        ? "可点击右侧按钮部署 vLLM 节点，或前往「开源模型广场」一键部署 HuggingFace / ModelScope / Ollama 开源大语言模型。"
+        : "下方本地片库中的历史视频仍可直接播放与下载。如需生成新视频，请一键部署 MiniMax-H3 或前往「开源模型广场」部署 Diffusers Video 模型。";
     banner.classList.remove("hidden");
+  }
+}
+
+function setChatError(msg) {
+  const el = $("chatErrorBanner");
+  if (!el) return;
+  if (!msg) {
+    el.classList.add("hidden");
+    el.textContent = "";
+  } else {
+    el.classList.remove("hidden");
+    el.textContent = msg;
+  }
+}
+
+function renderChatMessages() {
+  const bay = $("chatMessagesBay");
+  const copyBtn = $("btnChatCopyLast");
+  if (!bay) return;
+
+  const msgs = state.chat.messages;
+  if (copyBtn) {
+    copyBtn.disabled = !state.chat.lastReply;
+  }
+
+  if (!msgs.length) {
+    bay.innerHTML = `
+      <div class="empty-block">
+        <h3>文本对话演练场待命</h3>
+        <p>通过 <code>POST /v1/chat/completions</code>（<code>stream: true</code>）直连已部署的 <code>vLLM</code> / <code>Ollama</code> 节点并实时流式渲染输出。</p>
+      </div>`;
+    return;
+  }
+
+  bay.innerHTML = msgs
+    .map((m) => {
+      const isUser = m.role === "user";
+      const roleLabel = isUser ? "USER" : `ASSISTANT · ${m.model || "LLM"}`;
+      const meta = m.meta ? `<span class="chat-msg-meta mono">${escapeHtml(m.meta)}</span>` : "";
+      const reasoningHtml = m.reasoning
+        ? `<details class="chat-reasoning"><summary class="mono">思考过程 (Reasoning)</summary><div class="chat-reasoning-body">${escapeHtml(m.reasoning)}</div></details>`
+        : "";
+      const bodyHtml = m.content
+        ? escapeHtml(m.content)
+        : m.streaming
+        ? `<span class="field-hint mono">正在等待首 Token…</span>`
+        : `<span class="field-hint">(空回复)</span>`;
+      return `
+        <div class="chat-msg ${isUser ? "is-user" : "is-assistant"}">
+          <div class="chat-msg-head">
+            <span class="chat-msg-role mono">${escapeHtml(roleLabel)}</span>
+            ${meta}
+          </div>
+          ${reasoningHtml}
+          <div class="chat-msg-body">${bodyHtml}${m.streaming ? `<span class="chat-cursor" aria-hidden="true"></span>` : ""}</div>
+        </div>`;
+    })
+    .join("");
+  bay.scrollTop = bay.scrollHeight;
+}
+
+async function sendChatMessage() {
+  if (state.chat.streaming) return;
+  setChatError("");
+
+  const inp = $("chatUserInput");
+  const userText = (inp?.value || "").trim();
+  if (!userText) {
+    setChatError("请输入对话内容");
+    inp?.focus();
+    return;
+  }
+
+  const model = ($("chatModelSelect")?.value || "vllm-openai").trim();
+  const sysPrompt = ($("chatSystemPrompt")?.value || "").trim();
+  const temperature = parseFloat($("chatTempSlider")?.value || "0.7");
+  const maxTokens = parseInt($("chatMaxTokens")?.value || "1024", 10) || 1024;
+
+  state.chat.messages.push({ role: "user", content: userText, model });
+  if (inp) inp.value = "";
+
+  const apiMessages = [];
+  if (sysPrompt) apiMessages.push({ role: "system", content: sysPrompt });
+  for (const m of state.chat.messages) {
+    if (m.role === "user" || (m.role === "assistant" && m.content)) {
+      apiMessages.push({ role: m.role, content: m.content });
+    }
+  }
+
+  const assistantMsg = { role: "assistant", content: "", reasoning: "", model, streaming: true, meta: "" };
+  state.chat.messages.push(assistantMsg);
+  state.chat.streaming = true;
+
+  const ctrl = new AbortController();
+  state.chat.abortController = ctrl;
+
+  const sendBtn = $("btnChatSend");
+  const stopBtn = $("btnChatStop");
+  const stPill = $("chatStreamStatus");
+  const metaEl = $("chatStreamMeta");
+  if (sendBtn) sendBtn.disabled = true;
+  if (stopBtn) stopBtn.classList.remove("hidden");
+  if (stPill) {
+    stPill.textContent = "流式输出中…";
+    stPill.className = "status-pill pill-busy mono";
+  }
+  renderChatMessages();
+
+  const t0 = performance.now();
+  let chunkCount = 0;
+
+  try {
+    if (!state.playgroundToken) {
+      await loadDashboard();
+    }
+    const resp = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: getPlaygroundHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        model,
+        messages: apiMessages,
+        stream: true,
+        temperature: Number.isFinite(temperature) ? temperature : 0.7,
+        max_tokens: maxTokens,
+      }),
+      signal: ctrl.signal,
+    });
+
+    if (!resp.ok) {
+      const errTxt = await resp.text().catch(() => `HTTP ${resp.status}`);
+      let detail = errTxt;
+      try {
+        const j = JSON.parse(errTxt);
+        detail = j?.error?.message || j?.detail || errTxt;
+      } catch (_) {}
+      throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    }
+
+    const ct = (resp.headers.get("content-type") || "").toLowerCase();
+    if (ct.includes("application/json") || !resp.body) {
+      const data = await resp.json();
+      const content = data?.choices?.[0]?.message?.content || "";
+      assistantMsg.content = typeof content === "string" ? content : JSON.stringify(content);
+      chunkCount = 1;
+    } else {
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buf = "";
+      let done = false;
+
+      while (!done) {
+        const { value, done: streamDone } = await reader.read();
+        if (streamDone) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split(/\r?\n/);
+        buf = lines.pop() || "";
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line || line.startsWith(":")) continue;
+          if (!line.startsWith("data:")) continue;
+          const payloadStr = line.slice(5).trim();
+          if (payloadStr === "[DONE]") {
+            done = true;
+            break;
+          }
+          try {
+            const evt = JSON.parse(payloadStr);
+            const delta = evt?.choices?.[0]?.delta || evt?.choices?.[0]?.message || {};
+            if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
+              assistantMsg.reasoning += delta.reasoning_content;
+              chunkCount++;
+            }
+            if (typeof delta.content === "string" && delta.content) {
+              assistantMsg.content += delta.content;
+              chunkCount++;
+            }
+            renderChatMessages();
+            if (metaEl) {
+              const sec = ((performance.now() - t0) / 1000).toFixed(1);
+              metaEl.textContent = `${model} · ${chunkCount} chunks · ${sec}s`;
+            }
+          } catch (_) {
+            // Skip malformed SSE heartbeat frames cleanly
+          }
+        }
+      }
+    }
+
+    const elapsedMs = Math.round(performance.now() - t0);
+    assistantMsg.meta = `${chunkCount} chunks · ${(elapsedMs / 1000).toFixed(2)}s`;
+    if (assistantMsg.content) state.chat.lastReply = assistantMsg.content;
+    if (stPill) {
+      stPill.textContent = "流式完成";
+      stPill.className = "status-pill pill-online mono";
+    }
+    if (metaEl) metaEl.textContent = `${model} · ${chunkCount} chunks · ${elapsedMs} ms`;
+  } catch (err) {
+    if (err.name === "AbortError") {
+      assistantMsg.meta = "已手动停止";
+      if (assistantMsg.content) state.chat.lastReply = assistantMsg.content;
+      if (stPill) {
+        stPill.textContent = "已中断";
+        stPill.className = "status-pill pill-idle mono";
+      }
+    } else {
+      const msg = err.message || String(err);
+      setChatError(`对话请求失败：${msg}`);
+      if (!assistantMsg.content) {
+        assistantMsg.content = `[错误] ${msg}`;
+      }
+      if (stPill) {
+        stPill.textContent = "请求失败";
+        stPill.className = "status-pill pill-error mono";
+      }
+    }
+  } finally {
+    assistantMsg.streaming = false;
+    state.chat.streaming = false;
+    state.chat.abortController = null;
+    if (sendBtn) sendBtn.disabled = false;
+    if (stopBtn) stopBtn.classList.add("hidden");
+    renderChatMessages();
   }
 }
 
@@ -2953,6 +3346,9 @@ function renderSettings() {
   reqChk.checked = Boolean(s.require_api_key);
   $("settingRequireKeyLabel").textContent = reqChk.checked ? "已开启" : "已关闭（允许匿名 /v1）";
   $("settingHealthInterval").value = String(s.health_check_interval_sec ?? 15);
+  if ($("settingVramWatermark")) {
+    $("settingVramWatermark").value = String(Math.round(Number(s.vram_high_watermark_pct ?? 92)));
+  }
   if ($("settingProxyUrl")) $("settingProxyUrl").value = s.proxy_url || "";
   if ($("settingPublicBaseUrl")) $("settingPublicBaseUrl").value = s.default_public_base_url || "";
   const proxyVal = s.proxy_url || s.detected_system_proxy || state.dashboard?.proxy_detected;
@@ -3626,10 +4022,61 @@ function wireEvents() {
     tab.addEventListener("click", () => switchPlaygroundStudio(tab.dataset.studio));
   });
   $("btnPgDeployNeeded").addEventListener("click", () => {
+    if (state.pgStudio === "chat") {
+      switchView("model-hub");
+      return;
+    }
     openDeployWizard(state.pgStudio === "qwen" ? "qwen-image-2.1" : "minimax-h3");
   });
   $("btnPgManualNeeded").addEventListener("click", () => {
-    openManualModal(state.pgStudio === "qwen" ? "qwen-image-2.1" : "minimax-h3");
+    openManualModal(
+      state.pgStudio === "qwen"
+        ? "qwen-image-2.1"
+        : state.pgStudio === "chat"
+        ? "vllm-openai"
+        : "minimax-h3"
+    );
+  });
+
+  // LLM Streaming Chat Controls
+  $("chatTempSlider")?.addEventListener("input", (e) => {
+    if ($("chatTempVal")) $("chatTempVal").textContent = Number(e.target.value || 0.7).toFixed(1);
+  });
+  document.querySelectorAll("[data-chat-preset]").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const inp = $("chatUserInput");
+      if (inp) {
+        inp.value = CHAT_PRESETS[chip.dataset.chatPreset] || "";
+        inp.focus();
+      }
+    });
+  });
+  $("btnChatSend")?.addEventListener("click", sendChatMessage);
+  $("btnChatStop")?.addEventListener("click", () => {
+    state.chat.abortController?.abort();
+  });
+  $("btnChatClear")?.addEventListener("click", () => {
+    if (state.chat.streaming) state.chat.abortController?.abort();
+    state.chat.messages = [];
+    state.chat.lastReply = "";
+    setChatError("");
+    if ($("chatStreamStatus")) {
+      $("chatStreamStatus").textContent = "就绪";
+      $("chatStreamStatus").className = "status-pill pill-idle mono";
+    }
+    if ($("chatStreamMeta")) {
+      $("chatStreamMeta").textContent = "POST /v1/chat/completions · stream=true";
+    }
+    renderChatMessages();
+  });
+  $("btnChatCopyLast")?.addEventListener("click", () => {
+    if (state.chat.lastReply) copyText(state.chat.lastReply, "已复制最后一条助手回复");
+  });
+  $("chatUserInput")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      sendChatMessage();
+    }
   });
 
   // MiniMax-H3 Controls
@@ -3712,9 +4159,17 @@ function wireEvents() {
       return;
     }
 
+    const selectedVidModel = $("h3VideoModelSelect")?.value || "__minimax_auto__";
+    const resolvedVidModel =
+      selectedVidModel === "__minimax_auto__"
+        ? state.h3.precision === "int8"
+          ? "minimax-h3-int8"
+          : "minimax-h3"
+        : selectedVidModel;
+
     const fd = new FormData();
     fd.append("task_type", "video");
-    fd.append("model", state.h3.precision === "int8" ? "minimax-h3-int8" : "minimax-h3");
+    fd.append("model", resolvedVidModel);
     fd.append("prompt", prompt);
     fd.append("mode", state.h3.mode);
     fd.append("precision", state.h3.precision);
@@ -4056,10 +4511,12 @@ function wireEvents() {
     try {
       const proxyInput = ($("settingProxyUrl")?.value || "").trim();
       const publicBaseInput = ($("settingPublicBaseUrl")?.value || "").trim().replace(/\/+$/, "");
+      const watermarkVal = parseFloat($("settingVramWatermark")?.value || "92");
       const payload = {
         default_auto_idle_minutes: parseInt($("settingAutoIdle").value, 10) || 0,
         require_api_key: $("settingRequireKey").checked,
         health_check_interval_sec: Math.max(5, parseInt($("settingHealthInterval").value || "15", 10)),
+        vram_high_watermark_pct: Number.isFinite(watermarkVal) ? Math.min(99, Math.max(50, watermarkVal)) : 92,
         proxy_url: proxyInput || null,
         default_public_base_url: publicBaseInput || getOriginUrl(),
       };
@@ -4197,6 +4654,28 @@ async function boot() {
     getOriginUrl,
     onLogsUpdated: (items) => {
       state.logs = items;
+    },
+  });
+
+  modelHub = createModelHubController({
+    apiFetch,
+    toast,
+    escapeHtml,
+    fmtNum,
+    openModal,
+    closeAllModals,
+    getState: () => state,
+    highMemUnsupportedGpus: HIGH_MEM_UNSUPPORTED_GPUS,
+    ensureAccountsLoaded: async () => {
+      if (!state.accounts.length) {
+        await loadAccounts();
+      }
+    },
+    onNodeDeployed: async (node) => {
+      await Promise.all([loadNodes(), loadDashboard(), loadModelsCatalog()]);
+      if (node && node.id) {
+        openLogDrawer(node.id, "logs");
+      }
     },
   });
 

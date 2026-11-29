@@ -1213,7 +1213,7 @@ class TestGeminiAndMCPProtocols(_Round2BaseTestCase):
         r_info = self.client.get("/mcp")
         self.assertEqual(r_info.status_code, 200)
         self.assertEqual(r_info.json()["protocol"], "mcp-streamable-http")
-        self.assertEqual(len(r_info.json()["tools"]), 7)
+        self.assertEqual(len(r_info.json()["tools"]), 10)
 
         # Unauthenticated POST /mcp -> 401
         r_unauth = self.client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"})
@@ -1242,7 +1242,7 @@ class TestGeminiAndMCPProtocols(_Round2BaseTestCase):
         self.assertEqual(r_ping.status_code, 200)
         self.assertEqual(r_ping.json()["result"], {})
 
-        # tools/list -> all 7 tools
+        # tools/list -> all 10 tools (7 core + 3 Model Hub Gen 2 tools)
         r_tl = _rpc("tools/list", req_id=3)
         self.assertEqual(r_tl.status_code, 200)
         tool_names = [t["name"] for t in r_tl.json()["result"]["tools"]]
@@ -1254,6 +1254,9 @@ class TestGeminiAndMCPProtocols(_Round2BaseTestCase):
             "generate_video",
             "get_job_status",
             "stop_gpu_node",
+            "search_model_hub",
+            "estimate_model_vram",
+            "deploy_hub_model",
         }
         self.assertEqual(set(tool_names), expected_tools)
 

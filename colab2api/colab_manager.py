@@ -51,6 +51,46 @@ from colab2api.schemas import (
 
 logger = logging.getLogger(__name__)
 
+
+class VramGuardrailError(ValueError):
+    """Raised when a Model Hub / Colab node deployment violates the pre-flight VRAM guardrail."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        details: Optional[Dict[str, Any]] = None,
+        estimate: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.details = dict(details or {})
+        self.estimate = dict(estimate or {})
+
+    def to_http_detail(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "message": self.message,
+            "code": str(self.details.get("code") or "vram_exceeded"),
+            "vram_estimate": self.estimate,
+            "resource_plan": self.estimate.get("resource_plan"),
+            "compatibility": self.estimate.get("compatibility"),
+            "recommended_gpu": self.details.get("recommended_gpu") or self.estimate.get("recommended_gpu"),
+            "recommended_quant": self.details.get("recommended_quant") or self.estimate.get("recommended_quant"),
+            "recommended_offload": self.details.get("recommended_offload") or self.estimate.get("offload_effective"),
+            "gpu_tier": self.details.get("gpu_tier"),
+            "status": self.details.get("status", "blocked"),
+            "estimated_vram_gb": self.details.get("estimated_vram_gb"),
+            "usable_vram_gb": self.details.get("usable_vram_gb"),
+            "utilization_pct": self.details.get("utilization_pct"),
+            "headroom_gb": self.details.get("headroom_gb"),
+            "disk_required_gb": self.details.get("disk_required_gb"),
+            "disk_status": self.details.get("disk_status"),
+            "allow_vram_overflow": bool(self.details.get("allow_vram_overflow", False)),
+        }
+        if "suggested_base_models" in self.details:
+            out["suggested_base_models"] = self.details["suggested_base_models"]
+        return out
+
 TUNNEL_URL_RE = re.compile(r"https://[a-zA-Z0-9\-]+\.trycloudflare\.com")
 PUBLIC_URL_LINE_RE = re.compile(r"PUBLIC_URL:\s*(https?://[^\s'\"<>]+)")
 SESSION_LINE_RE = re.compile(
@@ -818,7 +858,7 @@ class ColabManager:
                                 recipe_id=node.recipe_id,
                             )
                     if (
-                        node.backend_type in ("qwen_http", "openai_http")
+                        node.backend_type in ("qwen_http", "openai_http", "video_http")
                         and not (node.extra_config or {}).get("auth_token")
                         and p_url
                         and p_tok
@@ -1054,7 +1094,7 @@ class ColabManager:
                 )
 
             probed_auth_token: Optional[str] = None
-            if recipe.backend_type in ("qwen_http", "openai_http"):
+            if recipe.backend_type in ("qwen_http", "openai_http", "video_http"):
                 with contextlib.suppress(Exception):
                     probed_auth_token = self.engine.probe_orphan_auth_token(
                         account,
@@ -1187,6 +1227,112 @@ class ColabManager:
         name = req.name or f"{recipe.id}-{gpu_tier.lower()}-{node_id[-4:]}"
 
         extra = dict(req.extra_config or {})
+        allow_overflow = bool(req.allow_vram_overflow or extra.get("allow_vram_overflow"))
+        if allow_overflow:
+            extra["allow_vram_overflow"] = True
+
+        # Enforce pre-flight VRAM & LoRA base-model guardrail for Model Hub runtimes when called directly via /nodes
+        try:
+            from colab2api.hub_runtimes import is_hub_runtime
+            from colab2api.vram_estimator import (
+                estimate_model_vram,
+                get_suggested_base_models,
+                validate_vram_guardrail,
+            )
+
+            if is_hub_runtime(recipe.id) and not extra.get("vram_guardrail_verified"):
+                is_lora = bool(extra.get("is_lora", False))
+                base_model_repo = str(extra.get("base_model_repo") or "").strip() or None
+                if is_lora and not base_model_repo:
+                    base_hint = str(extra.get("base_model") or extra.get("architecture") or "").strip() or None
+                    raise VramGuardrailError(
+                        "LoRA 适配器不能独立运行，请先选择或填写兼容的基座模型仓库 (base_model_repo)。",
+                        details={
+                            "code": "lora_base_required",
+                            "gpu_tier": gpu_tier,
+                            "status": "blocked",
+                            "suggested_base_models": get_suggested_base_models(base_hint),
+                        },
+                        estimate={},
+                    )
+                hub_repo = str(
+                    extra.get("hub_repo_id")
+                    or extra.get("repo_id")
+                    or extra.get("hf_model_id")
+                    or ""
+                ).strip()
+                if hub_repo:
+                    mod_map = {
+                        "hub-llm-vllm": "text",
+                        "hub-llm-ollama": "text",
+                        "hub-image-diffusers": "image",
+                        "hub-video-diffusers": "video",
+                    }
+                    est = estimate_model_vram(
+                        modality=str(extra.get("hub_modality") or mod_map.get(recipe.id, "text")),
+                        repo_id=hub_repo,
+                        name=str(req.name or hub_repo),
+                        weight_bytes=extra.get("weight_bytes"),
+                        param_billions=extra.get("param_billions"),
+                        precision=str(extra.get("precision") or "auto"),
+                        quantization=extra.get("quantization"),
+                        offload_mode=str(extra.get("offload_mode") or "auto"),
+                        context_length=int(extra.get("context_length") or extra.get("max_model_len") or 8192),
+                        max_resolution=extra.get("max_resolution"),
+                        max_frames=int(extra.get("max_frames") or 49),
+                        selected_gpu=gpu_tier,
+                        architecture=extra.get("architecture") or extra.get("base_model"),
+                        source=str(extra.get("hub_source") or "huggingface"),
+                        runtime_id=recipe.id,
+                        gated=bool(extra.get("gated", False)),
+                        requires_token=bool(extra.get("requires_token", False)),
+                        has_token=bool(extra.get("hub_token") or extra.get("hf_token")),
+                        is_lora=is_lora,
+                        base_model=extra.get("base_model"),
+                        base_model_repo=base_model_repo,
+                    )
+                    guard_ok, guard_err, guard_details = validate_vram_guardrail(
+                        est,
+                        gpu_tier,
+                        allow_vram_overflow=allow_overflow,
+                    )
+                    if not guard_ok:
+                        raise VramGuardrailError(
+                            guard_err or "显存预检拦截：超出目标 GPU 可用显存上限",
+                            details=guard_details,
+                            estimate=est,
+                        )
+                    if not isinstance(extra.get("vram_limits"), dict) or not extra["vram_limits"]:
+                        extra["vram_limits"] = dict(
+                            guard_details.get("safe_limits") or est.get("safe_runtime_limits") or {}
+                        )
+                    extra.setdefault(
+                        "vram_estimate_summary",
+                        {
+                            "weights_gb": est.get("weights_gb"),
+                            "total_full_gb": est.get("total_full_gb"),
+                            "total_offload_gb": est.get("total_offload_gb"),
+                            "effective_vram_gb": est.get("effective_vram_gb"),
+                            "disk_required_gb": est.get("disk_required_gb"),
+                            "disk_status": guard_details.get("disk_status"),
+                            "precision_effective": est.get("precision_effective"),
+                            "offload_effective": est.get("offload_effective"),
+                            "gpu_tier": gpu_tier,
+                            "status": guard_details.get("status"),
+                            "utilization_pct": guard_details.get("utilization_pct"),
+                            "headroom_gb": guard_details.get("headroom_gb"),
+                            "recommended_gpu": est.get("recommended_gpu"),
+                            "recommended_quant": est.get("recommended_quant"),
+                        },
+                    )
+                    if est.get("resource_plan"):
+                        extra.setdefault("resource_plan", est.get("resource_plan"))
+                    extra["vram_guardrail_verified"] = True
+        except VramGuardrailError:
+            raise
+        except Exception as exc:
+            logger.debug("Optional hub VRAM guardrail check skipped: %s", exc)
+
         drive_cache_enabled = bool(req.drive_cache_enabled or extra.get("use_drive_cache"))
         if drive_cache_enabled:
             extra["use_drive_cache"] = True
@@ -1227,6 +1373,8 @@ class ColabManager:
         if req.auto_deploy:
             self.start_deploy_task(node.id)
         return node
+
+    create_node = create_colab_node
 
     def create_manual_node(self, req: ManualNodeCreate) -> NodeRecord:
         recipe = get_recipe(req.recipe_id)

@@ -338,11 +338,19 @@ def list_recipes(*, include_custom: bool = True, include_disabled: bool = False)
 
 
 def get_recipe(recipe_id: str) -> Optional[RecipeSpec]:
-    """Resolve a built-in OR custom SQLite recipe by ID."""
+    """Resolve a built-in, internal Hub runtime, OR custom SQLite recipe by ID."""
     if not recipe_id:
         return None
     if recipe_id in RECIPES:
         return RECIPES[recipe_id]
+    try:
+        from colab2api import hub_runtimes
+
+        hub_spec = hub_runtimes.get_hub_runtime_spec(recipe_id)
+        if hub_spec is not None:
+            return hub_spec
+    except Exception:
+        pass
     try:
         from colab2api import recipe_studio
 
@@ -385,6 +393,14 @@ def resolve_model_recipe(model_id: str) -> Optional[RecipeSpec]:
         return RECIPES["flux-2"]
     if "vllm" in target:
         return RECIPES["vllm-openai"]
+    try:
+        from colab2api import hub_runtimes
+
+        hub_spec = hub_runtimes.get_hub_runtime_spec(target)
+        if hub_spec is not None:
+            return hub_spec
+    except Exception:
+        pass
     return None
 
 
@@ -3353,6 +3369,19 @@ def get_recipe_scripts(
             ),
         ]
 
+    # Internal Model Hub ephemeral runtimes (never exposed in RECIPES / custom_recipes)
+    try:
+        from colab2api import hub_runtimes
+
+        if hub_runtimes.is_hub_runtime(recipe_id):
+            return hub_runtimes.get_hub_runtime_scripts(
+                recipe_id,
+                gpu_tier=tier,
+                extra_config=cfg,
+            )
+    except Exception:
+        pass
+
     # Check custom recipes in SQLite Recipe Studio
     try:
         from colab2api import recipe_studio
@@ -3478,6 +3507,15 @@ def get_refresh_tunnel_script(
                 hf_token=opts["hf_token"],
             ),
         )
+
+    # Internal Model Hub ephemeral runtimes
+    try:
+        from colab2api import hub_runtimes
+
+        if hub_runtimes.is_hub_runtime(recipe_id):
+            return hub_runtimes.get_hub_refresh_tunnel_script(recipe_id, extra_config=cfg)
+    except Exception:
+        pass
 
     # Check custom recipes for custom port / backend
     try:

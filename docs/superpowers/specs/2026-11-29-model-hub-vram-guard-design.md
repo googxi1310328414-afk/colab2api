@@ -1,0 +1,124 @@
+# Model Hub & VRAM Pre-Flight Guardrail Design Specification
+
+- **Date:** 2026-11-29
+- **Project:** Colab2API
+- **Status:** Stage 0 Base Plan (Active Implementation) + 3 Planned Expansive Iterations
+- **Target Surface:** Linux production servers (with clean Windows developer host compatibility)
+
+---
+
+## 1. Product Goal & Architectural Boundary
+
+Provide a dedicated **开源模型广场 (Model Hub)** experience in Colab2API where operators can discover, inspect, VRAM-check, and one-click deploy open-source **Text (LLM)**, **Image**, and **Video** models from **Hugging Face**, **ModelScope (魔搭)**, **Civitai**, and **Ollama** directly onto Google Colab GPUs (`T4`, `L4`, `A100`, `H100`, `G4`).
+
+### Strict Separation of Concerns
+1. **Dedicated UI Surface:** `开源模型广场` (`#view-model-hub`) is a standalone sidebar entry under `控制台 · CONTROL`, completely decoupled from `配方市场` (`Recipe Studio`).
+2. **Ephemeral Node Deployment:** Deploying from Model Hub creates an ephemeral `NodeRecord` directly via `ColabManager.create_node(...)` with Hub metadata and `vram_limits` persisted in `node.extra_config`. It **NEVER** mutates `RECIPES` or inserts rows into `custom_recipes`.
+3. **Hard-Block Pre-Flight VRAM Guardrail:** Before provisioning any Colab GPU VM, both the UI and backend (`POST /admin/api/hub/deploy`) run deterministic VRAM estimation across Colab GPU tiers. Oversized combinations (`status == "blocked"`) are rejected with HTTP `400` (`code="vram_exceeded"`) unless the operator explicitly opts into `allow_vram_overflow=True`.
+
+---
+
+## 2. Stage 0: Base Plan Foundation Architecture
+
+```mermaid
+flowchart LR
+    UI["Web Console: 开源模型广场 (#view-model-hub)"]
+    API["Admin API: /admin/api/hub/{search,inspect,estimate,deploy}"]
+    HUB["colab2api/model_hub.py (HF / ModelScope / Civitai / Ollama)"]
+    VRAM["colab2api/vram_estimator.py (Matrix + Hard-Block Guardrail)"]
+    RT["colab2api/hub_runtimes.py (4 Pure-ASCII Ephemeral Runtimes)"]
+    CM["ColabManager + ColabEngine"]
+    GW["Gateway Router + Comfy/HTTP Clients + Parameter Clamping"]
+
+    UI --> API
+    API --> HUB
+    API --> VRAM
+    HUB --> VRAM
+    API --> CM
+    CM --> RT
+    CM --> GW
+```
+
+### 2.1 VRAM Estimator & Guardrail (`colab2api/vram_estimator.py`)
+- **Colab Usable VRAM Baselines** (accounting for CUDA context & Colab driver reservation):
+  - `T4`: 16 GB total / **15.0 GB** usable (Turing; FP16 preferred over BF16)
+  - `L4`: 24 GB total / **22.0 GB** usable (`supports_high_mem=False`)
+  - `A100`: 80 GB total / **79.0 GB** usable
+  - `H100`: 80 GB total / **79.0 GB** usable (`supports_high_mem=False`)
+  - `G4`: 96 GB total / **95.0 GB** usable (`supports_high_mem=False`)
+  - `CPU`: 0 GB VRAM / 13 GB RAM
+- **Estimation Pipeline (`estimate_model_vram`)**:
+  - Parses parameter count (`7B`, `14B`, `32B`, `70B`, `8x7B`, `30B-A3B`, `1.5B`, `500M`) and/or uses exact `weight_bytes` (with precision rescaling when user switches target precision).
+  - Computes `weights_gb`, `kv_or_activation_gb`, `overhead_gb`, `total_full_gb`, `model_offload_gb`, `sequential_offload_gb`, `total_offload_gb`, `effective_vram_gb`, and `disk_required_gb`.
+  - Evaluates every Colab GPU tier into `gpu_matrix` with `status` in `safe | tight | offload_only | blocked`, `utilization_pct`, `headroom_gb`, `can_deploy`, `recommended_offload`, and concrete `safe_limits`.
+  - Generates top-level `recommended_gpu`, `recommended_quant`, `selected_assessment`, `warnings`, and `safe_runtime_limits`.
+- **Hard-Block Guardrail (`validate_vram_guardrail`)**:
+  - Returns `(ok, error_message, details)`.
+  - Blocks (`ok=False`) when selected GPU `status == "blocked"` and `not allow_vram_overflow`, providing actionable Chinese diagnostics + `recommended_gpu` + `recommended_quant`.
+
+### 2.2 4-Site Open-Source Model Hub (`colab2api/model_hub.py`)
+- **`ModelHubService` (`get_model_hub()`)**:
+  - **Hugging Face (`huggingface`)**: Live `/api/models` search + `/api/models/{repo_id}?blobs=true` inspection. Avoids `.bin` vs `.safetensors` double-counting and selects the best single `.gguf` quant rather than summing all quant variants.
+  - **ModelScope (`modelscope`)**: Live ModelScope search/detail/file inspection with resilient curated fallback if rate-limited or schema-shifted.
+  - **Civitai (`civitai`)**: Live `/api/v1/models` and `/api/v1/models/{id}` checkpoint/LoRA search & inspection (`nsfw=false` default, `.safetensors` exact bytes, `baseModel`, download URL, preview image) with curated fallback.
+  - **Ollama (`ollama`)**: Popular model catalog + live `ollama.com/search` + OCI registry manifest `registry.ollama.ai/v2/library/{name}/manifests/{tag}` exact byte inspection.
+- **Arbitrary URL / Repo ID Parser (`parse_model_reference` / `inspect_model`)**: Accepts full URLs from all 4 platforms, prefixed IDs (`hf:`, `ms:`, `civitai:`, `ollama:`), bare `owner/repo`, and `model:tag`.
+- **Auto Classification**: Maps every model to `(modality, runtime_id, backend_type, default_port)`:
+  - Text (vLLM): `("text", "hub-llm-vllm", "openai_http", 8000)`
+  - Text (Ollama / GGUF): `("text", "hub-llm-ollama", "openai_http", 8193)`
+  - Image (Diffusers / Single-file): `("image", "hub-image-diffusers", "qwen_http", 8191)`
+  - Video (Diffusers): `("video", "hub-video-diffusers", "video_http", 8192)`
+- **Resilience**: `httpx.AsyncClient` respecting gateway proxy (`get_proxy_for_url`) with loopback bypass, short timeouts, 5-minute in-memory TTL cache, and per-site error isolation so 1 slow/unreachable site never breaks the other 3.
+
+### 2.3 Ephemeral Hub Runtimes (`colab2api/hub_runtimes.py`)
+All generated remote scripts are strictly **100% pure ASCII**, verified via `src.encode("ascii")` and `ast.parse(src)`, and preserve `recipes.py` production hardening (`HF_XET_HIGH_PERFORMANCE=1`, `HF_HUB_DISABLE_IMPLICIT_TOKEN=1`, atomic `/tmp/cloudflared.<pid>` -> `mv -f`, bracket-safe `pkill -f '[x]...'`, 10s heartbeat `run()`, `0o600` token files, Colab native `torch` preservation, non-destructive tunnel refresh).
+
+| Runtime ID | Backend Type | Port | Public URL File | Token File (`0o600`) | Capabilities |
+|---|---|---|---|---|---|
+| `hub-llm-vllm` | `openai_http` | `8000` | `/content/vllm_public_url.txt` | `/content/vllm_worker_token.txt` | HF/ModelScope LLM, vLLM `--max-model-len`, `--gpu-memory-utilization`, `--quantization`, `--enforce-eager` |
+| `hub-llm-ollama` | `openai_http` | `8193` (proxies `:11434`) | `/content/ollama_public_url.txt` | `/content/ollama_worker_token.txt` | `ollama pull` + HF/ModelScope `.gguf` Modelfile import, FastAPI Bearer proxy + SSE streaming + `/system_stats` |
+| `hub-image-diffusers` | `qwen_http` | `8191` | `/content/hub_image_public_url.txt` | `/content/hub_image_worker_token.txt` | Diffusers repo + Civitai/HF single-file `.safetensors` + LoRA, `/generate`, `/edit`, OOM offload downgrade |
+| `hub-video-diffusers` | `video_http` | `8192` | `/content/hub_video_public_url.txt` | `/content/hub_video_worker_token.txt` | Wan2.1/2.2, CogVideoX, LTX-Video, HunyuanVideo, Mochi, async `/generate` -> `/jobs/{id}` -> `/result/{id}` + `/cancel/{id}` |
+
+### 2.4 Admin API & Gateway Integration
+- `GET /admin/api/hub/search` — Multi-site search with modality & site filters and per-site health status.
+- `POST /admin/api/hub/inspect` — URL/repo inspection returning canonical metadata + VRAM matrix.
+- `POST /admin/api/hub/estimate` — Low-latency interactive VRAM recalculation on parameter changes.
+- `POST /admin/api/hub/deploy` — Enforces `validate_vram_guardrail(...)`, injects `safe_runtime_limits` into `extra_config["vram_limits"]`, creates ephemeral node, triggers deploy.
+- Gateway clamps `width`/`height` (`qwen_http`, `video_http`) and `frames` (`video_http`) against `node.extra_config["vram_limits"]`.
+- `colab_engine.py` probes all 4 Hub URL & token files during orphan session adoption.
+
+---
+
+## 3. Planned Expansive Iterations (Post-Stage 0)
+
+### Iteration 1 (Gen 1 — Implemented): Smart Variant/Quant Picker, Deep Compatibility Pre-Flight, LoRA Base-Model Auto-Pairing & Dynamic VRAM Watermark Protection
+- **Multi-Variant / Quantization Extractor (`model_hub.py`)**:
+  - `inspect_model(..., variant_id=None, base_model_repo=None)` populates `variants: List[Dict]` on `HubModelCard` (`variant_id, label, quant, filename, file_url, weight_bytes, weight_gb, base_model, is_default, recommended_gpu, t4_status, l4_status, fits_gpus`) for HF/ModelScope GGUF repos, Ollama family tags, and Civitai `modelVersions`.
+  - Selecting `variant_id` dynamically recalculates exact `weight_bytes`, `precision`, `file_url`, `gguf_filename`, and `vram_estimate`.
+- **Deep Compatibility Pre-Flight (`vram_estimator.py`)**:
+  - `check_model_compatibility(...)` runs inside `estimate_model_vram()` returning `compatibility: {level: "compatible"|"warning"|"incompatible", checks: [{code, status, title, detail, fix_hint, fix_action}], suggested_base_models}` covering:
+    * `fp8_compute_cap` (FP8 requires sm_89+ `L4`/`H100`/`G4`; `fail` on `T4`, `warn` on `A100`).
+    * `t4_bf16_auto_fp16` (`T4` sm_75 lacks native BF16; runtime auto-casts to `float16` / `--dtype half`).
+    * `host_ram_offload` (hard-checks `weights_gb <= ram_gb * 0.80` for Colab RAM limits `T4=51GB, L4=53GB, A100/H100=167GB, G4=176GB`).
+    * `gated_auth` (gated/token reminder).
+    * `lora_base_model` (`fail` when `is_lora=True` without `base_model_repo`, with curated `suggested_base_models` for SDXL / Flux.1 / SD 1.5 / Pony / Illustrious / SD 3.5; VRAM estimator accounts for `base_model + LoRA`).
+- **LoRA Stacking & T4 `float16` Auto-Safe Guard (`hub_runtimes.py`)**:
+  - `hub-image-diffusers` pairs `base_model_repo` + LoRA weights with configurable `lora_scale` (default `0.85`, fused or scaled via `cross_attention_kwargs`).
+  - `hub-image-diffusers`, `hub-video-diffusers`, and `hub-llm-vllm` detect `torch.cuda.get_device_capability(0)[0] < 8` (`sm_75`) and automatically enforce `torch.float16` / `--dtype half` (and drop `--quantization fp8` on T4).
+- **Dynamic VRAM Watermark Protection (Gateway Integration & UI)**:
+  - `vram_high_watermark_pct` (default `92.0`) on `GatewaySettings`, exposing `vram_utilization_pct` & `vram_watermark_alert` (`ok|high|critical`) and dynamically clamping effective node concurrency to `1` under high VRAM pressure.
+
+### Iteration 2 (Gen 2 — Implemented): Disk/Download/CU Resource Planner, GPU-Budget Filtering, Persistent Bookmarks & History, MCP Hub Tools & Tri-Modal Playground
+- **Disk Space, Cold-Start ETA & CU Cost Planner (`vram_estimator.py`)**:
+  - `COLAB_DISK_USABLE_GB = 195.0` (`/content` local SSD baseline) + `compute_resource_plan(...)` attached to `estimate_model_vram()` as `resource_plan`: `disk_required_gb`, `colab_disk_usable_gb`, `disk_utilization_pct`, `disk_status` (`safe` <=75%, `tight` <=92%, `blocked` >92%), `estimated_download_sec`, `estimated_cold_start_min`, `target_gpu`, `cu_per_hr`, `estimated_cu_cold_start`, `estimated_cu_per_hour`, `estimated_cu_per_10min`.
+  - Adds `disk_space` check into `compatibility["checks"]` (`pass`/`warn`/`fail`) and enforces disk-full blocking across `gpu_matrix` and `validate_vram_guardrail()` (`code="disk_exceeded"` unless `allow_vram_overflow=True`).
+- **GPU Budget Filtering (`model_hub.py`)**:
+  - `search_models(..., fits_gpu=None)` (`T4|L4|A100|H100|G4`) filters candidates strictly to `can_deploy == True` on that GPU tier and enriches every `HubModelCard.vram_summary` with `disk_status`, `disk_utilization_pct`, `estimated_cold_start_min`, `estimated_download_sec`, and `cu_per_hr`.
+- **Persistent Hub Bookmarks & Deploy History + MCP 10-Tool Expansion + Tri-Modal Studio Playground (Integration & Frontend)**:
+  - Independent `hub_bookmarks` SQLite table (0 pollution of `custom_recipes`), `/admin/api/hub/bookmarks` CRUD, 3 new MCP tools (`search_model_hub`, `estimate_model_vram`, `deploy_hub_model`), GPU budget chips, Bookmarks/Recent strip, Resource Plan panel in `#modalHubDeploy`, and LLM SSE Chat + `video_http` Video tabs in Studio Playground.
+
+### Iteration 3: Ecosystem Expansion & Multi-Modal Serving
+- **Bookmarks & Deployment History:** Save favorite Hub models and one-click re-deploy past Hub configurations without polluting `custom_recipes`.
+- **Audio & Embedding Modalities:** Add `hub-audio-diffusers` / TTS / Whisper (`modality="audio"`) and high-throughput TEI/vLLM embedding runtimes (`modality="embedding"`).
+- **Cost-Optimal Placement Advisor:** Combine live Colab account CU balances, `estimated_cu_per_hr`, active assignment counts, and VRAM matrix fit to recommend the optimal `(account_id, gpu_tier, quantization)` tuple automatically.

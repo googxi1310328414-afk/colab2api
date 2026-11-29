@@ -26,8 +26,13 @@ from colab2api.comfy_client import (
     build_minimax_h3_graph,
     call_qwen_edit,
     call_qwen_generate,
+    call_video_http_cancel,
+    call_video_http_download,
+    call_video_http_poll,
+    call_video_http_start,
     fetch_node_health,
     interrupt_comfy,
+    is_local_url,
     monitor_comfy_job,
     parse_size,
     resolve_node_http_proxy,
@@ -232,13 +237,121 @@ def _resolve_h3_options(
     return prec, spd
 
 
-def compute_node_telemetry_extras(node: NodeRecord) -> Dict[str, Any]:
-    """Attach computed VRAM %, idle remaining seconds, in-flight slots, and cooldown remaining."""
+def clamp_generation_params_for_node(
+    node: NodeRecord,
+    *,
+    width: Optional[int] = None,
+    height: Optional[int] = None,
+    frames: Optional[int] = None,
+) -> Tuple[Optional[int], Optional[int], Optional[int], bool]:
+    """Clamp requested width/height/frames against `node.extra_config['vram_limits']`."""
+    extra = node.extra_config if isinstance(node.extra_config, dict) else {}
+    limits = extra.get("vram_limits") if isinstance(extra.get("vram_limits"), dict) else {}
+    if not limits:
+        return width, height, frames, False
+
+    clamped = False
+    out_w = width
+    out_h = height
+    out_f = frames
+
+    max_w_raw = limits.get("max_width")
+    if out_w is not None and max_w_raw is not None:
+        try:
+            cap_w = max(256, int(max_w_raw))
+            if int(out_w) > cap_w:
+                out_w = max(256, (cap_w // 16) * 16)
+                clamped = True
+        except (TypeError, ValueError):
+            pass
+
+    max_h_raw = limits.get("max_height")
+    if out_h is not None and max_h_raw is not None:
+        try:
+            cap_h = max(256, int(max_h_raw))
+            if int(out_h) > cap_h:
+                out_h = max(256, (cap_h // 16) * 16)
+                clamped = True
+        except (TypeError, ValueError):
+            pass
+
+    max_f_raw = limits.get("max_frames")
+    if out_f is not None and max_f_raw is not None:
+        try:
+            cap_f = max(9, int(max_f_raw))
+            if int(out_f) > cap_f:
+                out_f = cap_f
+                clamped = True
+        except (TypeError, ValueError):
+            pass
+
+    return out_w, out_h, out_f, clamped
+
+
+def get_vram_high_watermark_pct(db: Optional[Database] = None) -> float:
+    """Return configured VRAM high watermark percentage (default 92.0)."""
+    try:
+        target_db = db if db is not None else get_db()
+        val = getattr(target_db.get_settings(), "vram_high_watermark_pct", 92.0)
+        return max(50.0, min(99.9, float(val if val is not None else 92.0)))
+    except Exception:
+        return 92.0
+
+
+def evaluate_node_vram_watermark(
+    node: NodeRecord,
+    *,
+    high_watermark_pct: Optional[float] = None,
+    db: Optional[Database] = None,
+) -> Dict[str, Any]:
+    """Compute live VRAM utilization %, watermark alert (`ok|high|critical`), and effective concurrency cap."""
+    wm = (
+        max(50.0, min(99.9, float(high_watermark_pct)))
+        if high_watermark_pct is not None
+        else get_vram_high_watermark_pct(db=db)
+    )
+    total = float(node.vram_total_gb or 0.0)
+    used = float(node.vram_used_gb or 0.0)
+    util_pct = round(min(100.0, max(0.0, (used / total) * 100.0)), 1) if total > 0.0 else 0.0
+    critical_threshold = min(99.0, max(96.0, wm + 4.0))
+
+    if total <= 0.0 or util_pct < wm:
+        alert = "ok"
+        throttled = False
+    elif util_pct >= critical_threshold:
+        alert = "critical"
+        throttled = True
+    else:
+        alert = "high"
+        throttled = True
+
+    configured_cap = int(node.max_concurrency or 0)
+    effective_cap = 1 if throttled else configured_cap
+
+    return {
+        "vram_utilization_pct": util_pct,
+        "vram_high_watermark_pct": wm,
+        "vram_watermark_alert": alert,
+        "vram_throttled": throttled,
+        "effective_max_concurrency": effective_cap,
+    }
+
+
+def compute_node_telemetry_extras(
+    node: NodeRecord,
+    *,
+    db: Optional[Database] = None,
+) -> Dict[str, Any]:
+    """Attach computed VRAM %, dynamic watermark status, idle remaining seconds, in-flight slots, and cooldown."""
     data = node.model_dump()
-    vram_pct = 0
-    if node.vram_total_gb > 0:
-        vram_pct = min(100, max(0, round((node.vram_used_gb / node.vram_total_gb) * 100)))
+    wm_info = evaluate_node_vram_watermark(node, db=db)
+    vram_pct = int(round(wm_info["vram_utilization_pct"])) if node.vram_total_gb > 0 else 0
     data["vram_pct"] = vram_pct
+    data["vram_utilization_pct"] = wm_info["vram_utilization_pct"]
+    data["vram_high_watermark_pct"] = wm_info["vram_high_watermark_pct"]
+    data["vram_watermark_alert"] = wm_info["vram_watermark_alert"]
+    data["vram_throttled"] = wm_info["vram_throttled"]
+    data["effective_max_concurrency"] = wm_info["effective_max_concurrency"]
     in_flight = get_rate_limiter().get_node_in_flight(node.id)
     data["in_flight"] = in_flight
     data["queue_total"] = int(node.queue_running or 0) + int(node.queue_pending or 0) + in_flight
@@ -462,7 +575,22 @@ class GatewayRouter:
                 for n in online_nodes
                 if self.node_supports_model(n, target) or self.node_supports_model(n, alias)
             ]
-            kind = "image" if rec_id == "qwen-image-2.1" else ("video" if rec_id == "minimax-h3" else "workflow")
+            kind = "workflow"
+            if matching:
+                mb = (matching[0].backend_type or "").lower()
+                if mb == "openai_http":
+                    kind = "chat"
+                elif mb == "qwen_http":
+                    kind = "image"
+                elif mb == "video_http":
+                    kind = "video"
+            if kind == "workflow":
+                if rec_id in ("qwen-image-2.1", "flux-2", "hub-image-diffusers"):
+                    kind = "image"
+                elif rec_id in ("minimax-h3", "hub-video-diffusers"):
+                    kind = "video"
+                elif rec_id in ("vllm-openai", "hub-llm-vllm", "hub-llm-ollama"):
+                    kind = "chat"
             if "edit" in target.lower():
                 kind = "image_edit"
             out.append(
@@ -504,6 +632,7 @@ class GatewayRouter:
                         "created": 1735689600,
                         "owned_by": "colab2api",
                         "recipe_id": spec.id,
+                        "backend_type": spec.backend_type,
                         "kind": info.kind if info else spec.category,
                         "description": info.description if info else spec.short_description,
                         "recommended_gpu": spec.recommended_gpu,
@@ -537,21 +666,46 @@ class GatewayRouter:
                 }
 
         for node in online_nodes:
-            for mid in node.models or []:
+            btype = (node.backend_type or "").lower()
+            extra = node.extra_config if isinstance(node.extra_config, dict) else {}
+            is_hub = bool(extra.get("hub_ephemeral") or (node.recipe_id or "").startswith("hub-"))
+            node_model_ids: List[str] = [str(m).strip() for m in (node.models or []) if m and str(m).strip() != "*"]
+            served_extra = str(extra.get("served_model_name") or "").strip()
+            if served_extra and served_extra not in node_model_ids:
+                node_model_ids.append(served_extra)
+
+            for mid in node_model_ids:
                 if mid and mid != "*" and mid not in catalog:
-                    catalog[mid] = {
+                    if btype == "openai_http":
+                        inferred_kind = "chat"
+                    elif btype == "qwen_http":
+                        inferred_kind = "image_edit" if "edit" in mid.lower() else "image"
+                    elif btype == "video_http":
+                        inferred_kind = "video"
+                    else:
+                        inferred_kind = "video"
+                    entry: Dict[str, Any] = {
                         "id": mid,
                         "object": "model",
                         "created": 1735689600,
-                        "owned_by": "colab2api",
+                        "owned_by": "colab2api-hub" if is_hub else "colab2api",
                         "recipe_id": node.recipe_id,
-                        "kind": "image" if node.backend_type == "qwen_http" else "video",
-                        "description": f"Custom model on {node.name}",
+                        "backend_type": node.backend_type,
+                        "kind": inferred_kind,
+                        "description": (
+                            f"Model Hub ({extra.get('hub_source', 'hub')}) on {node.name}"
+                            if is_hub
+                            else f"Custom model on {node.name}"
+                        ),
                         "recommended_gpu": node.gpu_tier,
                         "online": False,
                         "online_nodes": 0,
                         "is_alias": False,
                     }
+                    if is_hub:
+                        entry["hub_source"] = extra.get("hub_source")
+                        entry["hub_repo_id"] = extra.get("hub_repo_id")
+                    catalog[mid] = entry
 
         for mid, entry in catalog.items():
             matching = [n for n in online_nodes if self.node_supports_model(n, mid)]
@@ -763,12 +917,18 @@ class GatewayRouter:
         req = (model or "").strip().lower()
         if not req:
             return True
+        extra = node.extra_config if isinstance(node.extra_config, dict) else {}
         node_models = [m.strip().lower() for m in (node.models or []) if m and m.strip()]
+        for key in ("served_model_name", "hub_repo_id"):
+            val = str(extra.get(key) or "").strip().lower()
+            if val and val not in node_models:
+                node_models.append(val)
         if node_models:
             if "*" in node_models or req in node_models:
                 return True
-            if req == node.recipe_id.lower() and any(m.startswith(req) for m in node_models):
-                return True
+            if req == (node.recipe_id or "").lower():
+                if (node.recipe_id or "").startswith("hub-") or any(m.startswith(req) for m in node_models):
+                    return True
             return False
 
         # Node has no explicit model allowlist -> fall back to recipe resolution
@@ -817,8 +977,13 @@ class GatewayRouter:
             + self.get_node_in_flight(node.id)
         )
 
+    def effective_node_concurrency(self, node: NodeRecord) -> int:
+        """Return dynamic concurrency cap for `node`, clamping to 1 when VRAM hits high watermark."""
+        wm_info = evaluate_node_vram_watermark(node, db=self.db)
+        return int(wm_info["effective_max_concurrency"])
+
     def _is_node_capacity_saturated(self, node: NodeRecord, *, include_queue: bool = False) -> bool:
-        cap = int(node.max_concurrency or 0)
+        cap = self.effective_node_concurrency(node)
         if cap <= 0:
             return False
         in_flight = self.get_node_in_flight(node.id)
@@ -1240,7 +1405,8 @@ class GatewayRouter:
 
             try:
                 try:
-                    slot_cm = self.rate_limiter.acquire_node_slot(node.id, node.max_concurrency)
+                    eff_cap = self.effective_node_concurrency(node)
+                    slot_cm = self.rate_limiter.acquire_node_slot(node.id, eff_cap)
                     async with slot_cm:
                         self.db.touch_node_used(node.id)
                         try:
@@ -1301,16 +1467,27 @@ class GatewayRouter:
 
         t0 = time.perf_counter()
         job_id = uuid.uuid4().hex[:12]
+        eff_dim_box: Dict[str, Any] = {"width": width, "height": height, "clamped": False}
 
         async def _call(node: NodeRecord) -> List[bytes]:
             upstream_model = self.resolve_model_alias(resolved_model, node_id=node.id)
             auth_token = (node.extra_config or {}).get("auth_token")
+            cw, ch, _, was_clamped = clamp_generation_params_for_node(
+                node,
+                width=width,
+                height=height,
+            )
+            eff_w = cw if cw is not None else width
+            eff_h = ch if ch is not None else height
+            eff_dim_box["width"] = eff_w
+            eff_dim_box["height"] = eff_h
+            eff_dim_box["clamped"] = was_clamped
             return await call_qwen_generate(
                 node.public_url or "",
                 prompt=prompt,
                 model=upstream_model,
-                width=width,
-                height=height,
+                width=eff_w,
+                height=eff_h,
                 steps=eff_steps,
                 seed=seed,
                 n=count,
@@ -1350,6 +1527,10 @@ class GatewayRouter:
         first = saved_files[0]
         now_iso = utc_now_iso()
         meta: Dict[str, Any] = {"node_name": node.name, "n": len(saved_files)}
+        if eff_dim_box["clamped"]:
+            meta["vram_clamped"] = True
+            meta["requested_width"] = width
+            meta["requested_height"] = height
         if resolved_model != model:
             meta["requested_model"] = model
             meta["resolved_model"] = resolved_model
@@ -1365,8 +1546,8 @@ class GatewayRouter:
                 "stage": "图像生成完成",
                 "prompt": prompt,
                 "mode": "t2i",
-                "width": width,
-                "height": height,
+                "width": eff_dim_box["width"],
+                "height": eff_dim_box["height"],
                 "step": eff_steps,
                 "total_steps": eff_steps,
                 "progress_pct": 100,
@@ -1419,17 +1600,26 @@ class GatewayRouter:
 
         t0 = time.perf_counter()
         job_id = uuid.uuid4().hex[:12]
+        eff_dim_box: Dict[str, Any] = {"width": width, "height": height, "clamped": False}
 
         async def _call(node: NodeRecord) -> List[bytes]:
             upstream_model = self.resolve_model_alias(resolved_model, node_id=node.id)
             auth_token = (node.extra_config or {}).get("auth_token")
+            cw, ch, _, was_clamped = clamp_generation_params_for_node(
+                node,
+                width=width,
+                height=height,
+            )
+            eff_dim_box["width"] = cw
+            eff_dim_box["height"] = ch
+            eff_dim_box["clamped"] = was_clamped
             return await call_qwen_edit(
                 node.public_url or "",
                 prompt=prompt,
                 images=images,
                 model=upstream_model,
-                width=width,
-                height=height,
+                width=cw,
+                height=ch,
                 steps=eff_steps,
                 seed=seed,
                 n=count,
@@ -1468,6 +1658,8 @@ class GatewayRouter:
         first = saved_files[0]
         now_iso = utc_now_iso()
         meta: Dict[str, Any] = {"node_name": node.name, "input_images": len(images)}
+        if eff_dim_box["clamped"]:
+            meta["vram_clamped"] = True
         if resolved_model != model:
             meta["requested_model"] = model
             meta["resolved_model"] = resolved_model
@@ -1483,8 +1675,8 @@ class GatewayRouter:
                 "stage": "图像编辑完成",
                 "prompt": prompt,
                 "mode": "i2i",
-                "width": width or 1024,
-                "height": height or 1024,
+                "width": eff_dim_box["width"] or 1024,
+                "height": eff_dim_box["height"] or 1024,
                 "step": eff_steps,
                 "total_steps": eff_steps,
                 "progress_pct": 100,
@@ -1521,6 +1713,11 @@ class GatewayRouter:
         width: int = 1344,
         height: int = 768,
         duration: float = 5.0,
+        frames: Optional[int] = None,
+        fps: int = 16,
+        steps: Optional[int] = None,
+        cfg_scale: Optional[float] = None,
+        negative_prompt: str = "",
         seed: int = -1,
         first_frame: Optional[Tuple[str, bytes, str]] = None,
         last_frame: Optional[Tuple[str, bytes, str]] = None,
@@ -1529,7 +1726,7 @@ class GatewayRouter:
         group_id: Optional[str] = None,
         session_key: Optional[str] = None,
     ) -> Tuple[JobRecord, NodeRecord]:
-        """Route & start an async MiniMax-H3 video+audio ComfyUI job."""
+        """Route & start an async video job (ComfyUI MiniMax-H3 OR Hub Diffusers `video_http`)."""
         resolved_model = self.resolve_model_alias(model)
         candidates = self.select_candidates(
             resolved_model,
@@ -1542,18 +1739,51 @@ class GatewayRouter:
             raise self.raise_no_online_node(model, group_id=group_id)
 
         node = candidates[0]
+        is_video_http = (node.backend_type or "").lower() == "video_http"
         eff_precision, eff_speed = _resolve_h3_options(resolved_model, precision, speed)
-        w = max(320, min(1344, round(int(width) / 32) * 32))
-        h = max(320, min(1344, round(int(height) / 32) * 32))
         dur = max(1.0, min(15.0, float(duration)))
-        frames = snap_h3_frames(dur)
+        eff_fps = max(8, min(30, int(fps or 16)))
+
+        if is_video_http:
+            w = max(256, min(1280, round(int(width) / 16) * 16))
+            h = max(256, min(1280, round(int(height) / 16) * 16))
+            raw_frames = int(frames) if frames is not None else max(9, round(dur * eff_fps) + 1)
+            cw, ch, cf, was_clamped = clamp_generation_params_for_node(
+                node,
+                width=w,
+                height=h,
+                frames=raw_frames,
+            )
+            w = cw if cw is not None else w
+            h = ch if ch is not None else h
+            eff_frames = cf if cf is not None else raw_frames
+            total_steps = max(4, min(80, int(steps))) if steps is not None else 30
+        else:
+            w = max(320, min(1344, round(int(width) / 32) * 32))
+            h = max(320, min(1344, round(int(height) / 32) * 32))
+            eff_frames = int(frames) if frames is not None else snap_h3_frames(dur)
+            cw, ch, cf, was_clamped = clamp_generation_params_for_node(
+                node,
+                width=w,
+                height=h,
+                frames=eff_frames,
+            )
+            w = cw if cw is not None else w
+            h = ch if ch is not None else h
+            eff_frames = cf if cf is not None else eff_frames
+            total_steps = 4 if eff_speed == "turbo_4" else (8 if eff_speed == "turbo_8" else 20)
+
         if seed < 0:
-            seed = int.from_bytes(os.urandom(6), "big") % (2**50)
-        total_steps = 4 if eff_speed == "turbo_4" else (8 if eff_speed == "turbo_8" else 20)
+            seed = int.from_bytes(os.urandom(6), "big") % (2**31 - 1 if is_video_http else 2**50)
 
         job_id = uuid.uuid4().hex[:12]
         self.db.touch_node_used(node.id)
-        meta: Dict[str, Any] = {"node_name": node.name}
+        meta: Dict[str, Any] = {
+            "node_name": node.name,
+            "backend_type": node.backend_type,
+        }
+        if was_clamped:
+            meta["vram_clamped"] = True
         if resolved_model != model:
             meta["requested_model"] = model
             meta["resolved_model"] = resolved_model
@@ -1574,7 +1804,7 @@ class GatewayRouter:
                 "width": w,
                 "height": h,
                 "duration": dur,
-                "frames": frames,
+                "frames": eff_frames,
                 "step": 0,
                 "total_steps": total_steps,
                 "progress_pct": 0,
@@ -1592,6 +1822,7 @@ class GatewayRouter:
             self._run_video_job_task(
                 job_id=job_id,
                 candidates=candidates,
+                resolved_model=resolved_model,
                 prompt=prompt.strip(),
                 mode=mode,
                 precision=eff_precision,
@@ -1599,7 +1830,11 @@ class GatewayRouter:
                 width=w,
                 height=h,
                 duration=dur,
-                frames=frames,
+                frames=eff_frames,
+                fps=eff_fps,
+                steps=steps,
+                cfg_scale=cfg_scale,
+                negative_prompt=negative_prompt,
                 seed=seed,
                 first_frame=first_frame,
                 last_frame=last_frame,
@@ -1628,6 +1863,7 @@ class GatewayRouter:
         *,
         job_id: str,
         candidates: List[NodeRecord],
+        resolved_model: str = "minimax-h3",
         prompt: str,
         mode: str,
         precision: str,
@@ -1636,6 +1872,10 @@ class GatewayRouter:
         height: int,
         duration: float,
         frames: int,
+        fps: int = 16,
+        steps: Optional[int] = None,
+        cfg_scale: Optional[float] = None,
+        negative_prompt: str = "",
         seed: int,
         first_frame: Optional[Tuple[str, bytes, str]],
         last_frame: Optional[Tuple[str, bytes, str]],
@@ -1645,6 +1885,7 @@ class GatewayRouter:
         client_id = uuid.uuid4().hex
         live = self._live_jobs.setdefault(job_id, {"id": job_id, "job_id": job_id})
         active_node: Optional[NodeRecord] = None
+        active_backend = "comfyui"
         active_slot_held = False
         active_half_open_held = False
         last_db_sync = 0.0
@@ -1664,6 +1905,9 @@ class GatewayRouter:
                         "status",
                         "stage",
                         "node_id",
+                        "width",
+                        "height",
+                        "frames",
                         "step",
                         "total_steps",
                         "progress_pct",
@@ -1679,32 +1923,99 @@ class GatewayRouter:
         try:
             prompt_id: Optional[str] = None
             graph_classes: Dict[str, str] = dict(DEFAULT_GRAPH_CLASSES)
-            steps = int(live.get("total_steps") or 8)
+            eff_steps = int(live.get("total_steps") or 8)
+            eff_fps = max(8, min(30, int(fps or 16)))
+            eff_frames = int(frames)
             submit_err: Optional[Exception] = None
 
-            # Failover on submission (upload + /prompt) with circuit breaker + node slots
+            # Failover on submission (ComfyUI OR Hub `video_http`) with circuit breaker + node slots
             for node in candidates:
                 base_url = (node.public_url or "").rstrip("/")
                 auth_token = (node.extra_config or {}).get("auth_token")
+                node_btype = (node.backend_type or "comfyui").strip().lower()
                 claimed_ho = False
                 if (node.circuit_state or "").lower() == "half_open":
                     if not self._claim_half_open_probe(node.id):
                         continue
                     claimed_ho = True
 
-                if not self.rate_limiter.try_acquire_node_slot(node.id, node.max_concurrency):
+                eff_cap = self.effective_node_concurrency(node)
+                if not self.rate_limiter.try_acquire_node_slot(node.id, eff_cap):
                     if claimed_ho:
                         self._release_half_open_probe(node.id)
                     submit_err = ConcurrencyLimitError(
                         f"Node '{node.id}' concurrency saturated",
                         scope="node",
                         target_id=node.id,
-                        limit=node.max_concurrency,
+                        limit=eff_cap,
                         in_flight=self.rate_limiter.get_node_in_flight(node.id),
                     )
                     continue
 
                 try:
+                    cand_w, cand_h, cand_f, _ = clamp_generation_params_for_node(
+                        node,
+                        width=width,
+                        height=height,
+                        frames=frames,
+                    )
+                    eff_w = cand_w if cand_w is not None else width
+                    eff_h = cand_h if cand_h is not None else height
+                    eff_f = cand_f if cand_f is not None else frames
+
+                    if node_btype == "video_http":
+                        upstream_model = self.resolve_model_alias(resolved_model, node_id=node.id)
+                        _apply_progress(
+                            {
+                                "status": "running",
+                                "stage": f"提交视频任务到 {node.name}",
+                                "node_id": node.id,
+                                "width": eff_w,
+                                "height": eff_h,
+                                "frames": eff_f,
+                            },
+                            force_db=True,
+                        )
+                        start_res = await call_video_http_start(
+                            base_url,
+                            prompt=prompt,
+                            model=upstream_model,
+                            width=eff_w,
+                            height=eff_h,
+                            frames=eff_f,
+                            duration=duration,
+                            fps=eff_fps,
+                            steps=steps,
+                            cfg_scale=cfg_scale,
+                            seed=seed,
+                            negative_prompt=negative_prompt,
+                            first_frame=first_frame,
+                            auth_token=auth_token,
+                            proxy_override=resolve_node_http_proxy(node, self.db),
+                            extra_config=node.extra_config,
+                        )
+                        prompt_id = str(start_res["job_id"])
+                        eff_steps = int(start_res.get("steps") or steps or eff_steps or 30)
+                        eff_fps = int(start_res.get("fps") or eff_fps or 16)
+                        eff_frames = int(start_res.get("frames") or eff_f)
+                        active_node = node
+                        active_backend = "video_http"
+                        active_slot_held = True
+                        active_half_open_held = claimed_ho
+                        self.db.touch_node_used(node.id)
+                        _apply_progress(
+                            {
+                                "prompt_id": prompt_id,
+                                "width": int(start_res.get("width") or eff_w),
+                                "height": int(start_res.get("height") or eff_h),
+                                "frames": eff_frames,
+                                "total_steps": eff_steps,
+                                "stage": str(start_res.get("stage") or "排队中 · 等待视频引擎开始采样"),
+                            },
+                            force_db=True,
+                        )
+                        break
+
                     first_name: Optional[str] = None
                     last_name: Optional[str] = None
                     if first_frame or last_frame:
@@ -1739,25 +2050,26 @@ class GatewayRouter:
                                 extra_config=node.extra_config,
                             )
 
-                    graph, steps = build_minimax_h3_graph(
+                    graph, eff_steps = build_minimax_h3_graph(
                         prompt=prompt,
                         precision=precision,
                         speed=speed,
-                        width=width,
-                        height=height,
-                        frames=frames,
+                        width=eff_w,
+                        height=eff_h,
+                        frames=eff_f,
                         seed=seed,
                         first_frame_name=first_name,
                         last_frame_name=last_name,
                         prefix=f"video/h3_{job_id[:8]}",
                     )
+                    eff_frames = eff_f
                     graph_classes = {nid: n["class_type"] for nid, n in graph.items()}
                     _apply_progress(
                         {
                             "status": "running",
                             "stage": f"提交任务到 {node.name}",
                             "node_id": node.id,
-                            "total_steps": steps,
+                            "total_steps": eff_steps,
                         },
                         force_db=True,
                     )
@@ -1770,6 +2082,7 @@ class GatewayRouter:
                         extra_config=node.extra_config,
                     )
                     active_node = node
+                    active_backend = "comfyui"
                     active_slot_held = True
                     active_half_open_held = claimed_ho
                     self.db.touch_node_used(node.id)
@@ -1790,57 +2103,146 @@ class GatewayRouter:
                     continue
 
             if active_node is None or prompt_id is None:
-                raise submit_err or RuntimeError("无法提交任务到任何在线 ComfyUI 节点")
+                raise submit_err or RuntimeError("无法提交任务到任何在线视频节点")
 
             base_url = (active_node.public_url or "").rstrip("/")
             auth_token = (active_node.extra_config or {}).get("auth_token")
 
-            result = await monitor_comfy_job(
-                base_url=base_url,
-                prompt_id=prompt_id,
-                client_id=client_id,
-                graph_classes=graph_classes,
-                total_steps=steps,
-                started_at=started_at,
-                on_progress=lambda p: _apply_progress(p, force_db=False),
-                auth_token=auth_token,
-                proxy_override=resolve_node_http_proxy(active_node, self.db),
-                extra_config=active_node.extra_config,
-            )
+            if active_backend == "video_http":
+                poll_interval = 0.2 if is_local_url(base_url) else 1.5
+                last_poll: Dict[str, Any] = {}
+                while True:
+                    poll_res = await call_video_http_poll(
+                        base_url,
+                        prompt_id,
+                        auth_token=auth_token,
+                        proxy_override=resolve_node_http_proxy(active_node, self.db),
+                        extra_config=active_node.extra_config,
+                    )
+                    last_poll = poll_res
+                    rem_status = str(poll_res.get("status") or "running").strip().lower()
+                    rem_step = int(poll_res.get("step") or 0)
+                    rem_total = int(poll_res.get("total_steps") or eff_steps or 1)
+                    rem_pct = int(poll_res.get("progress_pct") or 0)
+                    rem_stage = str(poll_res.get("stage") or rem_status)
+                    _apply_progress(
+                        {
+                            "status": "running" if rem_status in ("queued", "running") else rem_status,
+                            "stage": rem_stage,
+                            "step": rem_step,
+                            "total_steps": rem_total,
+                            "progress_pct": min(97, rem_pct) if rem_status != "completed" else 98,
+                            "eta_sec": poll_res.get("eta_sec"),
+                        },
+                        force_db=False,
+                    )
+                    if rem_status == "completed":
+                        eff_steps = rem_total
+                        eff_frames = int(poll_res.get("frames") or eff_frames)
+                        eff_fps = int(poll_res.get("fps") or eff_fps or 16)
+                        break
+                    if rem_status == "failed":
+                        raise RuntimeError(str(poll_res.get("error") or "Hub 视频推理失败"))
+                    if rem_status == "cancelled":
+                        raise RuntimeError("任务已被用户中断")
+                    await asyncio.sleep(poll_interval)
 
-            video_bytes: bytes = result["bytes"]
-            output_meta: Dict[str, Any] = result.get("output_meta") or {}
-            local_name = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{job_id[:6]}_{precision}_{steps}s.mp4"
-            local_path = self.outputs_dir / local_name
-            local_path.write_bytes(video_bytes)
+                _apply_progress(
+                    {
+                        "status": "downloading",
+                        "stage": "回传视频成片到本地媒体库",
+                        "progress_pct": 98,
+                        "eta_sec": None,
+                    },
+                    force_db=True,
+                )
+                video_bytes = await call_video_http_download(
+                    base_url,
+                    prompt_id,
+                    auth_token=auth_token,
+                    proxy_override=resolve_node_http_proxy(active_node, self.db),
+                    extra_config=active_node.extra_config,
+                )
+                local_name = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{job_id[:6]}_hubvid_{eff_steps}s.mp4"
+                local_path = self.outputs_dir / local_name
+                local_path.write_bytes(video_bytes)
 
-            elapsed = round(time.time() - started_at, 1)
-            meta_info = output_meta.get("metadata") or {}
-            actual_dur = round(float(meta_info.get("duration", frames / 24.0)), 2)
-            file_size_mb = round(len(video_bytes) / (1024 * 1024), 2)
-            media_url = f"/media/{local_name}"
-            done_iso = utc_now_iso()
+                elapsed = round(time.time() - started_at, 1)
+                actual_dur = round(float(eff_frames) / float(max(1, eff_fps)), 2)
+                file_size_mb = round(len(video_bytes) / (1024 * 1024), 2)
+                media_url = f"/media/{local_name}"
+                done_iso = utc_now_iso()
 
-            final_fields = {
-                "status": "completed",
-                "stage": "成片已就绪",
-                "step": steps,
-                "total_steps": steps,
-                "progress_pct": 100,
-                "eta_sec": 0.0,
-                "elapsed_sec": elapsed,
-                "duration": actual_dur,
-                "filename": local_name,
-                "output_url": media_url,
-                "video_url": media_url,
-                "file_size_mb": file_size_mb,
-                "error": None,
-                "completed_at": done_iso,
-            }
-            live.update(final_fields)
-            self.db.update_job(job_id, **final_fields)
-            self.record_node_success(active_node.id)
-            active_half_open_held = False
+                final_fields = {
+                    "status": "completed",
+                    "stage": "成片已就绪",
+                    "width": int(last_poll.get("width") or live.get("width") or width),
+                    "height": int(last_poll.get("height") or live.get("height") or height),
+                    "frames": eff_frames,
+                    "step": eff_steps,
+                    "total_steps": eff_steps,
+                    "progress_pct": 100,
+                    "eta_sec": 0.0,
+                    "elapsed_sec": elapsed,
+                    "duration": actual_dur,
+                    "filename": local_name,
+                    "output_url": media_url,
+                    "video_url": media_url,
+                    "file_size_mb": file_size_mb,
+                    "error": None,
+                    "completed_at": done_iso,
+                }
+                live.update(final_fields)
+                self.db.update_job(job_id, **final_fields)
+                self.record_node_success(active_node.id)
+                active_half_open_held = False
+            else:
+                result = await monitor_comfy_job(
+                    base_url=base_url,
+                    prompt_id=prompt_id,
+                    client_id=client_id,
+                    graph_classes=graph_classes,
+                    total_steps=eff_steps,
+                    started_at=started_at,
+                    on_progress=lambda p: _apply_progress(p, force_db=False),
+                    auth_token=auth_token,
+                    proxy_override=resolve_node_http_proxy(active_node, self.db),
+                    extra_config=active_node.extra_config,
+                )
+
+                video_bytes = result["bytes"]
+                output_meta: Dict[str, Any] = result.get("output_meta") or {}
+                local_name = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{job_id[:6]}_{precision}_{eff_steps}s.mp4"
+                local_path = self.outputs_dir / local_name
+                local_path.write_bytes(video_bytes)
+
+                elapsed = round(time.time() - started_at, 1)
+                meta_info = output_meta.get("metadata") or {}
+                actual_dur = round(float(meta_info.get("duration", eff_frames / 24.0)), 2)
+                file_size_mb = round(len(video_bytes) / (1024 * 1024), 2)
+                media_url = f"/media/{local_name}"
+                done_iso = utc_now_iso()
+
+                final_fields = {
+                    "status": "completed",
+                    "stage": "成片已就绪",
+                    "step": eff_steps,
+                    "total_steps": eff_steps,
+                    "progress_pct": 100,
+                    "eta_sec": 0.0,
+                    "elapsed_sec": elapsed,
+                    "duration": actual_dur,
+                    "filename": local_name,
+                    "output_url": media_url,
+                    "video_url": media_url,
+                    "file_size_mb": file_size_mb,
+                    "error": None,
+                    "completed_at": done_iso,
+                }
+                live.update(final_fields)
+                self.db.update_job(job_id, **final_fields)
+                self.record_node_success(active_node.id)
+                active_half_open_held = False
         except asyncio.CancelledError:
             elapsed = round(time.time() - started_at, 1)
             live.update(
@@ -1954,6 +2356,20 @@ class GatewayRouter:
                     )
                 except Exception:
                     interrupted_remote = False
+            elif node and node.public_url and node.backend_type == "video_http":
+                auth_token = (node.extra_config or {}).get("auth_token")
+                remote_job_id = rec.prompt_id or (self._live_jobs.get(job_id) or {}).get("prompt_id")
+                if remote_job_id:
+                    try:
+                        interrupted_remote = await call_video_http_cancel(
+                            node.public_url,
+                            str(remote_job_id),
+                            auth_token=auth_token,
+                            proxy_override=resolve_node_http_proxy(node, self.db),
+                            extra_config=node.extra_config,
+                        )
+                    except Exception:
+                        interrupted_remote = False
 
         if job_id in self._live_jobs:
             self._live_jobs[job_id]["status"] = "cancelled"

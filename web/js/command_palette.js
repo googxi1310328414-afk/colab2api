@@ -261,6 +261,7 @@ export function createCommandPalette(deps) {
       { group: "视图跳转 · Navigation", title: "总览 Dashboard", sub: "CU 算力遥测、SVG 监控图表与近期流量", keywords: "dashboard home overview kpi charts 总览 首页 图表", badge: "VIEW", run: () => switchView("dashboard") },
       { group: "视图跳转 · Navigation", title: "算力节点 Nodes", sub: "管理 Colab GPU 实例、熔断状态与工程工作台", keywords: "nodes gpu pool vm instances 算力 节点", badge: "VIEW", run: () => switchView("nodes") },
       { group: "视图跳转 · Navigation", title: "配方市场 Recipe Studio", sub: "内置 flux-2 / vllm-openai、自定义配方与 ComfyUI 导入", keywords: "recipes studio market flux vllm comfyui workflow 配方 市场", badge: "VIEW", run: () => switchView("recipes") },
+      { group: "视图跳转 · Navigation", title: "开源模型广场 Model Hub", sub: "直连 HuggingFace / ModelScope / Civitai / Ollama，显存评估与一键部署", keywords: "hub model hub huggingface modelscope civitai ollama vram oom 开源 模型 广场 显存", badge: "VIEW", run: () => switchView("model-hub") },
       { group: "视图跳转 · Navigation", title: "账号池 Accounts", sub: "多账号 OAuth 保险库与云端游离实例检测", keywords: "accounts oauth vault orphan cu 账号 游离", badge: "VIEW", run: () => switchView("accounts") },
       { group: "视图跳转 · Navigation", title: "路由与映射 Routing & Mappings", sub: "5 种调度策略、渠道分组与模型别名重定向", keywords: "routing strategy mappings alias groups 路由 映射 分组", badge: "VIEW", run: () => switchView("routing") },
       { group: "视图跳转 · Navigation", title: "任务队列 Task Queue", sub: "异步队列监控与多提示词批量提交", keywords: "tasks queue batch jobs retry 任务 队列 批量", badge: "VIEW", run: () => switchView("tasks") },
@@ -277,6 +278,17 @@ export function createCommandPalette(deps) {
         keywords: "theme dark light mode toggle appearance 主题 深色 浅色 暗黑 明亮",
         badge: curTheme === "dark" ? "LIGHT" : "DARK",
         run: () => toggleTheme && toggleTheme(),
+      },
+      {
+        group: "系统与运维 · System Actions",
+        title: "粘贴链接 / Repo ID 解析评估显存",
+        sub: "打开开源模型广场并聚焦直连解析框（支持 HF / ModelScope / Civitai / Ollama）",
+        keywords: "inspect url repo id vram estimate model hub 解析 链接 显存 评估",
+        badge: "HUB",
+        run: () => {
+          switchView("model-hub");
+          setTimeout(() => document.getElementById("hubInspectInput")?.focus(), 40);
+        },
       },
       {
         group: "系统与运维 · System Actions",

@@ -409,29 +409,62 @@ def _is_image_model(model: str) -> bool:
     except Exception:
         resolved = model
 
-    # 1. Exact recipe resolution first (handles custom workflows, flux-2, and vllm-openai LLMs cleanly)
+    # 1. Active / configured node backend_type takes precedence (handles Hub models with arbitrary names)
+    try:
+        gw_router = get_router()
+        all_nodes = get_db().list_nodes()
+        online_first = sorted(all_nodes, key=lambda n: 0 if (n.status == "online" and n.public_url) else 1)
+        for n in online_first:
+            if gw_router.node_supports_model(n, resolved) or gw_router.node_supports_model(n, model):
+                btype = (n.backend_type or "").lower()
+                if btype in ("openai_http", "video_http"):
+                    return False
+                if btype == "qwen_http":
+                    return True
+                if btype == "comfyui" and (n.recipe_id or "").lower() == "minimax-h3":
+                    return False
+    except Exception:
+        pass
+
+    # 2. Exact recipe resolution (handles built-in, Hub runtimes, and custom workflows cleanly)
     try:
         from colab2api import recipes as recipes_mod
 
         spec = recipes_mod.resolve_model_recipe(resolved)
         if spec is not None:
-            if spec.backend_type == "openai_http" or spec.category == "llm":
+            if spec.backend_type in ("openai_http", "video_http") or spec.category in ("llm", "video"):
                 return False
             if spec.category == "image" or spec.backend_type == "qwen_http":
                 return True
-            if spec.category == "video":
-                return False
     except Exception:
         pass
 
     for candidate in (resolved, model):
         m = (candidate or "").lower()
-        if any(tok in m for tok in ("vllm", "qwen2.5", "qwen3", "llama", "deepseek", "mistral")):
+        if any(tok in m for tok in ("vllm", "ollama", "qwen2.5", "qwen3", "llama", "deepseek", "mistral")):
             return False
-        if any(tok in m for tok in ("qwen-image", "qwen_image", "image", "dall-e", "flux", "imagen")):
+        if any(
+            tok in m
+            for tok in (
+                "minimax",
+                "h3",
+                "sora",
+                "veo",
+                "video",
+                "wan2.1",
+                "wan2.2",
+                "wan-2",
+                "cogvideo",
+                "ltx-video",
+                "ltxvideo",
+                "hunyuanvideo",
+                "t2v",
+                "i2v",
+            )
+        ):
+            return False
+        if any(tok in m for tok in ("qwen-image", "qwen_image", "image", "dall-e", "flux", "imagen", "sdxl")):
             return True
-        if any(tok in m for tok in ("minimax", "h3", "sora", "veo", "video")):
-            return False
     return False
 
 
@@ -482,11 +515,19 @@ def _is_openai_http_model(
 
 def _resolve_upstream_openai_model(gw_router: Any, resolved_model: str, node: NodeRecord) -> str:
     upstream_model = gw_router.resolve_model_alias(resolved_model, node_id=node.id)
-    if upstream_model.strip().lower() == "vllm-openai":
-        extra = node.extra_config or {}
-        configured = str(extra.get("served_model_name") or extra.get("hf_model_id") or "").strip()
-        if configured:
-            return configured
+    up_low = upstream_model.strip().lower()
+    extra = node.extra_config or {}
+    configured = str(
+        extra.get("served_model_name") or extra.get("hub_repo_id") or extra.get("hf_model_id") or ""
+    ).strip()
+    if up_low in ("vllm-openai", "hub-llm-vllm", "hub-llm-ollama") and configured:
+        return configured
+    if (
+        (node.recipe_id or "").lower() in ("hub-llm-vllm", "hub-llm-ollama")
+        and configured
+        and up_low == str(extra.get("hub_repo_id") or "").strip().lower()
+    ):
+        return str(extra.get("served_model_name") or configured).strip()
     return upstream_model
 
 
@@ -797,7 +838,8 @@ async def _start_custom_comfyui_video_job(
             for cand in candidates:
                 base_url = (cand.public_url or "").rstrip("/")
                 auth_token = (cand.extra_config or {}).get("auth_token")
-                if not gw_router.rate_limiter.try_acquire_node_slot(cand.id, cand.max_concurrency):
+                eff_cap = gw_router.effective_node_concurrency(cand)
+                if not gw_router.rate_limiter.try_acquire_node_slot(cand.id, eff_cap):
                     continue
                 try:
                     params = dict(bind_preview)
@@ -1330,6 +1372,11 @@ async def create_video_generation(request: Request):
     width = 1344
     height = 768
     duration = 5.0
+    frames: Optional[int] = None
+    fps = 16
+    steps: Optional[int] = None
+    cfg_scale: Optional[float] = None
+    negative_prompt = ""
     seed = -1
     first_frame: Optional[Tuple[str, bytes, str]] = None
     last_frame: Optional[Tuple[str, bytes, str]] = None
@@ -1350,6 +1397,18 @@ async def create_video_generation(request: Request):
         width = int(raw_params.get("width", 1344))
         height = int(raw_params.get("height", 768))
         duration = float(raw_params.get("duration", 5.0))
+        if raw_params.get("frames") is not None:
+            frames = int(raw_params["frames"])
+        elif raw_params.get("num_frames") is not None:
+            frames = int(raw_params["num_frames"])
+        fps = int(raw_params.get("fps", 16))
+        if raw_params.get("steps") is not None:
+            steps = int(raw_params["steps"])
+        if raw_params.get("cfg_scale") is not None:
+            cfg_scale = float(raw_params["cfg_scale"])
+        elif raw_params.get("guidance_scale") is not None:
+            cfg_scale = float(raw_params["guidance_scale"])
+        negative_prompt = str(raw_params.get("negative_prompt") or "")
         seed = int(raw_params.get("seed", -1))
         if isinstance(raw_params.get("first_frame"), str):
             first_frame = _decode_data_uri(raw_params["first_frame"])
@@ -1369,6 +1428,19 @@ async def create_video_generation(request: Request):
             width = int(form.get("width") or 1344)
             height = int(form.get("height") or 768)
             duration = float(form.get("duration") or 5.0)
+            if form.get("frames"):
+                frames = int(form["frames"])
+            elif form.get("num_frames"):
+                frames = int(form["num_frames"])
+            if form.get("fps"):
+                fps = int(form["fps"])
+            if form.get("steps"):
+                steps = int(form["steps"])
+            if form.get("cfg_scale"):
+                cfg_scale = float(form["cfg_scale"])
+            elif form.get("guidance_scale"):
+                cfg_scale = float(form["guidance_scale"])
+            negative_prompt = str(form.get("negative_prompt") or "")
             seed = int(form.get("seed") or -1)
             ff = form.get("first_frame")
             if ff is not None and hasattr(ff, "read"):
@@ -1466,6 +1538,11 @@ async def create_video_generation(request: Request):
                     width=width,
                     height=height,
                     duration=duration,
+                    frames=frames,
+                    fps=fps,
+                    steps=steps,
+                    cfg_scale=cfg_scale,
+                    negative_prompt=negative_prompt,
                     seed=seed,
                     first_frame=first_frame,
                     last_frame=last_frame,
@@ -1840,14 +1917,15 @@ async def create_chat_completion(request: Request):
                         if not gw_router._claim_half_open_probe(cand.id):
                             continue
                         cand_ho = True
-                    if not rl.try_acquire_node_slot(cand.id, cand.max_concurrency):
+                    eff_cap = gw_router.effective_node_concurrency(cand)
+                    if not rl.try_acquire_node_slot(cand.id, eff_cap):
                         if cand_ho:
                             gw_router._release_half_open_probe(cand.id)
                         last_slot_err = ConcurrencyLimitError(
                             f"Node '{cand.id}' concurrency saturated",
                             scope="node",
                             target_id=cand.id,
-                            limit=cand.max_concurrency,
+                            limit=eff_cap,
                             in_flight=rl.get_node_in_flight(cand.id),
                         )
                         continue
@@ -2352,6 +2430,11 @@ async def create_chat_completion(request: Request):
                             width=int(body.get("width", 1344)),
                             height=int(body.get("height", 768)),
                             duration=float(body.get("duration", 5.0)),
+                            frames=int(body["frames"]) if body.get("frames") is not None else (int(body["num_frames"]) if body.get("num_frames") is not None else None),
+                            fps=int(body.get("fps", 16)),
+                            steps=int(body["steps"]) if body.get("steps") is not None else None,
+                            cfg_scale=float(body["cfg_scale"]) if body.get("cfg_scale") is not None else None,
+                            negative_prompt=str(body.get("negative_prompt") or ""),
                             seed=int(body.get("seed", -1)),
                             first_frame=inline_images[0] if inline_images else None,
                             last_frame=inline_images[1] if len(inline_images) > 1 else None,
@@ -2608,6 +2691,11 @@ async def create_chat_completion(request: Request):
                         width=int(body.get("width", 1344)),
                         height=int(body.get("height", 768)),
                         duration=float(body.get("duration", 5.0)),
+                        frames=int(body["frames"]) if body.get("frames") is not None else (int(body["num_frames"]) if body.get("num_frames") is not None else None),
+                        fps=int(body.get("fps", 16)),
+                        steps=int(body["steps"]) if body.get("steps") is not None else None,
+                        cfg_scale=float(body["cfg_scale"]) if body.get("cfg_scale") is not None else None,
+                        negative_prompt=str(body.get("negative_prompt") or ""),
                         seed=int(body.get("seed", -1)),
                         first_frame=inline_images[0] if inline_images else None,
                         last_frame=inline_images[1] if len(inline_images) > 1 else None,

@@ -64,6 +64,15 @@
           <span class="nav-badge" id="navRecipesBadge">5</span>
         </button>
 
+        <button type="button" class="nav-item" data-view="model-hub">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+            <circle cx="10" cy="10" r="7"/>
+            <path d="M3 10h14M10 3a11 11 0 010 14M10 3a11 11 0 000 14"/>
+          </svg>
+          <span class="nav-label">开源模型广场</span>
+          <span class="nav-en">Hub</span>
+        </button>
+
         <button type="button" class="nav-item" data-view="accounts">
           <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
             <circle cx="8" cy="7" r="3"/>
@@ -421,6 +430,157 @@
         </section>
 
         <!-- ================================================================ -->
+        <!-- VIEW 2C: OPEN-SOURCE MODEL HUB (4-SITE SEARCH & VRAM GUARD)      -->
+        <!-- ================================================================ -->
+        <section class="view-pane" id="view-model-hub" data-view="model-hub">
+          <div class="toolbar">
+            <div>
+              <h2 class="section-heading">开源模型广场 (Open-Source Model Hub)</h2>
+              <p class="section-sub">聚合直连 Hugging Face、ModelScope 魔搭、Civitai 与 Ollama 开源仓库；部署前自动精准评估 Colab GPU 显存占用与防 OOM 限幅，直接创建独立临时算力节点（不污染配方市场）。</p>
+            </div>
+            <div class="toolbar-actions">
+              <span class="status-pill pill-idle mono" id="hubResultSummary">待加载…</span>
+              <button type="button" class="btn btn-sm btn-ghost" id="btnHubRefresh">刷新广场</button>
+            </div>
+          </div>
+
+          <!-- Direct URL / Repo ID Parser Strip -->
+          <div class="panel hub-inspect-panel" id="hubInspectBar">
+            <div class="hub-inspect-head">
+              <div class="hub-inspect-title-wrap">
+                <span class="telemetry-code">DIRECT INSPECT · 直连解析</span>
+                <span class="hub-inspect-desc">粘贴 HuggingFace / ModelScope / Civitai / Ollama 链接或模型 ID 立即解析评估显存</span>
+              </div>
+              <span class="field-hint mono" id="hubInspectHint">支持 URL / repo_id / ollama:tag</span>
+            </div>
+            <div class="hub-inspect-row">
+              <select class="select-sm hub-inspect-source" id="hubInspectSource" aria-label="解析来源">
+                <option value="auto" selected>自动识别站点</option>
+                <option value="huggingface">Hugging Face</option>
+                <option value="modelscope">ModelScope 魔搭</option>
+                <option value="civitai">Civitai</option>
+                <option value="ollama">Ollama</option>
+              </select>
+              <input
+                type="text"
+                class="input hub-inspect-input mono"
+                id="hubInspectInput"
+                placeholder="粘贴 HuggingFace / ModelScope / Civitai / Ollama 链接或模型 ID 立即解析评估显存…"
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <button type="button" class="btn btn-primary hub-inspect-btn" id="btnHubInspect">解析并评估显存</button>
+            </div>
+            <div class="hub-example-row">
+              <span class="field-hint mono">快捷解析示例:</span>
+              <button type="button" class="preset-chip mono" data-hub-example="Qwen/Qwen2.5-7B-Instruct" data-hub-example-source="huggingface">HF: Qwen2.5-7B-Instruct</button>
+              <button type="button" class="preset-chip mono" data-hub-example="ollama:qwen2.5:3b" data-hub-example-source="ollama">Ollama: qwen2.5:3b</button>
+              <button type="button" class="preset-chip mono" data-hub-example="black-forest-labs/FLUX.1-schnell" data-hub-example-source="huggingface">Image: FLUX.1-schnell</button>
+              <button type="button" class="preset-chip mono" data-hub-example="Wan-AI/Wan2.1-T2V-1.3B-Diffusers" data-hub-example-source="huggingface">Video: Wan2.1-1.3B</button>
+            </div>
+            <div class="inline-error hidden" id="hubInspectError"></div>
+          </div>
+
+          <!-- 4-Site Tabs & Modality / Live Search Controls -->
+          <div class="hub-controls-deck">
+            <div class="hub-site-tabs" id="hubSourceTabs" role="tablist" aria-label="模型仓库来源">
+              <button type="button" class="hub-site-tab active" data-hub-source="all" role="tab" aria-selected="true">
+                <span>全部站点</span>
+              </button>
+              <button type="button" class="hub-site-tab" data-hub-source="huggingface" role="tab" aria-selected="false">
+                <span class="status-dot" id="hubSiteDot-huggingface" title="等待查询"></span>
+                <span>Hugging Face</span>
+              </button>
+              <button type="button" class="hub-site-tab" data-hub-source="modelscope" role="tab" aria-selected="false">
+                <span class="status-dot" id="hubSiteDot-modelscope" title="等待查询"></span>
+                <span>ModelScope 魔搭</span>
+              </button>
+              <button type="button" class="hub-site-tab" data-hub-source="civitai" role="tab" aria-selected="false">
+                <span class="status-dot" id="hubSiteDot-civitai" title="等待查询"></span>
+                <span>Civitai</span>
+              </button>
+              <button type="button" class="hub-site-tab" data-hub-source="ollama" role="tab" aria-selected="false">
+                <span class="status-dot" id="hubSiteDot-ollama" title="等待查询"></span>
+                <span>Ollama</span>
+              </button>
+            </div>
+
+            <div class="hub-filter-bar">
+              <div class="filter-pills" id="hubModalityPills" role="group" aria-label="模型模态筛选">
+                <button type="button" class="filter-pill active" data-hub-modality="all">全部模态</button>
+                <button type="button" class="filter-pill" data-hub-modality="text">文本 LLM</button>
+                <button type="button" class="filter-pill" data-hub-modality="image">图像 Image</button>
+                <button type="button" class="filter-pill" data-hub-modality="video">视频 Video</button>
+              </div>
+
+              <div class="hub-search-group">
+                <input
+                  type="search"
+                  class="input-sm hub-search-input"
+                  id="hubSearchInput"
+                  placeholder="搜索开源模型名称、作者或标签（回车搜索）…"
+                />
+                <select class="select-sm" id="hubSortSelect" aria-label="排序方式">
+                  <option value="popular" selected>综合热门</option>
+                  <option value="likes">最多点赞</option>
+                  <option value="vram_asc">显存由低到高</option>
+                </select>
+                <button type="button" class="btn btn-sm btn-primary" id="btnHubSearch">搜索</button>
+              </div>
+            </div>
+
+            <!-- GPU Budget Filter Chips (Gen 2: fits_gpu) -->
+            <div class="hub-gpu-budget-bar">
+              <span class="hub-budget-label mono">GPU 预算筛选 (<code>fits_gpu</code>):</span>
+              <div class="hub-budget-pills" id="hubGpuBudgetPills" role="group" aria-label="按 Colab GPU 预算筛选可部署模型">
+                <button type="button" class="hub-budget-chip active" data-hub-fits-gpu="">不限 GPU</button>
+                <button type="button" class="hub-budget-chip mono" data-hub-fits-gpu="T4">T4 16GB</button>
+                <button type="button" class="hub-budget-chip mono" data-hub-fits-gpu="L4">L4 24GB</button>
+                <button type="button" class="hub-budget-chip mono" data-hub-fits-gpu="A100">A100 80GB</button>
+                <button type="button" class="hub-budget-chip mono" data-hub-fits-gpu="G4">G4 96GB</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Collapsible Bookmarks & Recent History Strip (Gen 2) -->
+          <details class="hub-bookmarks-strip" id="hubBookmarksDetails">
+            <summary class="hub-bookmarks-summary">
+              <div class="hub-bookmarks-head-left">
+                <span class="hub-star-glyph" aria-hidden="true">★</span>
+                <span>收藏与最近部署 (Bookmarks &amp; Recent History)</span>
+                <span class="status-pill pill-idle mono" id="hubBookmarksSummary">★ 0 收藏 · 0 最近部署</span>
+              </div>
+              <span class="field-hint">独立存储在 <code>hub_bookmarks</code>，一键恢复 GPU / 量化配置重部署</span>
+            </summary>
+            <div class="hub-bookmarks-body">
+              <div class="hub-bookmarks-toolbar">
+                <div class="filter-pills" id="hubBookmarkTabPills" role="group" aria-label="收藏历史筛选">
+                  <button type="button" class="filter-pill active" data-bm-tab="all">全部记录</button>
+                  <button type="button" class="filter-pill" data-bm-tab="starred">★ 仅收藏</button>
+                  <button type="button" class="filter-pill" data-bm-tab="recent">最近部署</button>
+                </div>
+                <button type="button" class="btn btn-xs btn-ghost" id="btnHubRefreshBookmarks">刷新记录</button>
+              </div>
+              <div class="hub-bookmarks-grid" id="hubBookmarksList">
+                <div class="field-hint">暂无收藏或最近部署记录；点击任意模型卡片上的「☆」即可收藏，部署后自动记录历史。</div>
+              </div>
+            </div>
+          </details>
+
+          <!-- Per-Site Live Degradation / Notice Banner (shown only when a site warns/falls back) -->
+          <div class="alert-strip alert-amber hidden" id="hubSiteStatusNotice">
+            <div class="alert-strip-body" id="hubSiteStatusNoticeText"></div>
+          </div>
+
+          <!-- Model Cards Grid -->
+          <div class="hub-models-grid" id="hubModelsGrid">
+            <div class="panel" style="grid-column: 1 / -1;">
+              <div class="empty-block">切换到「开源模型广场」后自动拉取 4 大站点热门开源模型…</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
         <!-- VIEW 3A: ROUTING & MODEL MAPPINGS                                -->
         <!-- ================================================================ -->
         <section class="view-pane" id="view-routing" data-view="routing">
@@ -716,12 +876,16 @@
           <div class="pg-top-bar">
             <div class="studio-switcher" id="pgStudioSwitcher">
               <button type="button" class="studio-tab active" data-studio="minimax">
-                <span class="studio-tab-title">MiniMax-H3 音视频</span>
-                <span class="studio-tab-sub">24fps + 32kHz 原生立体声</span>
+                <span class="studio-tab-title">音视频生成 (H3 / Hub Video)</span>
+                <span class="studio-tab-sub">MiniMax-H3 · Diffusers Video</span>
               </button>
               <button type="button" class="studio-tab" data-studio="qwen">
-                <span class="studio-tab-title">Qwen-Image-2.1 生图 / 改图</span>
+                <span class="studio-tab-title">图像生成 / 改图 (Qwen / Hub)</span>
                 <span class="studio-tab-sub">Turbo 8步 · 分屏对比 · 批量 n=1..4</span>
+              </button>
+              <button type="button" class="studio-tab" data-studio="chat">
+                <span class="studio-tab-title">文本对话 · LLM Chat</span>
+                <span class="studio-tab-sub">vLLM / Ollama · SSE 实时流式</span>
               </button>
               <button type="button" class="studio-tab" data-studio="raw">
                 <span class="studio-tab-title">Raw API / MCP 调试</span>
@@ -746,10 +910,20 @@
             </div>
           </div>
 
-          <!-- SUB-STUDIO A: MINIMAX-H3 -->
+          <!-- SUB-STUDIO A: MINIMAX-H3 & HUB VIDEO -->
           <div class="pg-workspace" id="pgStudioMinimax">
             <div class="pg-deck">
               <div class="pg-deck-scroll">
+                <div class="form-field">
+                  <div class="field-row-head">
+                    <label class="field-label" for="h3VideoModelSelect">视频生成模型 (H3 / Hub <code>video_http</code>)</label>
+                    <span class="field-hint mono" id="h3VideoModelHint">自动匹配在线视频节点</span>
+                  </div>
+                  <select class="input mono" id="h3VideoModelSelect">
+                    <option value="__minimax_auto__" selected>minimax-h3 (MiniMax-H3 随精度自动选择)</option>
+                  </select>
+                </div>
+
                 <div class="seg-tabs-3" id="h3ModeTabs">
                   <button type="button" class="seg-tab active" data-mode="t2v">文生音视频</button>
                   <button type="button" class="seg-tab" data-mode="i2v">首帧图生</button>
@@ -1098,6 +1272,97 @@
             </div>
           </div>
 
+          <!-- SUB-STUDIO C2: TEXT LLM STREAMING CHAT (vLLM / OLLAMA) -->
+          <div class="pg-workspace hidden" id="pgStudioChat">
+            <div class="pg-deck">
+              <div class="pg-deck-scroll">
+                <div class="form-field">
+                  <div class="field-row-head">
+                    <label class="field-label" for="chatModelSelect">在线 LLM 模型 (<code>vLLM</code> / <code>Ollama</code>)</label>
+                    <span class="field-hint mono" id="chatOnlineCountHint">0 在线</span>
+                  </div>
+                  <select class="input mono" id="chatModelSelect">
+                    <option value="vllm-openai">vllm-openai (待部署在线 LLM 节点)</option>
+                  </select>
+                </div>
+
+                <div class="form-field">
+                  <label class="field-label" for="chatSystemPrompt">系统提示词 (<code>system</code>)</label>
+                  <textarea class="textarea" id="chatSystemPrompt" rows="4" placeholder="设定助手角色、输出格式或语言风格…">You are a helpful, concise AI assistant deployed on Colab2API.</textarea>
+                </div>
+
+                <div class="form-field">
+                  <div class="field-row-head">
+                    <label class="field-label" for="chatTempSlider">采样温度 (<code>temperature</code>)</label>
+                    <span class="mono field-hint" id="chatTempVal">0.7</span>
+                  </div>
+                  <div class="hub-slider-wrap">
+                    <input type="range" id="chatTempSlider" min="0" max="2" step="0.1" value="0.7" />
+                    <div class="hub-slider-ticks mono">
+                      <span>0.0 严谨</span>
+                      <span>0.7 平衡</span>
+                      <span>2.0 发散</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="form-field">
+                  <label class="field-label" for="chatMaxTokens">最大输出 Token (<code>max_tokens</code>)</label>
+                  <input type="number" class="input mono" id="chatMaxTokens" value="1024" min="32" max="8192" step="64" />
+                </div>
+
+                <div class="form-field">
+                  <span class="field-label">快捷测试提示词</span>
+                  <div class="preset-row">
+                    <button type="button" class="preset-chip" data-chat-preset="intro">一句话自我介绍</button>
+                    <button type="button" class="preset-chip" data-chat-preset="code">Python 异步重试函数</button>
+                    <button type="button" class="preset-chip" data-chat-preset="translate">中英架构术语翻译</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="pg-deck-footer">
+                <div style="display:flex;gap:8px;">
+                  <button type="button" class="btn btn-sm btn-secondary" id="btnChatCopyLast" style="flex:1;" disabled>复制最后回复</button>
+                  <button type="button" class="btn btn-sm btn-ghost" id="btnChatClear">清空对话</button>
+                </div>
+                <div class="inline-error hidden" id="chatErrorBanner"></div>
+              </div>
+            </div>
+
+            <div class="pg-stage">
+              <div class="panel chat-stage-panel">
+                <div class="panel-header">
+                  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                    <h2 class="panel-title">LLM 流式对话台 (SSE Stream)</h2>
+                    <span class="status-pill pill-idle mono" id="chatStreamStatus">就绪</span>
+                  </div>
+                  <span class="field-hint mono" id="chatStreamMeta">POST /v1/chat/completions · stream=true</span>
+                </div>
+
+                <div class="chat-messages-bay" id="chatMessagesBay">
+                  <div class="empty-block">
+                    <h3>文本对话演练场待命</h3>
+                    <p>通过 <code>POST /v1/chat/completions</code>（<code>stream: true</code>）直连已部署的 <code>vLLM</code> / <code>Ollama</code> 节点并实时流式渲染输出。</p>
+                  </div>
+                </div>
+
+                <div class="chat-composer">
+                  <textarea
+                    class="textarea chat-input"
+                    id="chatUserInput"
+                    rows="2"
+                    placeholder="输入对话内容…（Enter 发送，Shift+Enter 换行）"
+                  ></textarea>
+                  <div class="chat-composer-btns">
+                    <button type="button" class="btn btn-danger hidden" id="btnChatStop">停止生成</button>
+                    <button type="button" class="btn btn-primary" id="btnChatSend">发送消息</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <!-- SUB-STUDIO C: RAW API & MCP LIVE TESTER -->
           <div class="pg-workspace raw-tester-workspace hidden" id="pgStudioRaw">
             <div class="pg-deck">
@@ -1303,6 +1568,16 @@
                     </div>
                     <div class="setting-control">
                       <input type="number" class="input mono" id="settingHealthInterval" value="15" min="5" max="120" />
+                    </div>
+                  </div>
+
+                  <div class="setting-item">
+                    <div class="setting-info">
+                      <div class="setting-title">显存高水位自动限流阈值 (%)</div>
+                      <div class="setting-desc">当在线 GPU 节点实时显存占用率达到此阈值时，路由层自动将该节点有效并发限制为 <code>1</code> 并标红预警，防止并发推理触发 OOM（默认 <code>92%</code>）。</div>
+                    </div>
+                    <div class="setting-control">
+                      <input type="number" class="input mono" id="settingVramWatermark" value="92" min="50" max="99" step="1" />
                     </div>
                   </div>
                 </div>
@@ -2808,6 +3083,360 @@
         <div class="modal-foot-btns">
           <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
           <button type="button" class="btn btn-primary" id="btnSaveComfyRecipe" disabled>保存为可调用配方</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- MODAL 16: MODEL HUB VRAM ESTIMATION & ONE-CLICK DEPLOY                 -->
+  <!-- ====================================================================== -->
+  <div class="modal-backdrop" id="modalHubDeploy">
+    <div class="modal modal-xl" role="dialog" aria-modal="true" aria-labelledby="hubDeployTitle">
+      <div class="modal-head">
+        <div class="hub-modal-head-info">
+          <div class="hub-modal-title-row">
+            <h2 id="hubDeployTitle">显存评估与一键部署</h2>
+            <div class="hub-modal-badges" id="hubDeployBadges"></div>
+          </div>
+          <p class="modal-sub mono" id="hubDeploySub">--</p>
+        </div>
+        <div class="hub-modal-head-actions">
+          <button type="button" class="btn btn-sm btn-ghost hub-star-btn" id="btnHubModalStar" title="收藏此模型及当前 GPU/量化配置" aria-pressed="false">
+            <span class="hub-star-glyph" id="hubModalStarIcon">☆</span>
+            <span id="hubModalStarLabel">收藏配置</span>
+          </button>
+          <button type="button" class="btn-icon" data-close-modal aria-label="关闭">×</button>
+        </div>
+      </div>
+
+      <div class="modal-body">
+        <!-- Real-Time VRAM Breakdown Strip -->
+        <div class="hub-vram-summary" id="hubVramTelemetryStrip">
+          <div class="hub-vram-stat">
+            <span class="hub-vram-stat-label">模型权重显存</span>
+            <strong class="mono" id="hubStatWeights">-- GB</strong>
+          </div>
+          <div class="hub-vram-stat">
+            <span class="hub-vram-stat-label">KV / 激活 + 系统开销</span>
+            <strong class="mono" id="hubStatRuntime">-- GB</strong>
+          </div>
+          <div class="hub-vram-stat">
+            <span class="hub-vram-stat-label">当前有效显存需求</span>
+            <strong class="mono" id="hubStatEffective">-- GB</strong>
+          </div>
+          <div class="hub-vram-stat">
+            <span class="hub-vram-stat-label">预计磁盘 / 推荐 GPU</span>
+            <strong class="mono" id="hubStatDiskRec">--</strong>
+          </div>
+        </div>
+
+        <!-- Gen 2: Disk Space · Cold-Start ETA · CU Cost Planner -->
+        <div class="hub-resource-plan hidden" id="hubResourcePlanPanel">
+          <div class="hub-rp-cell hub-rp-disk">
+            <div class="hub-rp-head">
+              <span class="hub-rp-label">Colab SSD 磁盘占用</span>
+              <span class="status-pill pill-online mono" id="hubRpDiskStatus">安全</span>
+            </div>
+            <div class="hub-rp-val mono" id="hubRpDiskText">-- / 195 GB</div>
+            <div class="hub-vram-bar-track">
+              <div class="hub-vram-bar-fill st-safe" id="hubRpDiskBar" style="width:0%"></div>
+            </div>
+          </div>
+          <div class="hub-rp-cell">
+            <span class="hub-rp-label">预估冷启动耗时</span>
+            <strong class="hub-rp-val mono" id="hubRpColdStart">-- min</strong>
+            <span class="hub-rp-sub mono" id="hubRpDownloadSub">拉取约 -- s</span>
+          </div>
+          <div class="hub-rp-cell">
+            <span class="hub-rp-label">CU 计算单元成本预估</span>
+            <strong class="hub-rp-val mono" id="hubRpCuCost">-- CU/hr</strong>
+            <span class="hub-rp-sub mono" id="hubRpCuBreakdown">冷启 ~-- CU · 10m ~-- CU</span>
+          </div>
+        </div>
+
+        <!-- Smart Variant / Quantization Picker (HF GGUF / Ollama / Civitai) -->
+        <div class="hub-variant-panel hidden" id="hubVariantSection">
+          <div class="field-row-head">
+            <span class="wizard-label">文件变体 / 量化版本选择 (Variant Picker)</span>
+            <span class="status-pill pill-cobalt mono" id="hubVariantSummary">--</span>
+          </div>
+          <select class="input mono" id="hubVariantSelect" aria-label="选择模型变体或量化文件"></select>
+          <div class="hub-variant-pills" id="hubVariantQuickPills"></div>
+        </div>
+
+        <!-- Colab GPU VRAM Compatibility Matrix -->
+        <div class="wizard-step">
+          <div class="field-row-head">
+            <span class="wizard-label">1. Colab GPU 显存兼容性矩阵（点击切换目标 GPU）</span>
+            <span class="field-hint mono" id="hubEstimateStatus">就绪</span>
+          </div>
+          <div class="hub-gpu-matrix" id="hubGpuMatrix"></div>
+        </div>
+
+        <!-- Hard-Block Anti-OOM / Caution Guardrail Banner -->
+        <div class="hub-guard-banner hidden" id="hubVramGuardBanner" role="alert">
+          <div class="hub-guard-copy">
+            <div class="hub-guard-title" id="hubVramGuardTitle">显存防 OOM 保护已拦截</div>
+            <div class="hub-guard-msg" id="hubVramGuardMessage"></div>
+            <ul class="hub-guard-warnings hidden" id="hubVramWarningsList"></ul>
+          </div>
+          <div class="hub-guard-actions" id="hubVramGuardActions">
+            <button type="button" class="btn btn-xs btn-primary hidden" id="btnHubSwitchRecGpu">切换至推荐 GPU</button>
+            <button type="button" class="btn btn-xs btn-secondary hidden" id="btnHubSwitchRecQuant">切换至推荐量化或 Offload</button>
+          </div>
+        </div>
+
+        <!-- Deep Compatibility Pre-Flight Panel (Gen 1) -->
+        <div class="hub-compat-panel hidden" id="hubCompatPanel">
+          <div class="hub-compat-head">
+            <div class="hub-compat-title-wrap">
+              <span class="wizard-label">深度兼容性预检 (Compatibility Pre-Flight)</span>
+              <span class="field-hint">架构算力 · 主机 RAM Offload · Token 鉴权 · LoRA 配对</span>
+            </div>
+            <span class="status-pill pill-online mono" id="hubCompatLevelPill">全部通过</span>
+          </div>
+          <div class="hub-compat-list" id="hubCompatChecksList"></div>
+        </div>
+
+        <!-- LoRA Base-Model Auto-Pairing Panel (Gen 1, shown when is_lora=true) -->
+        <div class="hub-lora-panel hidden" id="hubLoraPairingSection">
+          <div class="hub-compat-head">
+            <div class="hub-compat-title-wrap">
+              <span class="wizard-label">LoRA 底座模型配对 (Base-Model Auto-Pairing)</span>
+              <span class="field-hint">LoRA 权重需挂载到兼容底座模型运行，显存评估将自动叠加底座 + LoRA</span>
+            </div>
+            <span class="status-pill pill-error mono" id="hubLoraRequiredPill">必选底座</span>
+          </div>
+          <div class="hub-lora-chips" id="hubLoraSuggestedChips"></div>
+          <div class="form-grid-2">
+            <div class="form-field">
+              <label class="field-label" for="hubLoraBaseRepo">底座模型 Repo ID (<code>base_model_repo</code>)</label>
+              <input
+                type="text"
+                class="input mono"
+                id="hubLoraBaseRepo"
+                placeholder="例如 stabilityai/stable-diffusion-xl-base-1.0 或点击上方推荐底座"
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </div>
+            <div class="form-field">
+              <div class="field-row-head">
+                <label class="field-label" for="hubLoraScale">LoRA 融合权重 (<code>lora_scale</code>)</label>
+                <span class="mono field-hint" id="hubLoraScaleVal">0.85</span>
+              </div>
+              <div class="hub-slider-wrap">
+                <input type="range" id="hubLoraScale" min="0.1" max="1.5" step="0.05" value="0.85" />
+                <div class="hub-slider-ticks mono">
+                  <span>0.1</span>
+                  <span>0.85 推荐</span>
+                  <span>1.5</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Account Selector + Concurrency Warning -->
+        <div class="wizard-step">
+          <label class="wizard-label" for="hubDeployAccount">2. 选择 Google Colab 账号</label>
+          <select class="input" id="hubDeployAccount"></select>
+          <div class="info-note hidden" id="hubAccountConcurrencyHint" style="margin-top:4px;"></div>
+        </div>
+
+        <!-- Dynamic Precision, Offload & Modality Anti-OOM Caps -->
+        <div class="wizard-advanced">
+          <div class="wizard-advanced-head">
+            <span class="wizard-label">3. 精度量化、CPU Offload 与防 OOM 限幅（实时重算显存）</span>
+            <span class="field-hint mono" id="hubRuntimeBadge">Engine: --</span>
+          </div>
+
+          <div class="form-grid-3">
+            <div class="form-field">
+              <label class="field-label" for="hubRuntimeSelect">推理运行引擎</label>
+              <select class="input mono" id="hubRuntimeSelect">
+                <option value="hub-llm-vllm">vLLM OpenAI (hub-llm-vllm)</option>
+                <option value="hub-llm-ollama">Ollama OpenAI (hub-llm-ollama)</option>
+                <option value="hub-image-diffusers">Diffusers Image (hub-image-diffusers)</option>
+                <option value="hub-video-diffusers">Diffusers Video (hub-video-diffusers)</option>
+              </select>
+            </div>
+            <div class="form-field">
+              <label class="field-label" for="hubPrecisionSelect">权重精度 / 量化</label>
+              <select class="input mono" id="hubPrecisionSelect">
+                <option value="auto" selected>auto（自动推荐）</option>
+                <option value="bf16">bf16（全精度）</option>
+                <option value="fp16">fp16</option>
+                <option value="fp8">fp8</option>
+                <option value="int8">int8</option>
+                <option value="int4">int4</option>
+                <option value="awq">awq (4-bit)</option>
+                <option value="gptq">gptq (4-bit)</option>
+                <option value="q8_0">q8_0 (GGUF)</option>
+                <option value="q4_k_m">q4_k_m (GGUF)</option>
+              </select>
+            </div>
+            <div class="form-field">
+              <label class="field-label" for="hubOffloadSelect">CPU Offload 模式</label>
+              <select class="input mono" id="hubOffloadSelect">
+                <option value="auto" selected>auto（按显存自动决策）</option>
+                <option value="none">none（全载入显存）</option>
+                <option value="model">model（模型级 Offload）</option>
+                <option value="sequential">sequential（逐层极省显存）</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- Modality-specific anti-OOM caps -->
+          <div class="form-grid-2" id="hubCapTextGroup">
+            <div class="form-field">
+              <label class="field-label" for="hubMaxModelLen">上下文长度上限 (<code>max_model_len</code>)</label>
+              <select class="input mono" id="hubMaxModelLen">
+                <option value="2048">2048 tokens（极省显存）</option>
+                <option value="4096">4096 tokens</option>
+                <option value="8192" selected>8192 tokens（推荐）</option>
+                <option value="16384">16384 tokens</option>
+                <option value="32768">32768 tokens（高显存消耗）</option>
+              </select>
+            </div>
+            <div class="form-field">
+              <label class="field-label" for="hubServedModelName">对外暴露模型 ID (<code>/v1/models</code>)</label>
+              <input type="text" class="input mono" id="hubServedModelName" placeholder="自动使用 repo_id 或模型名" />
+            </div>
+          </div>
+
+          <div class="form-grid-2 hidden" id="hubCapImageGroup">
+            <div class="form-field">
+              <label class="field-label" for="hubImageMaxRes">最大输出边长限制 (<code>max_resolution</code>)</label>
+              <select class="input mono" id="hubImageMaxRes">
+                <option value="512">512 px（极省显存）</option>
+                <option value="768">768 px</option>
+                <option value="1024" selected>1024 px（标准 1K）</option>
+                <option value="1280">1280 px</option>
+                <option value="1536">1536 px</option>
+                <option value="2048">2048 px（高显存）</option>
+              </select>
+            </div>
+            <div class="form-field">
+              <label class="field-label" for="hubServedModelNameImg">对外暴露模型 ID (<code>/v1/models</code>)</label>
+              <input type="text" class="input mono" id="hubServedModelNameImg" placeholder="自动使用 repo_id 或模型名" />
+            </div>
+          </div>
+
+          <div class="form-grid-3 hidden" id="hubCapVideoGroup">
+            <div class="form-field">
+              <label class="field-label" for="hubVideoMaxRes">最大视频边长 (<code>max_resolution</code>)</label>
+              <select class="input mono" id="hubVideoMaxRes">
+                <option value="480">480 px（轻量预览）</option>
+                <option value="512">512 px</option>
+                <option value="720" selected>720 px（推荐平衡）</option>
+                <option value="768">768 px</option>
+                <option value="1024">1024 px（高显存）</option>
+              </select>
+            </div>
+            <div class="form-field">
+              <label class="field-label" for="hubVideoMaxFrames">最大帧数上限 (<code>max_frames</code>)</label>
+              <select class="input mono" id="hubVideoMaxFrames">
+                <option value="17">17 帧（极省显存）</option>
+                <option value="25">25 帧</option>
+                <option value="33">33 帧</option>
+                <option value="49" selected>49 帧（推荐）</option>
+                <option value="65">65 帧</option>
+                <option value="81">81 帧（高显存）</option>
+                <option value="97">97 帧（仅 80GB+）</option>
+              </select>
+            </div>
+            <div class="form-field">
+              <label class="field-label" for="hubServedModelNameVid">对外暴露模型 ID</label>
+              <input type="text" class="input mono" id="hubServedModelNameVid" placeholder="自动使用 repo_id" />
+            </div>
+          </div>
+
+          <!-- Computed Safe Runtime Limits Preview -->
+          <div class="hub-safe-limits-box mono" id="hubSafeLimitsBox">
+            自动防 OOM 运行参数将在评估后生成…
+          </div>
+        </div>
+
+        <!-- Node Name, Token, Drive Cache & High-Mem -->
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label class="field-label" for="hubDeployNodeName">临时节点名称（独立节点，不写入配方市场）</label>
+            <input type="text" class="input mono" id="hubDeployNodeName" placeholder="hub-qwen2.5-7b-l4-01" />
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="hubDeployAutoIdle">闲置自动停机保护</label>
+            <select class="input" id="hubDeployAutoIdle">
+              <option value="30" selected>闲置 30 分钟后自动停机（推荐）</option>
+              <option value="60">闲置 60 分钟后自动停机</option>
+              <option value="120">闲置 120 分钟后自动停机</option>
+              <option value="0">关闭自动停机（手动管理）</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-field hub-token-field" id="hubDeployTokenRow">
+          <div class="field-row-head">
+            <label class="field-label" for="hubDeployToken" id="hubDeployTokenLabel">仓库访问 Token / API Key（可选）</label>
+            <span class="status-pill pill-busy hidden" id="hubTokenRequiredPill">受限模型建议填写 Token</span>
+          </div>
+          <input type="password" class="input mono" id="hubDeployToken" placeholder="hf_... / ModelScope Token / Civitai API Key（可选）" autocomplete="off" />
+          <span class="field-hint" id="hubDeployTokenHint">仅透传至当前临时节点权重拉取脚本，不落盘至配方市场。</span>
+        </div>
+
+        <div class="wizard-toggles">
+          <div class="wizard-toggle-row">
+            <div class="wizard-toggle-info">
+              <div class="wizard-toggle-title">Google Drive 权重缓存 (<code>drive_cache_enabled</code>)</div>
+              <div class="field-hint">缓存已下载权重至 Google Drive，后续重复部署同类模型时显著缩短冷启动耗时。</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="hubDeployDriveCache" />
+              <span class="switch-track"></span>
+              <span class="switch-label" id="hubDeployDriveCacheLabel">关闭</span>
+            </label>
+          </div>
+
+          <div class="wizard-toggle-row" id="hubDeployHighMemRow">
+            <div class="wizard-toggle-info">
+              <div class="wizard-toggle-title">高内存规格 (<code>--high-mem</code>)</div>
+              <div class="field-hint" id="hubDeployHighMemHint">仅 A100 / T4 可选；G4 / L4 / H100 为单一高内存规格，已自动锁定禁用。</div>
+            </div>
+            <label class="switch" id="hubDeployHighMemSwitch">
+              <input type="checkbox" id="hubDeployHighMem" />
+              <span class="switch-track"></span>
+              <span class="switch-label" id="hubDeployHighMemLabel">不可用</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Collapsed Expert Override Section -->
+        <details class="hub-expert-details" id="hubExpertOverrideDetails">
+          <summary class="hub-expert-summary">
+            <span>高级 · 专家强制覆盖</span>
+            <span class="field-hint">绕过显存不足硬拦截（仅限明确了解 OOM 风险的专家）</span>
+          </summary>
+          <div class="hub-expert-body">
+            <label class="hub-expert-check-row">
+              <input type="checkbox" id="hubAllowVramOverflow" />
+              <div>
+                <div class="hub-expert-check-title">我已了解显存超限风险，强制允许部署 (<code>allow_vram_overflow=true</code>)</div>
+                <div class="hub-expert-check-desc">警告：在预估显存超过所选 Colab GPU 可用容量时强制启动，极易触发 CUDA OutOfMemory 导致服务崩溃，并可能消耗不必要的 Compute Units (CU)。</div>
+              </div>
+            </label>
+          </div>
+        </details>
+      </div>
+
+      <div class="modal-foot">
+        <div class="cost-estimate">
+          <span class="cost-label" id="hubDeployVramVerdict">显存评估中…</span>
+          <span class="cost-value mono" id="hubDeployCostEstimate">-- CU/hr</span>
+        </div>
+        <div class="modal-foot-btns">
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+          <button type="button" class="btn btn-primary" id="btnHubConfirmDeploy">立即一键部署</button>
         </div>
       </div>
     </div>

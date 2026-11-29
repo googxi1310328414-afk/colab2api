@@ -308,10 +308,17 @@ async def fetch_node_health(
     extra_config: Optional[Dict[str, Any]] = None,
     timeout: float = 10.0,
 ) -> Dict[str, Any]:
-    """Check health & telemetry of a ComfyUI or Qwen-Image-2.1 worker node."""
+    """Check health & telemetry of a ComfyUI, Qwen/Diffusers Image, Video HTTP, or OpenAI HTTP node."""
     url = base_url.rstrip("/")
     t0 = time.perf_counter()
-    is_qwen = backend_type == "qwen_http" or recipe_id == "qwen-image-2.1"
+    btype = (backend_type or "comfyui").strip().lower()
+    rid = (recipe_id or "").strip().lower()
+    is_http_worker = btype in ("qwen_http", "video_http") or rid in (
+        "qwen-image-2.1",
+        "flux-2",
+        "hub-image-diffusers",
+        "hub-video-diffusers",
+    )
     result: Dict[str, Any] = {
         "online": False,
         "latency_ms": 0,
@@ -335,8 +342,14 @@ async def fetch_node_health(
             proxy_override=proxy_override,
             extra_config=extra_config,
         ) as client:
-            if is_qwen:
-                r_stats = await client.get(f"{url}/system_stats")
+            if is_http_worker:
+                r_stats, r_queue = await asyncio.gather(
+                    client.get(f"{url}/system_stats"),
+                    client.get(f"{url}/queue"),
+                    return_exceptions=True,
+                )
+                if isinstance(r_stats, Exception):
+                    raise r_stats
                 if r_stats.status_code == 200:
                     result.update(_parse_system_stats(r_stats.json()))
                     result["online"] = True
@@ -350,6 +363,17 @@ async def fetch_node_health(
                         result["online"] = True
                     else:
                         result["error"] = f"HTTP {r_health.status_code}"
+
+                if not isinstance(r_queue, Exception) and r_queue.status_code == 200:
+                    try:
+                        q = r_queue.json()
+                    except Exception:
+                        q = None
+                    if isinstance(q, dict):
+                        qr = q.get("queue_running", [])
+                        qp = q.get("queue_pending", [])
+                        result["queue_running"] = len(qr) if isinstance(qr, list) else int(qr or 0)
+                        result["queue_pending"] = len(qp) if isinstance(qp, list) else int(qp or 0)
             else:
                 r_stats, r_queue = await asyncio.gather(
                     client.get(f"{url}/system_stats"),
@@ -364,6 +388,13 @@ async def fetch_node_health(
                 else:
                     r_health = await client.get(f"{url}/health")
                     if r_health.status_code == 200:
+                        if "application/json" in r_health.headers.get("content-type", ""):
+                            try:
+                                data = r_health.json()
+                                if isinstance(data, dict):
+                                    result.update(_parse_system_stats(data))
+                            except Exception:
+                                pass
                         result["online"] = True
                     else:
                         result["error"] = f"HTTP {r_stats.status_code}"
@@ -380,6 +411,9 @@ async def fetch_node_health(
     finally:
         result["latency_ms"] = int((time.perf_counter() - t0) * 1000)
     return result
+
+
+probe_node_health = fetch_node_health
 
 
 async def upload_image_to_comfy(
@@ -868,3 +902,145 @@ async def call_qwen_edit(
         if r.status_code != 200:
             raise RuntimeError(f"Qwen /edit HTTP {r.status_code}: {r.text[:400]}")
         return _extract_images_from_response(r)
+
+
+# ---------------------------------------------------------------------------
+# Generic Diffusers Video HTTP Worker Client (`video_http`, port 8192)
+# ---------------------------------------------------------------------------
+
+
+async def call_video_http_start(
+    base_url: str,
+    *,
+    prompt: str,
+    model: str = "hub-video-diffusers",
+    width: int = 720,
+    height: int = 480,
+    frames: Optional[int] = None,
+    duration: Optional[float] = None,
+    fps: int = 16,
+    steps: Optional[int] = None,
+    cfg_scale: Optional[float] = None,
+    seed: int = -1,
+    negative_prompt: str = "",
+    first_frame: Optional[Tuple[str, bytes, str]] = None,
+    auth_token: Optional[str] = None,
+    proxy_override: Optional[str] = None,
+    extra_config: Optional[Dict[str, Any]] = None,
+    timeout: float = 60.0,
+) -> Dict[str, Any]:
+    """Start an async video generation job on a `video_http` worker (`POST /generate`)."""
+    url = base_url.rstrip("/")
+    payload: Dict[str, Any] = {
+        "prompt": prompt,
+        "model": model,
+        "width": int(width),
+        "height": int(height),
+        "fps": max(8, min(30, int(fps or 16))),
+        "seed": int(seed),
+        "negative_prompt": negative_prompt or "",
+    }
+    if frames is not None:
+        payload["frames"] = int(frames)
+        payload["num_frames"] = int(frames)
+    if duration is not None:
+        payload["duration"] = float(duration)
+    if steps is not None:
+        payload["steps"] = int(steps)
+        payload["num_inference_steps"] = int(steps)
+    if cfg_scale is not None:
+        payload["cfg_scale"] = float(cfg_scale)
+        payload["guidance_scale"] = float(cfg_scale)
+    if first_frame is not None:
+        _, raw_bytes, _ = first_frame
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        payload["first_frame_b64"] = b64
+        payload["image_b64"] = b64
+
+    async with make_httpx_client(
+        url,
+        timeout=timeout,
+        auth_token=auth_token,
+        proxy_override=proxy_override,
+        extra_config=extra_config,
+    ) as client:
+        r = await client.post(f"{url}/generate", json=payload)
+        if r.status_code != 200:
+            raise RuntimeError(f"Video HTTP /generate HTTP {r.status_code}: {r.text[:400]}")
+        data = r.json()
+        if not isinstance(data, dict) or not data.get("job_id"):
+            raise RuntimeError(f"Video HTTP /generate 响应缺少 job_id: {str(data)[:300]}")
+        return data
+
+
+async def call_video_http_poll(
+    base_url: str,
+    remote_job_id: str,
+    *,
+    auth_token: Optional[str] = None,
+    proxy_override: Optional[str] = None,
+    extra_config: Optional[Dict[str, Any]] = None,
+    timeout: float = 30.0,
+) -> Dict[str, Any]:
+    """Poll status/progress of a `video_http` job (`GET /jobs/{job_id}`)."""
+    url = base_url.rstrip("/")
+    async with make_httpx_client(
+        url,
+        timeout=timeout,
+        auth_token=auth_token,
+        proxy_override=proxy_override,
+        extra_config=extra_config,
+    ) as client:
+        r = await client.get(f"{url}/jobs/{remote_job_id}")
+        if r.status_code != 200:
+            raise RuntimeError(f"Video HTTP /jobs/{remote_job_id} HTTP {r.status_code}: {r.text[:400]}")
+        data = r.json()
+        if not isinstance(data, dict):
+            raise RuntimeError(f"Video HTTP /jobs/{remote_job_id} 响应格式非法")
+        return data
+
+
+async def call_video_http_download(
+    base_url: str,
+    remote_job_id: str,
+    *,
+    auth_token: Optional[str] = None,
+    proxy_override: Optional[str] = None,
+    extra_config: Optional[Dict[str, Any]] = None,
+    timeout: float = 180.0,
+) -> bytes:
+    """Download completed MP4 video bytes from a `video_http` worker (`GET /result/{job_id}`)."""
+    url = base_url.rstrip("/")
+    async with make_httpx_client(
+        url,
+        timeout=timeout,
+        auth_token=auth_token,
+        proxy_override=proxy_override,
+        extra_config=extra_config,
+    ) as client:
+        r = await client.get(f"{url}/result/{remote_job_id}")
+        if r.status_code != 200:
+            raise RuntimeError(f"Video HTTP /result/{remote_job_id} HTTP {r.status_code}: {r.text[:400]}")
+        return r.content
+
+
+async def call_video_http_cancel(
+    base_url: str,
+    remote_job_id: str,
+    *,
+    auth_token: Optional[str] = None,
+    proxy_override: Optional[str] = None,
+    extra_config: Optional[Dict[str, Any]] = None,
+    timeout: float = 15.0,
+) -> bool:
+    """Request cancellation of a `video_http` worker job (`POST /cancel/{job_id}`)."""
+    url = base_url.rstrip("/")
+    async with make_httpx_client(
+        url,
+        timeout=timeout,
+        auth_token=auth_token,
+        proxy_override=proxy_override,
+        extra_config=extra_config,
+    ) as client:
+        r = await client.post(f"{url}/cancel/{remote_job_id}")
+        return r.status_code == 200

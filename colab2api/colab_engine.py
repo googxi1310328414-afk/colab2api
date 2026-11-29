@@ -1810,23 +1810,37 @@ class ColabEngine:
         "vllm-openai": ("content/vllm_public_url.txt",),
         "minimax-h3": ("content/comfyui_public_url.txt",),
         "comfyui-base": ("content/comfyui_public_url.txt",),
+        "hub-llm-vllm": ("content/vllm_public_url.txt",),
+        "hub-llm-ollama": ("content/ollama_public_url.txt",),
+        "hub-image-diffusers": ("content/hub_image_public_url.txt",),
+        "hub-video-diffusers": ("content/hub_video_public_url.txt",),
     }
     _ALL_URL_FILES: Tuple[str, ...] = (
         "content/comfyui_public_url.txt",
         "content/qwen_public_url.txt",
         "content/flux2_public_url.txt",
         "content/vllm_public_url.txt",
+        "content/ollama_public_url.txt",
+        "content/hub_image_public_url.txt",
+        "content/hub_video_public_url.txt",
         "content/custom_public_url.txt",
     )
     _RECIPE_TOKEN_FILES: Dict[str, Tuple[str, ...]] = {
         "qwen-image-2.1": ("content/qwen_worker_token.txt",),
         "flux-2": ("content/flux2_worker_token.txt",),
         "vllm-openai": ("content/vllm_worker_token.txt",),
+        "hub-llm-vllm": ("content/vllm_worker_token.txt",),
+        "hub-llm-ollama": ("content/ollama_worker_token.txt",),
+        "hub-image-diffusers": ("content/hub_image_worker_token.txt",),
+        "hub-video-diffusers": ("content/hub_video_worker_token.txt",),
     }
     _ALL_TOKEN_FILES: Tuple[str, ...] = (
         "content/qwen_worker_token.txt",
         "content/flux2_worker_token.txt",
         "content/vllm_worker_token.txt",
+        "content/ollama_worker_token.txt",
+        "content/hub_image_worker_token.txt",
+        "content/hub_video_worker_token.txt",
         "content/worker_token.txt",
     )
 

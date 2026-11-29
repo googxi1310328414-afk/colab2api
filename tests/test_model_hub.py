@@ -2005,8 +2005,9 @@ class TestModelHubGen2Features(unittest.TestCase):
     def test_gen2_fits_gpu_budget_filter_and_bookmarks_lifecycle(self) -> None:
         # 1. fits_gpu filtering on ModelHubService (Ollama curated includes 70B & 3B)
         hub = ModelHubService()
-        res_t4 = asyncio.run(hub.search_models(q="", source="ollama", modality="all", fits_gpu="T4", limit=24))
-        res_g4 = asyncio.run(hub.search_models(q="", source="ollama", modality="all", fits_gpu="G4", limit=24))
+        with patch.object(hub, "_get_ollama_live_library", return_value=[]):
+            res_t4 = asyncio.run(hub.search_models(q="", source="ollama", modality="all", fits_gpu="T4", limit=60))
+            res_g4 = asyncio.run(hub.search_models(q="", source="ollama", modality="all", fits_gpu="G4", limit=60))
         self.assertEqual(res_t4["fits_gpu"], "T4")
         self.assertGreater(res_g4["total"], res_t4["total"])
         for card in res_t4["items"]:

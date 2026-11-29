@@ -251,11 +251,17 @@ export function createModelHubController(deps) {
     fitsGpu: "",
     sort: "popular",
     query: "",
+    page: 1,
+    pageSize: 48,
+    hasMore: false,
+    loadingMore: false,
     items: [],
     gpus: [],
     sourceStatuses: {},
     searching: false,
     searchSeq: 0,
+    searchAbortCtrl: null,
+    pendingTimer: null,
 
     // Gen 2: Bookmarks & Recent History
     bookmarks: [],
@@ -333,16 +339,20 @@ export function createModelHubController(deps) {
       const isStale = isObj ? Boolean(info.stale) : false;
       const isPending = isObj ? Boolean(info.pending) : false;
       const isCached = isObj ? Boolean(info.cached) : false;
+      const isUnsupported = isObj ? Boolean(info.unsupported_modality) : false;
       const errMsg = isObj ? info.error || info.message || info.note || "" : "";
       const count = isObj && typeof info.count === "number" ? info.count : null;
+      const totalAvail = isObj && typeof info.total_available === "number" && info.total_available > 0 ? info.total_available : null;
       const ms = isObj && typeof info.latency_ms === "number" ? `${Math.round(info.latency_ms)}ms` : "";
       const label = SOURCE_META[site].label;
-      const countText = count !== null ? ` (${count} 项)` : "";
+      const countText = count !== null ? ` (${count} 项${totalAvail ? ` / 库内约 ${totalAvail.toLocaleString()} 模型` : ""})` : "";
       const pendingText = isPending ? "，后台仍在加载，稍后自动刷新" : "";
 
-      // Degraded states (stale cache / curated fallback) still show results, so they are amber;
-      // red is reserved for a failed site with nothing to show.
-      if (isStale) {
+      // Unsupported modality pairs (e.g., Civitai + Text, Ollama + Image/Video) are expected & non-error.
+      if (isUnsupported) {
+        dot.className = "status-dot";
+        dot.title = `${label}: ${info.note || "不包含当前筛选模态"}`;
+      } else if (isStale) {
         const ageText = formatHubAge(Number(info.stale_age_sec || 0));
         dot.className = "status-dot dot-amber";
         dot.title = `${label}: 实时请求失败，暂用 ${ageText}前的结果${countText}${errMsg ? ` · ${errMsg}` : ""}`;
@@ -365,8 +375,13 @@ export function createModelHubController(deps) {
     const noticeText = $("hubSiteStatusNoticeText");
     if (notice && noticeText) {
       if (degradedMessages.length) {
-        noticeText.innerHTML = `<strong>站点源状态提示：</strong><span>${escapeHtml(degradedMessages.join(" ｜ "))}</span>`;
+        noticeText.innerHTML = `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;width:100%;">
+            <div><strong>站点源状态提示：</strong><span>${escapeHtml(degradedMessages.join(" ｜ "))}</span></div>
+            <button type="button" class="btn btn-xs btn-secondary" id="btnHubNoticeForceRetry">重试实时拉取</button>
+          </div>`;
         notice.classList.remove("hidden");
+        $("btnHubNoticeForceRetry")?.addEventListener("click", () => loadHubSearch(false, { refresh: true }));
       } else {
         notice.classList.add("hidden");
       }
@@ -387,6 +402,8 @@ export function createModelHubController(deps) {
         </div>`
       )
       .join("");
+    const loadMoreBar = $("hubLoadMoreBar");
+    if (loadMoreBar) loadMoreBar.classList.add("hidden");
   }
 
   // A site slower than the server-side per-site deadline keeps loading in the background; re-query
@@ -395,36 +412,97 @@ export function createModelHubController(deps) {
   const HUB_PENDING_RELOAD_MAX = 2;
 
   function scheduleHubPendingReload(seq, sources, autoReloads) {
+    if (mh.pendingTimer) {
+      clearTimeout(mh.pendingTimer);
+      mh.pendingTimer = null;
+    }
     const pending = Object.values(sources || {}).some((s) => s && typeof s === "object" && s.pending);
     if (!pending || autoReloads >= HUB_PENDING_RELOAD_MAX) return;
-    setTimeout(() => {
-      if (seq !== mh.searchSeq) return; // another search started meanwhile
+    mh.pendingTimer = setTimeout(() => {
+      mh.pendingTimer = null;
+      if (seq !== mh.searchSeq || mh.page > 1) return; // another search or pagination started meanwhile
       loadHubSearch(true, { autoReloads: autoReloads + 1 });
     }, HUB_PENDING_RELOAD_DELAY_MS);
   }
 
+  function renderLoadMoreBar() {
+    const bar = $("hubLoadMoreBar");
+    const info = $("hubLoadMoreInfo");
+    const btn = $("btnHubLoadMore");
+    if (!bar || !info || !btn) return;
+
+    if (!mh.items.length) {
+      bar.classList.add("hidden");
+      return;
+    }
+
+    if (mh.hasMore || mh.loadingMore) {
+      bar.classList.remove("hidden");
+      info.textContent = `当前已加载 ${mh.items.length} 个模型（第 ${mh.page} 页 · 每页 ${mh.pageSize} 个）`;
+      btn.disabled = mh.loadingMore;
+      btn.classList.remove("hidden");
+      btn.textContent = mh.loadingMore ? "正在加载更多模型…" : `加载更多模型 (+${mh.pageSize})`;
+    } else if (mh.page > 1) {
+      bar.classList.remove("hidden");
+      info.textContent = `已加载当前条件下的全部 ${mh.items.length} 个模型`;
+      btn.classList.add("hidden");
+    } else {
+      bar.classList.add("hidden");
+    }
+  }
+
   async function loadHubSearch(silent = false, opts = {}) {
-    const seq = ++mh.searchSeq;
+    const isAppend = Boolean(opts?.append);
+    const isRefresh = Boolean(opts?.refresh);
     const autoReloads = Number(opts?.autoReloads || 0);
-    mh.searching = true;
-    if (!mh.items.length || !silent) {
-      renderSearchSkeleton();
+
+    if (isAppend) {
+      if (mh.loadingMore || mh.searching || !mh.hasMore) return;
+    } else {
+      if (mh.pendingTimer) {
+        clearTimeout(mh.pendingTimer);
+        mh.pendingTimer = null;
+      }
+      // Cancel any previous in-flight page-1 fetch so rapid tab/filter switches never flood the proxy.
+      if (mh.searchAbortCtrl) {
+        try { mh.searchAbortCtrl.abort(); } catch (_) {}
+      }
+    }
+
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    mh.searchAbortCtrl = ctrl;
+
+    const seq = ++mh.searchSeq;
+    const targetPage = isAppend ? mh.page + 1 : 1;
+    if (isAppend) {
+      mh.loadingMore = true;
+      renderLoadMoreBar();
+    } else {
+      mh.searching = true;
+      mh.page = 1;
+      if (!mh.items.length || !silent) {
+        renderSearchSkeleton();
+      }
     }
     const summaryEl = $("hubResultSummary");
-    if (summaryEl) summaryEl.textContent = "检索中…";
+    if (summaryEl && !isAppend) {
+      summaryEl.textContent = isRefresh ? "正在强制拉取实时数据…" : "检索中…";
+    }
 
     try {
       const qs = new URLSearchParams({
         source: mh.source,
         modality: mh.modality,
         sort: mh.sort,
-        limit: "24",
+        limit: String(mh.pageSize || 48),
+        page: String(targetPage),
       });
       if (mh.query.trim()) qs.set("q", mh.query.trim());
       if (mh.fitsGpu) qs.set("fits_gpu", mh.fitsGpu);
-      if (opts?.refresh) qs.set("refresh", "1");
+      if (isRefresh) qs.set("refresh", "1");
 
-      const data = await apiFetch(`/admin/api/hub/search?${qs.toString()}`);
+      const fetchOpts = ctrl ? { signal: ctrl.signal } : {};
+      const data = await apiFetch(`/admin/api/hub/search?${qs.toString()}`, fetchOpts);
       if (seq !== mh.searchSeq) return;
 
       mh.loadedOnce = true;
@@ -438,33 +516,64 @@ export function createModelHubController(deps) {
         : Array.isArray(data)
         ? data
         : [];
-      mh.items = items;
+
+      if (isAppend) {
+        const seen = new Set(mh.items.map((c) => c.id || `${c.source}:${c.repo_id}`));
+        let added = 0;
+        for (const item of items) {
+          const cid = item.id || `${item.source}:${item.repo_id}`;
+          if (!seen.has(cid)) {
+            seen.add(cid);
+            mh.items.push(item);
+            added += 1;
+          }
+        }
+        mh.page = targetPage;
+        mh.hasMore = Boolean(data?.has_more) && added > 0;
+      } else {
+        mh.items = items;
+        mh.page = 1;
+        mh.hasMore = Boolean(data?.has_more);
+      }
 
       updateSiteStatusIndicators(data?.sources || {});
       renderHubGrid();
-      scheduleHubPendingReload(seq, data?.sources || {}, autoReloads);
-    } catch (err) {
-      if (seq !== mh.searchSeq) return;
-      if (summaryEl) summaryEl.textContent = "检索失败";
-      if (!silent && err.status !== 401) {
-        toast(`加载开源模型广场失败：${err.message}`, "err");
+      if (!isAppend) {
+        scheduleHubPendingReload(seq, data?.sources || {}, autoReloads);
       }
-      const grid = $("hubModelsGrid");
-      if (grid) {
-        grid.innerHTML = `
-          <div class="panel" style="grid-column: 1 / -1;">
-            <div class="empty-block">
-              <h3>开源模型广场暂时加载失败</h3>
-              <p>${escapeHtml(err.message || "网络异常或后端服务未就绪")}</p>
-              <div style="margin-top:10px;">
-                <button type="button" class="btn btn-sm btn-primary" id="btnHubRetryLoad">重试加载</button>
+    } catch (err) {
+      if (err?.name === "AbortError" || seq !== mh.searchSeq) return;
+      if (isAppend) {
+        if (err.status !== 401) {
+          toast(`加载更多模型失败：${err.message}`, "err");
+        }
+      } else {
+        if (summaryEl) summaryEl.textContent = "检索失败";
+        if (!silent && err.status !== 401) {
+          toast(`加载开源模型广场失败：${err.message}`, "err");
+        }
+        const grid = $("hubModelsGrid");
+        if (grid) {
+          grid.innerHTML = `
+            <div class="panel" style="grid-column: 1 / -1;">
+              <div class="empty-block">
+                <h3>开源模型广场暂时加载失败</h3>
+                <p>${escapeHtml(err.message || "网络异常或后端服务未就绪")}</p>
+                <div style="margin-top:10px;">
+                  <button type="button" class="btn btn-sm btn-primary" id="btnHubRetryLoad">重试加载</button>
+                </div>
               </div>
-            </div>
-          </div>`;
-        $("btnHubRetryLoad")?.addEventListener("click", () => loadHubSearch(false, { refresh: true }));
+            </div>`;
+          $("btnHubRetryLoad")?.addEventListener("click", () => loadHubSearch(false, { refresh: true }));
+        }
       }
     } finally {
-      if (seq === mh.searchSeq) mh.searching = false;
+      if (seq === mh.searchSeq) {
+        mh.searching = false;
+        mh.loadingMore = false;
+        if (mh.searchAbortCtrl === ctrl) mh.searchAbortCtrl = null;
+        renderLoadMoreBar();
+      }
     }
   }
 
@@ -476,22 +585,37 @@ export function createModelHubController(deps) {
     const srcLabel = mh.source === "all" ? "全部 4 站点" : SOURCE_META[mh.source]?.label || mh.source;
     const modLabel = mh.modality === "all" ? "全模态" : MODALITY_META[mh.modality]?.label || mh.modality;
     const gpuLabel = mh.fitsGpu ? ` · 适配 ${mh.fitsGpu}` : "";
+    const moreHint = mh.hasMore ? "（可加载更多）" : "";
     if (summaryEl) {
-      summaryEl.textContent = `共 ${mh.items.length} 个模型 · ${srcLabel} · ${modLabel}${gpuLabel}`;
+      summaryEl.textContent = `已展示 ${mh.items.length} 个模型${moreHint} · ${srcLabel} · ${modLabel}${gpuLabel}`;
     }
 
     if (!mh.items.length) {
+      const unsupInfo = mh.source !== "all" ? mh.sourceStatuses?.[mh.source] : null;
+      const isUnsupported = Boolean(unsupInfo?.unsupported_modality);
+      const emptyTitle = isUnsupported
+        ? `${SOURCE_META[mh.source]?.label || mh.source} 不包含当前筛选模态`
+        : "未找到匹配的开源模型";
+      const emptyDesc = isUnsupported
+        ? `${unsupInfo?.note || "该站点专注特定模态模型"}。可点击下方按钮切回「全模态」或查看「全部站点」。`
+        : "可切换站点/模态/GPU 预算筛选条件、更换关键词，或在上方「直连解析」输入框直接粘贴 HuggingFace / ModelScope / Civitai / Ollama 模型链接或 ID。";
       grid.innerHTML = `
         <div class="panel" style="grid-column: 1 / -1;">
           <div class="empty-block">
-            <h3>未找到匹配的开源模型</h3>
-            <p>可切换站点/模态/GPU 预算筛选条件、更换关键词，或在上方「直连解析」输入框直接粘贴 HuggingFace / ModelScope / Civitai / Ollama 模型链接或 ID。</p>
+            <h3>${escapeHtml(emptyTitle)}</h3>
+            <p>${escapeHtml(emptyDesc)}</p>
             <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:10px;">
+              ${isUnsupported ? `<button type="button" class="btn btn-sm btn-primary" id="btnHubSwitchAllModality">切回全模态</button>` : ""}
               <button type="button" class="btn btn-sm btn-secondary" id="btnHubResetFilters">重置筛选</button>
-              <button type="button" class="btn btn-sm btn-primary" id="btnHubFocusInspect">直接粘贴模型链接</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="btnHubFocusInspect">直接粘贴模型链接</button>
             </div>
           </div>
         </div>`;
+      $("btnHubSwitchAllModality")?.addEventListener("click", () => {
+        mh.modality = "all";
+        syncToolbarActiveStates();
+        loadHubSearch(false);
+      });
       $("btnHubResetFilters")?.addEventListener("click", () => {
         mh.source = "all";
         mh.modality = "all";
@@ -504,6 +628,7 @@ export function createModelHubController(deps) {
       $("btnHubFocusInspect")?.addEventListener("click", () => {
         $("hubInspectInput")?.focus();
       });
+      renderLoadMoreBar();
       return;
     }
 
@@ -653,6 +778,8 @@ export function createModelHubController(deps) {
         if (item) toggleBookmarkStar(item, null);
       });
     });
+
+    renderLoadMoreBar();
   }
 
   function syncToolbarActiveStates() {
@@ -2610,6 +2737,12 @@ export function createModelHubController(deps) {
       mh.sort = e.target.value || "popular";
       loadHubSearch(false);
     });
+    $("hubPageSizeSelect")?.addEventListener("change", (e) => {
+      const sz = parseInt(e.target.value || "48", 10);
+      mh.pageSize = Number.isFinite(sz) && sz >= 12 ? sz : 48;
+      loadHubSearch(false);
+    });
+    $("btnHubLoadMore")?.addEventListener("click", () => loadHubSearch(true, { append: true }));
 
     // Direct URL / Repo ID Parser Bar
     $("btnHubInspect")?.addEventListener("click", () => runDirectInspect());

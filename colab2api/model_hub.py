@@ -334,6 +334,182 @@ OLLAMA_CURATED_CATALOG: List[Dict[str, Any]] = [
         "likes": 8900,
         "tags": ["ollama", "gguf", "embedding"],
     },
+    {
+        "repo_id": "qwen3:0.6b",
+        "name": "Qwen3 0.6B",
+        "author": "Alibaba Qwen",
+        "description": "超微型 Qwen3 0.6B 端侧极速思考模型（约 520MB，任意 GPU 秒级冷启）",
+        "param_billions": 0.6,
+        "weight_bytes": int(0.52 * 1024**3),
+        "downloads": 1850000,
+        "likes": 5100,
+        "tags": ["ollama", "gguf", "qwen3", "lightweight"],
+    },
+    {
+        "repo_id": "qwen3:1.7b",
+        "name": "Qwen3 1.7B",
+        "author": "Alibaba Qwen",
+        "description": "轻量 Qwen3 1.7B 推理模型（约 1.4GB，T4 极速低延迟）",
+        "param_billions": 1.7,
+        "weight_bytes": int(1.4 * 1024**3),
+        "downloads": 2150000,
+        "likes": 5600,
+        "tags": ["ollama", "gguf", "qwen3", "lightweight"],
+    },
+    {
+        "repo_id": "qwen3:30b-a3b",
+        "name": "Qwen3 30B-A3B MoE",
+        "author": "Alibaba Qwen",
+        "description": "Qwen3 30B 稀疏混合专家模型（仅激活 3B 参数，Q4 约 18.6GB，L4/A100 高速推理）",
+        "param_billions": 30.5,
+        "weight_bytes": int(18.6 * 1024**3),
+        "downloads": 2650000,
+        "likes": 8400,
+        "tags": ["ollama", "gguf", "qwen3", "moe", "reasoning"],
+    },
+    {
+        "repo_id": "qwen2.5:1.5b",
+        "name": "Qwen2.5 1.5B",
+        "author": "Alibaba Qwen",
+        "description": "轻量 Qwen2.5 1.5B 多语言助手（约 986MB，极低显存消耗）",
+        "param_billions": 1.5,
+        "weight_bytes": int(0.99 * 1024**3),
+        "downloads": 5100000,
+        "likes": 6200,
+        "tags": ["ollama", "gguf", "qwen2.5", "lightweight"],
+    },
+    {
+        "repo_id": "qwen2.5:14b",
+        "name": "Qwen2.5 14B",
+        "author": "Alibaba Qwen",
+        "description": "Qwen2.5 14B 中型全能对话与结构化指令模型（Q4_K_M 约 9.0GB，L4 畅跑）",
+        "param_billions": 14.8,
+        "weight_bytes": int(9.0 * 1024**3),
+        "downloads": 6200000,
+        "likes": 8700,
+        "tags": ["ollama", "gguf", "qwen2.5", "chat"],
+    },
+    {
+        "repo_id": "qwen2.5:32b",
+        "name": "Qwen2.5 32B",
+        "author": "Alibaba Qwen",
+        "description": "Qwen2.5 32B 高精度长文本中文旗舰（Q4_K_M 约 19.8GB）",
+        "param_billions": 32.8,
+        "weight_bytes": int(19.8 * 1024**3),
+        "downloads": 4300000,
+        "likes": 7900,
+        "tags": ["ollama", "gguf", "qwen2.5", "chat"],
+    },
+    {
+        "repo_id": "qwen2.5-coder:14b",
+        "name": "Qwen2.5-Coder 14B",
+        "author": "Alibaba Qwen",
+        "description": "高性价比 14B 代码生成与重构模型（Q4_K_M 约 9.0GB，L4 推荐）",
+        "param_billions": 14.8,
+        "weight_bytes": int(9.0 * 1024**3),
+        "downloads": 4100000,
+        "likes": 7300,
+        "tags": ["ollama", "gguf", "code", "qwen2.5"],
+    },
+    {
+        "repo_id": "deepseek-r1:1.5b",
+        "name": "DeepSeek-R1 1.5B",
+        "author": "DeepSeek",
+        "description": "DeepSeek-R1 1.5B 轻量思维链推理模型（约 1.1GB，T4 秒级响应）",
+        "param_billions": 1.5,
+        "weight_bytes": int(1.1 * 1024**3),
+        "downloads": 11200000,
+        "likes": 12600,
+        "tags": ["ollama", "gguf", "deepseek", "reasoning", "lightweight"],
+    },
+    {
+        "repo_id": "deepseek-r1:8b",
+        "name": "DeepSeek-R1 8B",
+        "author": "DeepSeek",
+        "description": "DeepSeek-R1 Llama-8B 蒸馏推理模型（Q4_K_M 约 4.9GB，T4/L4 畅跑）",
+        "param_billions": 8.0,
+        "weight_bytes": int(4.9 * 1024**3),
+        "downloads": 14800000,
+        "likes": 15900,
+        "tags": ["ollama", "gguf", "deepseek", "reasoning"],
+    },
+    {
+        "repo_id": "gemma3:1b",
+        "name": "Gemma 3 1B",
+        "author": "Google",
+        "description": "Google Gemma 3 1B 超轻量端侧对话模型（约 815MB）",
+        "param_billions": 1.0,
+        "weight_bytes": int(0.82 * 1024**3),
+        "downloads": 3800000,
+        "likes": 6900,
+        "tags": ["ollama", "gguf", "gemma3", "lightweight"],
+    },
+    {
+        "repo_id": "gemma3:4b",
+        "name": "Gemma 3 4B",
+        "author": "Google",
+        "description": "Google Gemma 3 4B 图文多模态理解与对话模型（约 3.3GB，T4 畅跑）",
+        "param_billions": 4.3,
+        "weight_bytes": int(3.3 * 1024**3),
+        "downloads": 6100000,
+        "likes": 8800,
+        "tags": ["ollama", "gguf", "gemma3", "vision"],
+    },
+    {
+        "repo_id": "mistral-nemo:12b",
+        "name": "Mistral Nemo 12B",
+        "author": "Mistral AI",
+        "description": "Mistral 与 NVIDIA 联合训练 12B 128K 长上下文模型（约 7.1GB）",
+        "param_billions": 12.2,
+        "weight_bytes": int(7.1 * 1024**3),
+        "downloads": 5300000,
+        "likes": 7600,
+        "tags": ["ollama", "gguf", "mistral", "chat"],
+    },
+    {
+        "repo_id": "mistral-small3.1:24b",
+        "name": "Mistral Small 3.1 24B",
+        "author": "Mistral AI",
+        "description": "Mistral Small 3.1 24B 视觉与函数调用主力模型（约 15.0GB，L4 24GB 适用）",
+        "param_billions": 24.0,
+        "weight_bytes": int(15.0 * 1024**3),
+        "downloads": 2700000,
+        "likes": 6500,
+        "tags": ["ollama", "gguf", "mistral", "tools", "vision"],
+    },
+    {
+        "repo_id": "phi4-mini:3.8b",
+        "name": "Phi-4 Mini 3.8B",
+        "author": "Microsoft",
+        "description": "Microsoft Phi-4 Mini 3.8B 轻量推理与工具调用模型（约 2.5GB）",
+        "param_billions": 3.8,
+        "weight_bytes": int(2.5 * 1024**3),
+        "downloads": 2900000,
+        "likes": 5900,
+        "tags": ["ollama", "gguf", "phi4", "lightweight"],
+    },
+    {
+        "repo_id": "glm4:9b",
+        "name": "GLM-4 9B",
+        "author": "Zhipu AI",
+        "description": "智谱清言 GLM-4 9B 中文长上下文与工具调用模型（约 5.5GB）",
+        "param_billions": 9.4,
+        "weight_bytes": int(5.5 * 1024**3),
+        "downloads": 2400000,
+        "likes": 6100,
+        "tags": ["ollama", "gguf", "glm4", "chinese"],
+    },
+    {
+        "repo_id": "bge-m3:latest",
+        "name": "BGE-M3 Embedding",
+        "author": "BAAI",
+        "description": "智源研究院 BGE-M3 多语言密集/稀疏检索向量模型（约 1.2GB）",
+        "param_billions": 0.56,
+        "weight_bytes": int(1.2 * 1024**3),
+        "downloads": 6800000,
+        "likes": 7700,
+        "tags": ["ollama", "gguf", "embedding", "multilingual"],
+    },
 ]
 
 _HF_FALLBACK_CATALOG: List[Dict[str, Any]] = [
@@ -351,6 +527,32 @@ _HF_FALLBACK_CATALOG: List[Dict[str, Any]] = [
         "tags": ["text-generation", "qwen3", "safetensors"],
     },
     {
+        "repo_id": "Qwen/Qwen3-14B",
+        "name": "Qwen3-14B",
+        "author": "Qwen",
+        "description": "通义千问 Qwen3-14B 旗舰思考与指令模型（推荐 FP8/INT4 或 A100/G4）",
+        "pipeline_tag": "text-generation",
+        "param_billions": 14.8,
+        "weight_bytes": int(29.6 * 1024**3),
+        "downloads": 2450000,
+        "likes": 3800,
+        "gated": False,
+        "tags": ["text-generation", "qwen3", "safetensors"],
+    },
+    {
+        "repo_id": "Qwen/Qwen3-32B",
+        "name": "Qwen3-32B",
+        "author": "Qwen",
+        "description": "通义千问 Qwen3-32B 单卡旗舰开源模型（推荐 A100 80GB / G4 96GB）",
+        "pipeline_tag": "text-generation",
+        "param_billions": 32.8,
+        "weight_bytes": int(65.5 * 1024**3),
+        "downloads": 1900000,
+        "likes": 4100,
+        "gated": False,
+        "tags": ["text-generation", "qwen3", "safetensors"],
+    },
+    {
         "repo_id": "Qwen/Qwen2.5-7B-Instruct",
         "name": "Qwen2.5-7B-Instruct",
         "author": "Qwen",
@@ -362,6 +564,19 @@ _HF_FALLBACK_CATALOG: List[Dict[str, Any]] = [
         "likes": 6200,
         "gated": False,
         "tags": ["text-generation", "qwen2.5", "safetensors"],
+    },
+    {
+        "repo_id": "Qwen/Qwen2.5-Coder-7B-Instruct",
+        "name": "Qwen2.5-Coder-7B-Instruct",
+        "author": "Qwen",
+        "description": "Qwen2.5 7B 专业编程指令模型（vLLM 原生高速代码补全）",
+        "pipeline_tag": "text-generation",
+        "param_billions": 7.6,
+        "weight_bytes": int(15.2 * 1024**3),
+        "downloads": 3600000,
+        "likes": 4300,
+        "gated": False,
+        "tags": ["text-generation", "qwen2.5", "code"],
     },
     {
         "repo_id": "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
@@ -377,6 +592,32 @@ _HF_FALLBACK_CATALOG: List[Dict[str, Any]] = [
         "tags": ["text-generation", "deepseek", "reasoning"],
     },
     {
+        "repo_id": "meta-llama/Llama-3.1-8B-Instruct",
+        "name": "Llama-3.1-8B-Instruct",
+        "author": "meta-llama",
+        "description": "Meta Llama 3.1 8B 128K 指令模型（需 HF Token 授权）",
+        "pipeline_tag": "text-generation",
+        "param_billions": 8.0,
+        "weight_bytes": int(16.0 * 1024**3),
+        "downloads": 9800000,
+        "likes": 8900,
+        "gated": True,
+        "tags": ["text-generation", "llama3", "safetensors"],
+    },
+    {
+        "repo_id": "google/gemma-3-12b-it",
+        "name": "Gemma-3-12B-IT",
+        "author": "google",
+        "description": "Google Gemma 3 12B 指令与多模态模型（L4 FP8 / A100 BF16）",
+        "pipeline_tag": "text-generation",
+        "param_billions": 12.2,
+        "weight_bytes": int(24.4 * 1024**3),
+        "downloads": 2700000,
+        "likes": 4900,
+        "gated": True,
+        "tags": ["text-generation", "gemma3", "safetensors"],
+    },
+    {
         "repo_id": "black-forest-labs/FLUX.1-schnell",
         "name": "FLUX.1-schnell",
         "author": "black-forest-labs",
@@ -390,6 +631,32 @@ _HF_FALLBACK_CATALOG: List[Dict[str, Any]] = [
         "tags": ["diffusers", "text-to-image", "flux"],
     },
     {
+        "repo_id": "black-forest-labs/FLUX.1-dev",
+        "name": "FLUX.1-dev",
+        "author": "black-forest-labs",
+        "description": "FLUX.1 旗舰 12B 开源文生图基座（超高细节与构图表现，需 HF Token）",
+        "pipeline_tag": "text-to-image",
+        "param_billions": 12.0,
+        "weight_bytes": int(23.8 * 1024**3),
+        "downloads": 7400000,
+        "likes": 12100,
+        "gated": True,
+        "tags": ["diffusers", "text-to-image", "flux"],
+    },
+    {
+        "repo_id": "stabilityai/sdxl-turbo",
+        "name": "SDXL Turbo",
+        "author": "stabilityai",
+        "description": "1-4 步实时极速 SDXL 文生图模型（仅 6.8GB，T4 秒级出图）",
+        "pipeline_tag": "text-to-image",
+        "param_billions": 3.5,
+        "weight_bytes": int(6.8 * 1024**3),
+        "downloads": 9200000,
+        "likes": 8500,
+        "gated": False,
+        "tags": ["diffusers", "text-to-image", "sdxl", "turbo"],
+    },
+    {
         "repo_id": "stabilityai/stable-diffusion-xl-base-1.0",
         "name": "SDXL Base 1.0",
         "author": "stabilityai",
@@ -401,6 +668,19 @@ _HF_FALLBACK_CATALOG: List[Dict[str, Any]] = [
         "likes": 11200,
         "gated": False,
         "tags": ["diffusers", "text-to-image", "sdxl"],
+    },
+    {
+        "repo_id": "Qwen/Qwen-Image",
+        "name": "Qwen-Image",
+        "author": "Qwen",
+        "description": "通义千问 20B 精准中英文字体排版文生图大模型（L4 Offload / A100 全量）",
+        "pipeline_tag": "text-to-image",
+        "param_billions": 20.0,
+        "weight_bytes": int(24.0 * 1024**3),
+        "downloads": 1850000,
+        "likes": 5900,
+        "gated": False,
+        "tags": ["diffusers", "text-to-image", "qwen-image"],
     },
     {
         "repo_id": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
@@ -441,6 +721,32 @@ _HF_FALLBACK_CATALOG: List[Dict[str, Any]] = [
         "gated": False,
         "tags": ["diffusers", "text-to-video", "ltx-video"],
     },
+    {
+        "repo_id": "THUDM/CogVideoX-5b",
+        "name": "CogVideoX-5B",
+        "author": "THUDM",
+        "description": "智谱 CogVideoX 5B 高质量长镜头开源文生视频模型",
+        "pipeline_tag": "text-to-video",
+        "param_billions": 5.0,
+        "weight_bytes": int(14.5 * 1024**3),
+        "downloads": 1420000,
+        "likes": 3900,
+        "gated": False,
+        "tags": ["diffusers", "text-to-video", "cogvideo"],
+    },
+    {
+        "repo_id": "tencent/HunyuanVideo",
+        "name": "HunyuanVideo",
+        "author": "tencent",
+        "description": "腾讯混元 13B 电影级开源文生视频大模型（推荐 A100/H100/G4）",
+        "pipeline_tag": "text-to-video",
+        "param_billions": 13.0,
+        "weight_bytes": int(26.0 * 1024**3),
+        "downloads": 1280000,
+        "likes": 5100,
+        "gated": False,
+        "tags": ["diffusers", "text-to-video", "hunyuanvideo"],
+    },
 ]
 
 _MODELSCOPE_FALLBACK_CATALOG: List[Dict[str, Any]] = [
@@ -457,6 +763,30 @@ _MODELSCOPE_FALLBACK_CATALOG: List[Dict[str, Any]] = [
         "tags": ["modelscope", "qwen3", "text-generation"],
     },
     {
+        "repo_id": "Qwen/Qwen3-14B",
+        "name": "Qwen3-14B (魔搭)",
+        "author": "Qwen",
+        "description": "魔搭社区官方 Qwen3-14B，支持思考/非思考双模式",
+        "pipeline_tag": "text-generation",
+        "param_billions": 14.8,
+        "weight_bytes": int(29.6 * 1024**3),
+        "downloads": 1420000,
+        "likes": 3400,
+        "tags": ["modelscope", "qwen3", "text-generation"],
+    },
+    {
+        "repo_id": "Qwen/Qwen3-32B",
+        "name": "Qwen3-32B (魔搭)",
+        "author": "Qwen",
+        "description": "魔搭社区官方 Qwen3-32B 旗舰开源模型，A100/G4 极速部署",
+        "pipeline_tag": "text-generation",
+        "param_billions": 32.8,
+        "weight_bytes": int(65.5 * 1024**3),
+        "downloads": 1180000,
+        "likes": 3100,
+        "tags": ["modelscope", "qwen3", "text-generation"],
+    },
+    {
         "repo_id": "Qwen/Qwen2.5-7B-Instruct",
         "name": "Qwen2.5-7B-Instruct (魔搭)",
         "author": "Qwen",
@@ -469,6 +799,18 @@ _MODELSCOPE_FALLBACK_CATALOG: List[Dict[str, Any]] = [
         "tags": ["modelscope", "qwen2.5", "text-generation"],
     },
     {
+        "repo_id": "Qwen/Qwen2.5-Coder-7B-Instruct",
+        "name": "Qwen2.5-Coder-7B (魔搭)",
+        "author": "Qwen",
+        "description": "魔搭官方 7B 编程与代码补全指令模型，L4 24GB 流畅常驻",
+        "pipeline_tag": "text-generation",
+        "param_billions": 7.6,
+        "weight_bytes": int(15.2 * 1024**3),
+        "downloads": 2150000,
+        "likes": 3700,
+        "tags": ["modelscope", "qwen2.5", "code", "text-generation"],
+    },
+    {
         "repo_id": "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
         "name": "DeepSeek-R1-Distill-Qwen-7B (魔搭)",
         "author": "deepseek-ai",
@@ -478,6 +820,18 @@ _MODELSCOPE_FALLBACK_CATALOG: List[Dict[str, Any]] = [
         "weight_bytes": int(15.2 * 1024**3),
         "downloads": 3100000,
         "likes": 4800,
+        "tags": ["modelscope", "deepseek", "reasoning"],
+    },
+    {
+        "repo_id": "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
+        "name": "DeepSeek-R1-Distill-Qwen-14B (魔搭)",
+        "author": "deepseek-ai",
+        "description": "DeepSeek-R1 14B 强推理蒸馏版，魔搭高速拉取",
+        "pipeline_tag": "text-generation",
+        "param_billions": 14.8,
+        "weight_bytes": int(29.5 * 1024**3),
+        "downloads": 2600000,
+        "likes": 4400,
         "tags": ["modelscope", "deepseek", "reasoning"],
     },
     {
@@ -505,6 +859,30 @@ _MODELSCOPE_FALLBACK_CATALOG: List[Dict[str, Any]] = [
         "tags": ["modelscope", "diffusers", "text-to-image", "qwen-image"],
     },
     {
+        "repo_id": "AI-ModelScope/stable-diffusion-xl-base-1.0",
+        "name": "SDXL Base 1.0 (魔搭)",
+        "author": "AI-ModelScope",
+        "description": "魔搭镜像 SDXL 1.0 经典 1024px 文生图基座（T4/L4 全量畅跑）",
+        "pipeline_tag": "text-to-image",
+        "param_billions": 3.5,
+        "weight_bytes": int(6.9 * 1024**3),
+        "downloads": 2350000,
+        "likes": 3200,
+        "tags": ["modelscope", "diffusers", "text-to-image", "sdxl"],
+    },
+    {
+        "repo_id": "AI-ModelScope/sdxl-turbo",
+        "name": "SDXL Turbo (魔搭)",
+        "author": "AI-ModelScope",
+        "description": "魔搭镜像 1-4 步极速出图 SDXL Turbo（T4 16GB 秒级生成）",
+        "pipeline_tag": "text-to-image",
+        "param_billions": 3.5,
+        "weight_bytes": int(6.8 * 1024**3),
+        "downloads": 1680000,
+        "likes": 2800,
+        "tags": ["modelscope", "diffusers", "text-to-image", "sdxl", "turbo"],
+    },
+    {
         "repo_id": "Wan-AI/Wan2.1-T2V-1.3B",
         "name": "Wan2.1-T2V-1.3B (魔搭)",
         "author": "Wan-AI",
@@ -514,6 +892,18 @@ _MODELSCOPE_FALLBACK_CATALOG: List[Dict[str, Any]] = [
         "weight_bytes": int(6.6 * 1024**3),
         "downloads": 1120000,
         "likes": 3300,
+        "tags": ["modelscope", "diffusers", "text-to-video", "wan2.1"],
+    },
+    {
+        "repo_id": "Wan-AI/Wan2.1-T2V-14B",
+        "name": "Wan2.1-T2V-14B (魔搭)",
+        "author": "Wan-AI",
+        "description": "通义万相 2.1 旗舰 14B 文生视频大模型（A100/H100/G4 推荐）",
+        "pipeline_tag": "text-to-video",
+        "param_billions": 14.0,
+        "weight_bytes": int(28.5 * 1024**3),
+        "downloads": 1350000,
+        "likes": 3900,
         "tags": ["modelscope", "diffusers", "text-to-video", "wan2.1"],
     },
     {
@@ -528,6 +918,18 @@ _MODELSCOPE_FALLBACK_CATALOG: List[Dict[str, Any]] = [
         "likes": 2900,
         "tags": ["modelscope", "diffusers", "text-to-video", "cogvideo"],
     },
+    {
+        "repo_id": "AI-ModelScope/LTX-Video",
+        "name": "LTX-Video (魔搭)",
+        "author": "AI-ModelScope",
+        "description": "魔搭镜像 LTX-Video 实时 DiT 文生/图生视频模型（L4 畅跑）",
+        "pipeline_tag": "text-to-video",
+        "param_billions": 2.0,
+        "weight_bytes": int(8.6 * 1024**3),
+        "downloads": 720000,
+        "likes": 2400,
+        "tags": ["modelscope", "diffusers", "text-to-video", "ltx-video"],
+    },
 ]
 
 _CIVITAI_FALLBACK_CATALOG: List[Dict[str, Any]] = [
@@ -536,6 +938,7 @@ _CIVITAI_FALLBACK_CATALOG: List[Dict[str, Any]] = [
         "name": "Juggernaut XL",
         "author": "KandooAI",
         "description": "Civitai 顶级写实与电影感 SDXL Checkpoint（单文件 safetensors，T4/L4 畅跑）",
+        "pipeline_tag": "text-to-image",
         "base_model": "SDXL 1.0",
         "weight_bytes": int(6.62 * 1024**3),
         "downloads": 1850000,
@@ -549,6 +952,7 @@ _CIVITAI_FALLBACK_CATALOG: List[Dict[str, Any]] = [
         "name": "RealVisXL V5.0",
         "author": "SG_161222",
         "description": "高写实人像与自然光影 SDXL Checkpoint（单文件 safetensors 6.5GB）",
+        "pipeline_tag": "text-to-image",
         "base_model": "SDXL 1.0",
         "weight_bytes": int(6.46 * 1024**3),
         "downloads": 1320000,
@@ -562,6 +966,7 @@ _CIVITAI_FALLBACK_CATALOG: List[Dict[str, Any]] = [
         "name": "DreamShaper XL",
         "author": "Lykon",
         "description": "全能插画/奇幻/写实 SDXL Lightning/Turbo 极速出图模型",
+        "pipeline_tag": "text-to-image",
         "base_model": "SDXL 1.0",
         "weight_bytes": int(6.46 * 1024**3),
         "downloads": 1540000,
@@ -571,10 +976,39 @@ _CIVITAI_FALLBACK_CATALOG: List[Dict[str, Any]] = [
         "tags": ["civitai", "checkpoint", "sdxl", "turbo"],
     },
     {
+        "repo_id": "101055",
+        "name": "Pony Diffusion V6 XL",
+        "author": "AstraliteHeart",
+        "description": "二次元与风格化顶级 SDXL 基座（单文件 safetensors 6.5GB，T4/L4 畅跑）",
+        "pipeline_tag": "text-to-image",
+        "base_model": "Pony",
+        "weight_bytes": int(6.46 * 1024**3),
+        "downloads": 2950000,
+        "likes": 71000,
+        "file_url": "https://civitai.com/api/download/models/290640",
+        "is_lora": False,
+        "tags": ["civitai", "checkpoint", "sdxl", "pony", "anime"],
+    },
+    {
+        "repo_id": "827184",
+        "name": "WAI-NSFW-illustrious-SDXL",
+        "author": "WAI0731",
+        "description": "Civitai 超高人气 Illustrious SDXL 二次元插画与角色精绘模型（6.5GB）",
+        "pipeline_tag": "text-to-image",
+        "base_model": "Illustrious",
+        "weight_bytes": int(6.46 * 1024**3),
+        "downloads": 1480000,
+        "likes": 54000,
+        "file_url": "https://civitai.com/api/download/models/1410435",
+        "is_lora": False,
+        "tags": ["civitai", "checkpoint", "illustrious", "anime"],
+    },
+    {
         "repo_id": "618692",
         "name": "FLUX.1 D (Civitai Mirror)",
         "author": "BlackForestLabs",
         "description": "FLUX.1-dev 单文件 Checkpoint 镜像（FP8/BF16 可选，L4 Offload 或 A100/G4 全量）",
+        "pipeline_tag": "text-to-image",
         "base_model": "Flux.1 D",
         "weight_bytes": int(11.9 * 1024**3),
         "downloads": 1180000,
@@ -584,10 +1018,25 @@ _CIVITAI_FALLBACK_CATALOG: List[Dict[str, Any]] = [
         "tags": ["civitai", "checkpoint", "flux", "fp8"],
     },
     {
+        "repo_id": "640247",
+        "name": "FLUX.1 Schnell FP8",
+        "author": "BlackForestLabs",
+        "description": "FLUX.1-schnell 4 步极速单文件 FP8 权重（11.4GB，L4 高速推理）",
+        "pipeline_tag": "text-to-image",
+        "base_model": "Flux.1 S",
+        "weight_bytes": int(11.4 * 1024**3),
+        "downloads": 920000,
+        "likes": 21500,
+        "file_url": "https://civitai.com/api/download/models/716422",
+        "is_lora": False,
+        "tags": ["civitai", "checkpoint", "flux", "fp8", "schnell"],
+    },
+    {
         "repo_id": "4201",
         "name": "Realistic Vision V6.0 B1",
         "author": "SG_161222",
         "description": "经典轻量 SD 1.5 写实大模型（仅 2.1GB，T4 极速低显存出图）",
+        "pipeline_tag": "text-to-image",
         "base_model": "SD 1.5",
         "weight_bytes": int(2.13 * 1024**3),
         "downloads": 4200000,
@@ -595,6 +1044,62 @@ _CIVITAI_FALLBACK_CATALOG: List[Dict[str, Any]] = [
         "file_url": "https://civitai.com/api/download/models/501240",
         "is_lora": False,
         "tags": ["civitai", "checkpoint", "sd1.5", "realistic"],
+    },
+    {
+        "repo_id": "4384",
+        "name": "DreamShaper 8",
+        "author": "Lykon",
+        "description": "高人气轻量 SD 1.5 通用奇幻与插画大模型（2.0GB，T4 秒出）",
+        "pipeline_tag": "text-to-image",
+        "base_model": "SD 1.5",
+        "weight_bytes": int(2.0 * 1024**3),
+        "downloads": 3850000,
+        "likes": 58000,
+        "file_url": "https://civitai.com/api/download/models/128713",
+        "is_lora": False,
+        "tags": ["civitai", "checkpoint", "sd1.5", "fantasy"],
+    },
+    {
+        "repo_id": "257749",
+        "name": "Pony Realism",
+        "author": "Lylia",
+        "description": "基于 Pony XL 微调的高质感写实摄影 Checkpoint（6.5GB，T4/L4 适用）",
+        "pipeline_tag": "text-to-image",
+        "base_model": "Pony",
+        "weight_bytes": int(6.46 * 1024**3),
+        "downloads": 1120000,
+        "likes": 34000,
+        "file_url": "https://civitai.com/api/download/models/914390",
+        "is_lora": False,
+        "tags": ["civitai", "checkpoint", "pony", "realistic"],
+    },
+    {
+        "repo_id": "1307155",
+        "name": "Wan 2.1 Video (Civitai)",
+        "author": "WanVideo",
+        "description": "Civitai 热门 Wan 2.1 开源视频生成权重（支持 T2V / I2V，推荐 L4 Offload 或 A100/G4）",
+        "pipeline_tag": "text-to-video",
+        "base_model": "Wan Video",
+        "weight_bytes": int(14.2 * 1024**3),
+        "downloads": 410000,
+        "likes": 12400,
+        "file_url": "https://civitai.com/api/download/models/1475095",
+        "is_lora": False,
+        "tags": ["civitai", "video", "wan2.1", "text-to-video"],
+    },
+    {
+        "repo_id": "1159337",
+        "name": "Hunyuan Video FP8 (Civitai)",
+        "author": "HunyuanCommunity",
+        "description": "腾讯混元视频 FP8 轻量权重镜像（约 12.6GB，L4 Offload / A100 全量运行）",
+        "pipeline_tag": "text-to-video",
+        "base_model": "Hunyuan Video",
+        "weight_bytes": int(12.6 * 1024**3),
+        "downloads": 320000,
+        "likes": 9600,
+        "file_url": "https://civitai.com/api/download/models/1305421",
+        "is_lora": False,
+        "tags": ["civitai", "video", "hunyuanvideo", "fp8", "text-to-video"],
     },
 ]
 
@@ -633,13 +1138,100 @@ def _make_hub_client(url: str, *, headers: Optional[Dict[str, str]] = None, time
     proxy = _resolve_proxy(url)
     kwargs: Dict[str, Any] = {
         "headers": merged_headers,
-        "timeout": httpx.Timeout(connect=5.0, read=timeout, write=5.0, pool=5.0),
+        "timeout": httpx.Timeout(connect=8.0, read=timeout, write=8.0, pool=8.0),
         "follow_redirects": True,
         "trust_env": True,
     }
     if proxy:
         kwargs["proxy"] = proxy
     return httpx.AsyncClient(**kwargs)
+
+
+# Lightweight HF `expand[]` fields (~50 KB / ~0.6s for 100 models vs 6 MB / 23s with `full=true`).
+_HF_EXPAND_FIELDS: Tuple[str, ...] = (
+    "downloads",
+    "likes",
+    "pipeline_tag",
+    "tags",
+    "gated",
+    "safetensors",
+    "lastModified",
+)
+
+
+def _parse_link_next(link_header: Optional[str]) -> Optional[str]:
+    """Extract `rel="next"` URL from a standard HTTP `Link` pagination header."""
+    if not link_header:
+        return None
+    m = re.search(r'<([^>]+)>\s*;\s*rel="next"', link_header)
+    return m.group(1).strip() if m else None
+
+
+def _parse_ollama_library_html(html: str) -> List[Dict[str, Any]]:
+    """Parse official models from `https://ollama.com/library` HTML (250+ live models)."""
+    if not html or "/library/" not in html:
+        return []
+    blocks = re.findall(r'<li\b[^>]*>.*?</li>', html, re.S)
+    results: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for block in blocks:
+        m_slug = re.search(r'href="/library/([a-zA-Z0-9._-]+)"', block)
+        if not m_slug:
+            continue
+        slug = m_slug.group(1).strip()
+        slug_low = slug.lower()
+        if not slug or slug_low in seen:
+            continue
+        seen.add(slug_low)
+
+        m_desc = re.search(r"<p\b[^>]*>(.*?)</p>", block, re.S)
+        desc = re.sub(r"<[^>]+>", "", m_desc.group(1)).strip() if m_desc else ""
+        desc = re.sub(r"\s+", " ", desc)
+
+        spans = [
+            re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", s)).strip()
+            for s in re.findall(r"<span\b[^>]*>(.*?)</span>", block, re.S)
+        ]
+        sizes: List[str] = []
+        caps: List[str] = []
+        pulls = 0
+        for sp in spans:
+            sp_low = sp.lower()
+            if re.fullmatch(r"\d+(?:\.\d+)?[bm](?:-a\d+(?:\.\d+)?b)?|\d+x\d+(?:\.\d+)?b", sp_low):
+                sizes.append(sp_low)
+            elif sp_low in ("tools", "vision", "thinking", "embedding", "code"):
+                caps.append(sp_low)
+            elif "pull" in sp_low:
+                m_p = re.search(r"([\d.]+)\s*([kmb]?)", sp_low)
+                if m_p:
+                    val = float(m_p.group(1))
+                    unit = m_p.group(2)
+                    mult = 1_000_000_000 if unit == "b" else 1_000_000 if unit == "m" else 1_000 if unit == "k" else 1
+                    pulls = int(val * mult)
+
+        # Pick an accessible default size tag (prefer 7b/8b/4b/3b/14b, else first size, else latest)
+        chosen_tag = "latest"
+        param_b: Optional[float] = None
+        if sizes:
+            pref = next((sz for sz in sizes if sz in ("8b", "7b", "4b", "3b", "9b", "12b", "14b")), sizes[0])
+            chosen_tag = pref
+            param_b = parse_param_billions(pref)
+
+        tags = ["ollama", "gguf", slug_low] + caps[:4] + sizes[:3]
+        results.append(
+            {
+                "repo_id": f"{slug}:{chosen_tag}",
+                "slug": slug,
+                "name": slug,
+                "author": "Ollama Library",
+                "description": desc or f"Ollama 官方模型库 · {slug}（支持 {', '.join(sizes[:5]) or 'latest'}）",
+                "param_billions": param_b,
+                "downloads": pulls,
+                "likes": max(0, pulls // 1000) if pulls else 0,
+                "tags": list(dict.fromkeys(tags)),
+            }
+        )
+    return results
 
 
 # Transient upstream failures worth retrying: rate limits, gateway errors and Cloudflare 52x (Civitai).
@@ -1674,7 +2266,7 @@ def _civitai_fallback_cards(query: str, modality: str, limit: int) -> List[Dict[
             name=item["name"],
             author=item["author"],
             description=item["description"],
-            pipeline_tag="text-to-image",
+            pipeline_tag=item.get("pipeline_tag", "text-to-image"),
             base_model=item["base_model"],
             tags=item["tags"],
             downloads=item["downloads"],
@@ -1771,6 +2363,10 @@ class ModelHubService:
         self._stale_ttl = max(self._cache_ttl, int(stale_ttl_sec))
         self._site_deadline = max(0.05, float(site_deadline_sec))
         self._site_results: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+        self._site_page_meta: Dict[str, Dict[str, Any]] = {}
+        self._hf_next_urls: Dict[Tuple[str, str, str, int], str] = {}
+        self._civitai_cursors: Dict[Tuple[str, str, str, int], str] = {}
+        self._ollama_library_cache: Optional[Tuple[float, List[Dict[str, Any]]]] = None
         self._inflight: Dict[str, Tuple[Any, "asyncio.Task[Any]"]] = {}
         self._site_failures: Dict[str, int] = {}
         self._site_open_until: Dict[str, float] = {}
@@ -1778,6 +2374,10 @@ class ModelHubService:
     def clear_cache(self) -> None:
         self._cache.clear()
         self._site_results.clear()
+        self._site_page_meta.clear()
+        self._hf_next_urls.clear()
+        self._civitai_cursors.clear()
+        self._ollama_library_cache = None
         self._site_failures.clear()
         self._site_open_until.clear()
 
@@ -1879,11 +2479,12 @@ class ModelHubService:
         source: str = "all",
         modality: str = "all",
         fits_gpu: Optional[str] = None,
-        limit: int = 24,
+        limit: int = 48,
+        page: int = 1,
         sort: str = "popular",
         refresh: bool = False,
     ) -> Dict[str, Any]:
-        """Search across one or all 4 open-source model hubs with optional GPU budget filtering.
+        """Search across one or all 4 open-source model hubs with pagination & GPU budget filtering.
 
         `refresh=True` skips the fresh cache and the per-site circuit breaker (the console's refresh
         button), so a site that just recovered shows live results immediately.
@@ -1895,20 +2496,32 @@ class ModelHubService:
             mod_clean = "all"
         raw_fits = (fits_gpu or "").strip().upper()
         fits_gpu_clean: Optional[str] = raw_fits if raw_fits in ("T4", "L4", "A100", "H100", "G4") else None
-        eff_limit = max(1, min(60, int(limit or 24)))
+        eff_limit = max(1, min(200, int(limit or 48)))
+        eff_page = max(1, min(20, int(page or 1)))
         sort_clean = (sort or "popular").strip().lower()
+        upstream_sort = "likes" if sort_clean == "likes" else "popular"
+
+        def _site_unsupported_note(site: str) -> Optional[str]:
+            if site == "civitai" and mod_clean == "text":
+                return "Civitai 专注图像与视频模型"
+            if site == "ollama" and mod_clean in ("image", "video"):
+                return "Ollama 模型库专注文本 LLM"
+            return None
 
         if src_clean == "all":
             target_sources = list(HUB_SOURCES)
-            per_site_limit = max(6, min(20, (eff_limit + len(target_sources) - 1) // len(target_sources) + 2))
+            active_count = max(1, sum(1 for s in target_sources if _site_unsupported_note(s) is None))
+            per_site_limit = max(12, min(60, (eff_limit + active_count - 1) // active_count + 4))
         elif src_clean in HUB_SOURCES:
             target_sources = [src_clean]
             per_site_limit = eff_limit
         else:
             target_sources = list(HUB_SOURCES)
-            per_site_limit = 8
+            active_count = max(1, sum(1 for s in target_sources if _site_unsupported_note(s) is None))
+            per_site_limit = max(12, (eff_limit + active_count - 1) // active_count + 4)
 
-        fetch_limit = min(40, max(per_site_limit * 2, 16)) if fits_gpu_clean else per_site_limit
+        # Fetch a generous reusable pool per site so tab switches (all -> single site) deliver a full 48-card page!
+        pool_limit = min(96, max(per_site_limit * 2 if fits_gpu_clean else per_site_limit, 48))
 
         def _card_fits_gpu(card: Dict[str, Any], target_gpu: str) -> bool:
             matrix = (card.get("vram_estimate") or {}).get("gpu_matrix") or []
@@ -1917,24 +2530,42 @@ class ModelHubService:
                     return bool(row.get("can_deploy"))
             return False
 
-        def _start_fetch(site: str) -> Any:
+        def _start_fetch(site: str, cache_key: str) -> Any:
             if site == "huggingface":
-                return self._search_huggingface(query, mod_clean, fetch_limit, sort_clean)
+                return self._search_huggingface(query, mod_clean, pool_limit, upstream_sort, page=eff_page, meta_key=cache_key)
             if site == "modelscope":
-                return self._search_modelscope(query, mod_clean, fetch_limit, sort_clean)
+                return self._search_modelscope(query, mod_clean, pool_limit, upstream_sort, page=eff_page, meta_key=cache_key)
             if site == "civitai":
-                return self._search_civitai(query, mod_clean, fetch_limit, sort_clean)
-            return self._search_ollama(query, mod_clean, fetch_limit)
+                return self._search_civitai(query, mod_clean, pool_limit, upstream_sort, page=eff_page, meta_key=cache_key)
+            return self._search_ollama(query, mod_clean, pool_limit, page=eff_page, meta_key=cache_key, refresh=refresh)
 
         async def _run_site(site: str) -> Tuple[str, List[Dict[str, Any]], Dict[str, Any]]:
             t0 = time.perf_counter()
-            key = f"site|{site}|{query.lower()}|{mod_clean}|{fetch_limit}|{sort_clean}"
+            unsup_note = _site_unsupported_note(site)
+            if unsup_note is not None:
+                return site, [], {
+                    "ok": True,
+                    "count": 0,
+                    "latency_ms": 0,
+                    "fallback": False,
+                    "error": None,
+                    "cached": False,
+                    "stale": False,
+                    "pending": False,
+                    "unsupported_modality": True,
+                    "note": unsup_note,
+                    "has_more": False,
+                }
+
+            key = f"site|{site}|{query.lower()}|{mod_clean}|{upstream_sort}|p{eff_page}"
 
             def _status(items: List[Dict[str, Any]], **meta: Any) -> Tuple[str, List[Dict[str, Any]], Dict[str, Any]]:
                 if fits_gpu_clean:
                     picked = [c for c in items if _card_fits_gpu(c, fits_gpu_clean)][:per_site_limit]
                 else:
                     picked = list(items[:per_site_limit])
+                page_meta = self._site_page_meta.get(key) or {}
+                has_more = bool(page_meta.get("has_more")) or (len(items) > len(picked) and not fits_gpu_clean)
                 status: Dict[str, Any] = {
                     "ok": False,
                     "count": len(picked),
@@ -1944,7 +2575,10 @@ class ModelHubService:
                     "cached": False,
                     "stale": False,
                     "pending": False,
+                    "has_more": has_more,
                 }
+                if page_meta.get("total_available"):
+                    status["total_available"] = int(page_meta["total_available"])
                 status.update(meta)
                 return site, picked, status
 
@@ -1954,14 +2588,16 @@ class ModelHubService:
                 fallback_items: Optional[List[Dict[str, Any]]] = None,
                 pending: bool = False,
             ) -> Tuple[str, List[Dict[str, Any]], Dict[str, Any]]:
-                # Prefer the last good live result for this exact query over the small curated catalog.
+                # Prefer the last good live result for this exact query over the curated catalog.
                 stale = self._site_result_get(key, self._stale_ttl)
                 if stale is not None:
                     age_sec = int(time.monotonic() - stale[0])
                     return _status(stale[1], stale=True, stale_age_sec=age_sec, error=error, pending=pending)
                 if fallback_items is None:
-                    fallback_items = _site_fallback_cards(site, query, mod_clean, fetch_limit)
-                return _status(fallback_items, fallback=True, error=error, pending=pending)
+                    fallback_items = _site_fallback_cards(site, query, mod_clean, pool_limit) if eff_page == 1 else []
+                elif eff_page > 1:
+                    fallback_items = []
+                return _status(fallback_items, fallback=True, error=error, pending=pending, has_more=False)
 
             if not refresh:
                 fresh = self._site_result_get(key, self._cache_ttl)
@@ -1974,11 +2610,11 @@ class ModelHubService:
                     )
 
             try:
-                task = self._site_fetch_task(key, site, lambda: _start_fetch(site))
+                task = self._site_fetch_task(key, site, lambda: _start_fetch(site, key))
                 items, fb, err = await asyncio.wait_for(asyncio.shield(task), timeout=self._site_deadline)
             except asyncio.TimeoutError:
                 return _degraded(
-                    f"站点响应超过 {self._site_deadline:g}s，仍在后台加载，稍后刷新即可看到实时结果",
+                    f"站点响应超过 {self._site_deadline:g}s，仍在后台加载，稍后自动刷新即可看到实时结果",
                     pending=True,
                 )
             except Exception as exc:
@@ -2028,13 +2664,21 @@ class ModelHubService:
         elif sort_clean == "vram_asc":
             merged.sort(key=lambda c: float(c.get("vram_summary", {}).get("effective_vram_gb") or 999.0))
 
+        any_has_more = any(
+            bool(st.get("has_more")) and not st.get("unsupported_modality")
+            for st in sources_status.values()
+        )
+
         payload = {
             "query": query,
             "source": src_clean,
             "modality": mod_clean,
             "fits_gpu": fits_gpu_clean,
             "sort": sort_clean,
+            "page": eff_page,
+            "limit": eff_limit,
             "total": len(merged),
+            "has_more": any_has_more,
             "items": merged,
             "sources": sources_status,
         }
@@ -2192,34 +2836,64 @@ class ModelHubService:
         modality: str,
         limit: int,
         sort: str,
+        *,
+        page: int = 1,
+        meta_key: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], bool, Optional[str]]:
-        url = "https://huggingface.co/api/models"
-        params: Dict[str, Any] = {
-            "limit": max(limit * 4, 48) if (not query and modality == "all") else max(limit, 12),
-            "direction": "-1",
-            "full": "true",
-        }
-        if sort == "likes":
-            params["sort"] = "likes"
-        else:
-            params["sort"] = "downloads"
-        if query:
-            params["search"] = query
+        base_url = "https://huggingface.co/api/models"
+        cursor_key = (query.lower(), modality, sort, page)
+        next_cursor_key = (query.lower(), modality, sort, page + 1)
 
-        if modality == "text":
-            params["filter"] = "text-generation"
-        elif modality == "image":
-            params["filter"] = "text-to-image"
-        elif modality == "video":
-            params["filter"] = "text-to-video"
+        if page > 1:
+            saved_url = self._hf_next_urls.get(cursor_key)
+            if not saved_url:
+                if meta_key:
+                    self._site_page_meta[meta_key] = {"has_more": False}
+                return [], False, None
+            req_url = saved_url
+            params_arg: Any = None
+        else:
+            # Lightweight `expand[]` (~50 KB / ~0.6-1.5s for 100 models vs 6 MB / 23s with `full=true`).
+            # Default empty browse uses `trendingScore` (64+ deployable LLM/Image/Video models per 100 rows
+            # vs ~20 with raw `downloads` which is dominated by embeddings/classifiers).
+            if not query and modality == "all":
+                req_limit = min(max(limit * 2, 100), 150)
+                hf_sort = "likes" if sort == "likes" else "trendingScore"
+            else:
+                req_limit = min(max(limit, 60), 100)
+                hf_sort = "likes" if sort == "likes" else "downloads"
+
+            params_list: List[Tuple[str, str]] = [
+                ("limit", str(req_limit)),
+                ("direction", "-1"),
+                ("sort", hf_sort),
+            ]
+            for field in _HF_EXPAND_FIELDS:
+                params_list.append(("expand[]", field))
+            if query:
+                params_list.append(("search", query))
+            if modality == "text":
+                params_list.append(("filter", "text-generation"))
+            elif modality == "image":
+                params_list.append(("filter", "text-to-image"))
+            elif modality == "video":
+                params_list.append(("filter", "text-to-video"))
+            req_url = base_url
+            params_arg = params_list
 
         try:
-            async with _hub_client(url, timeout=9.0) as client:
-                resp = await client.get(url, params=params)
+            async with _hub_client(req_url, timeout=12.0) as client:
+                resp = await client.get(req_url, params=params_arg)
                 resp.raise_for_status()
                 rows = resp.json()
             if not isinstance(rows, list):
                 raise RuntimeError("Unexpected Hugging Face response shape")
+
+            next_url = _parse_link_next(resp.headers.get("link"))
+            if next_url:
+                self._hf_next_urls[next_cursor_key] = next_url
+            if meta_key:
+                self._site_page_meta[meta_key] = {"has_more": bool(next_url)}
 
             cards: List[Dict[str, Any]] = []
             for item in rows:
@@ -2277,7 +2951,7 @@ class ModelHubService:
                     break
             return cards, False, None
         except Exception as exc:
-            return _hf_fallback_cards(query, modality, limit), True, _format_exc(exc, 180)
+            return (_hf_fallback_cards(query, modality, limit) if page == 1 else []), True, _format_exc(exc, 180)
 
     async def _inspect_huggingface(
         self,
@@ -2364,11 +3038,16 @@ class ModelHubService:
         modality: str,
         limit: int,
         sort: str,
+        *,
+        page: int = 1,
+        meta_key: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], bool, Optional[str]]:
         url = "https://modelscope.cn/api/v1/dolphin/models"
+        page_size = min(max(limit, 36), 48)
+        eff_page = max(1, int(page))
         payload: Dict[str, Any] = {
-            "PageSize": max(limit, 12),
-            "PageNumber": 1,
+            "PageSize": page_size,
+            "PageNumber": eff_page,
             "SortBy": "Default",
             "Target": "",
             "SingleCriterion": [],
@@ -2384,30 +3063,44 @@ class ModelHubService:
                 {"category": "tasks", "predicate": "contains", "values": list(task_filter), "sub_values": []}
             ]
         try:
-            async with _hub_client(url, timeout=8.0) as client:
+            async with _hub_client(
+                url,
+                headers={"Referer": "https://modelscope.cn/models"},
+                timeout=10.0,
+            ) as client:
                 resp = await client.put(url, json=payload)
                 if resp.status_code >= 400:
                     # Secondary GET endpoint fallback
                     resp = await client.get(
                         "https://modelscope.cn/api/v1/models",
-                        params={"Name": query, "PageSize": max(limit, 12), "PageNumber": 1},
+                        params={"Name": query, "PageSize": page_size, "PageNumber": eff_page},
                     )
                 resp.raise_for_status()
                 body = resp.json()
 
             data_obj = body.get("Data") if isinstance(body, dict) else None
             models_raw = []
+            total_count = 0
             if isinstance(data_obj, dict):
-                models_raw = (
-                    data_obj.get("Model", {}).get("Models")
-                    or data_obj.get("Models")
-                    or []
-                )
+                model_obj = data_obj.get("Model") if isinstance(data_obj.get("Model"), dict) else {}
+                models_raw = model_obj.get("Models") or data_obj.get("Models") or []
+                total_count = int(model_obj.get("TotalCount") or data_obj.get("TotalCount") or 0)
             elif isinstance(data_obj, list):
                 models_raw = data_obj
 
-            if not isinstance(models_raw, list) or (not models_raw and not query):
+            if not isinstance(models_raw, list) or (not models_raw and not query and eff_page == 1):
                 raise RuntimeError("ModelScope returned empty/shifted catalog schema")
+
+            if meta_key:
+                has_more = (
+                    (eff_page * page_size < total_count)
+                    if total_count > 0
+                    else (len(models_raw) >= page_size)
+                )
+                self._site_page_meta[meta_key] = {
+                    "has_more": bool(has_more),
+                    "total_available": total_count or None,
+                }
 
             cards: List[Dict[str, Any]] = []
             for item in models_raw:
@@ -2461,7 +3154,7 @@ class ModelHubService:
                     break
             return cards, False, None
         except Exception as exc:
-            filtered = _modelscope_fallback_cards(query, modality, limit)
+            filtered = _modelscope_fallback_cards(query, modality, limit) if eff_page == 1 else []
             return filtered, True, _format_exc(exc, 180)
 
     async def _inspect_modelscope(
@@ -2646,12 +3339,19 @@ class ModelHubService:
         clean_desc = re.sub(r"<[^>]+>", " ", raw_desc)
         clean_desc = re.sub(r"\s+", " ", clean_desc).strip()
 
+        base_low = base_model.lower()
+        name_low = str(item.get("name") or "").lower()
+        is_video_civitai = any(
+            tok in base_low or tok in name_low
+            for tok in ("wan video", "wan2", "hunyuan video", "ltxv", "ltx-video", "cogvideo", "mochi", "svd")
+        )
+
         return {
             "repo_id": mid,
             "name": str(item.get("name") or f"Civitai #{mid}"),
             "author": str(creator.get("username") or "civitai"),
             "description": clean_desc or f"Civitai {mtype} ({base_model or 'SDXL'})",
-            "pipeline_tag": "text-to-image",
+            "pipeline_tag": "text-to-video" if is_video_civitai else "text-to-image",
             "architecture": base_model,
             "base_model": base_model,
             "tags": tags,
@@ -2673,20 +3373,41 @@ class ModelHubService:
         modality: str,
         limit: int,
         sort: str,
+        *,
+        page: int = 1,
+        meta_key: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], bool, Optional[str]]:
         if modality == "text":
             return [], False, None
 
         url = "https://civitai.com/api/v1/models"
+        eff_page = max(1, int(page))
+        cursor_key = (query.lower(), modality, sort, eff_page)
+        next_cursor_key = (query.lower(), modality, sort, eff_page + 1)
+
+        if eff_page > 1 and cursor_key not in self._civitai_cursors:
+            if meta_key:
+                self._site_page_meta[meta_key] = {"has_more": False}
+            return [], False, None
+
+        # `primaryFileOnly=true` + `period=Month` on default browse turns 50s AllTime scans into ~2s HTTP 200!
+        civitai_limit = min(max(limit, 20), 30)
         params: Dict[str, Any] = {
-            "limit": max(limit, 10),
+            "limit": civitai_limit,
             "nsfw": "false",
+            "primaryFileOnly": "true",
             "sort": "Highest Rated" if sort == "likes" else "Most Downloaded",
         }
         if query:
             params["query"] = query
+        elif modality == "video":
+            params["query"] = "wan"
         else:
             params["types"] = "Checkpoint"
+            params["period"] = "Month"
+
+        if eff_page > 1:
+            params["cursor"] = self._civitai_cursors[cursor_key]
 
         try:
             async with _hub_client(url, timeout=14.0) as client:
@@ -2697,6 +3418,13 @@ class ModelHubService:
             items_raw = body.get("items") if isinstance(body, dict) else []
             if not isinstance(items_raw, list):
                 raise RuntimeError("Unexpected Civitai response format")
+
+            meta_obj = body.get("metadata") if isinstance(body, dict) and isinstance(body.get("metadata"), dict) else {}
+            next_cursor = str(meta_obj.get("nextCursor") or "").strip() or None
+            if next_cursor:
+                self._civitai_cursors[next_cursor_key] = next_cursor
+            if meta_key:
+                self._site_page_meta[meta_key] = {"has_more": bool(next_cursor)}
 
             cards: List[Dict[str, Any]] = []
             for item in items_raw:
@@ -2713,7 +3441,7 @@ class ModelHubService:
                     break
             return cards, False, None
         except Exception as exc:
-            return _civitai_fallback_cards(query, modality, limit), True, _format_exc(exc, 180)
+            return (_civitai_fallback_cards(query, modality, limit) if eff_page == 1 else []), True, _format_exc(exc, 180)
 
     async def _inspect_civitai(
         self,
@@ -2768,21 +3496,78 @@ class ModelHubService:
     # Ollama Connector
     # ------------------------------------------------------------------
 
+    async def _get_ollama_live_library(self, *, refresh: bool = False) -> List[Dict[str, Any]]:
+        """Fetch & cache the full official Ollama library index (250+ live models); non-fatal on outage."""
+        now = time.monotonic()
+        if not refresh and self._ollama_library_cache is not None:
+            fetched_at, cached_rows = self._ollama_library_cache
+            if now - fetched_at < 1800:
+                return cached_rows
+
+        library_url = "https://ollama.com/library"
+        try:
+            async with _hub_client(
+                library_url,
+                headers={"Accept": "text/html,application/xhtml+xml"},
+                timeout=8.0,
+            ) as client:
+                resp = await client.get(library_url, params={"sort": "popular"})
+                if resp.status_code == 200:
+                    parsed = _parse_ollama_library_html(resp.text)
+                    if parsed:
+                        self._ollama_library_cache = (now, parsed)
+                        return parsed
+        except Exception:
+            pass
+        if self._ollama_library_cache is not None:
+            return self._ollama_library_cache[1]
+        return []
+
     async def _search_ollama(
         self,
         query: str,
         modality: str,
         limit: int,
+        *,
+        page: int = 1,
+        meta_key: Optional[str] = None,
+        refresh: bool = False,
     ) -> Tuple[List[Dict[str, Any]], bool, Optional[str]]:
         if modality in ("image", "video"):
             return [], False, None
 
+        eff_page = max(1, int(page))
         cards: List[Dict[str, Any]] = _ollama_curated_cards(query, modality)
         seen_repos = {str(c["repo_id"]).split(":")[0].lower() for c in cards}
 
-        # If user searched for a model not covered by curated entries, also query ollama.com/search
+        # Enrich with the full 250+ live official Ollama library catalog (cached 30 min)
+        live_rows = await self._get_ollama_live_library(refresh=refresh and eff_page == 1)
+        for row in live_rows:
+            slug_low = str(row.get("slug") or "").lower()
+            if not slug_low or slug_low in seen_repos:
+                continue
+            card = _build_card(
+                source="ollama",
+                repo_id=str(row["repo_id"]),
+                name=str(row["name"]),
+                author=str(row.get("author") or "Ollama Library"),
+                description=str(row.get("description") or f"Ollama 官方模型库 · {row['name']}"),
+                pipeline_tag="text-generation",
+                tags=list(row.get("tags") or ["ollama", "gguf"]),
+                downloads=int(row.get("downloads") or 0),
+                likes=int(row.get("likes") or 0),
+                param_billions=row.get("param_billions"),
+                precision="q4_k_m",
+                is_gguf=True,
+                url=f"https://ollama.com/library/{row['slug']}",
+            )
+            if _matches_query(card, query, modality):
+                seen_repos.add(slug_low)
+                cards.append(card)
+
+        # If user searched for a community model not in curated or official library, also query ollama.com/search
         live_err: Optional[str] = None
-        if query and len(cards) < limit:
+        if query and eff_page == 1 and len(cards) < limit:
             search_url = "https://ollama.com/search"
             try:
                 async with _hub_client(
@@ -2817,7 +3602,16 @@ class ModelHubService:
             except Exception as exc:
                 live_err = _format_exc(exc, 160)
 
-        return cards[:limit], bool(live_err and not cards), (live_err if not cards else None)
+        page_stride = 48
+        start = (eff_page - 1) * page_stride
+        page_slice = cards[start : start + max(limit, page_stride)]
+        if meta_key:
+            self._site_page_meta[meta_key] = {
+                "has_more": (start + len(page_slice)) < len(cards),
+                "total_available": len(cards),
+            }
+
+        return page_slice[:limit], bool(live_err and not page_slice and eff_page == 1), (live_err if not page_slice and eff_page == 1 else None)
 
     async def _inspect_ollama(self, repo_id: str) -> Dict[str, Any]:
         clean = repo_id.strip()

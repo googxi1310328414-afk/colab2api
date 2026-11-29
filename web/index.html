@@ -525,6 +525,11 @@
                   <option value="likes">最多点赞</option>
                   <option value="vram_asc">显存由低到高</option>
                 </select>
+                <select class="select-sm" id="hubPageSizeSelect" aria-label="每页数量">
+                  <option value="48" selected>每页 48 个</option>
+                  <option value="72">每页 72 个</option>
+                  <option value="96">每页 96 个</option>
+                </select>
                 <button type="button" class="btn btn-sm btn-primary" id="btnHubSearch">搜索</button>
               </div>
             </div>
@@ -577,6 +582,12 @@
             <div class="panel" style="grid-column: 1 / -1;">
               <div class="empty-block">切换到「开源模型广场」后自动拉取 4 大站点热门开源模型…</div>
             </div>
+          </div>
+
+          <!-- Pagination / Load More Footer -->
+          <div class="hub-load-more-bar hidden" id="hubLoadMoreBar">
+            <span class="field-hint mono" id="hubLoadMoreInfo"></span>
+            <button type="button" class="btn btn-secondary" id="btnHubLoadMore">加载更多模型</button>
           </div>
         </section>
 

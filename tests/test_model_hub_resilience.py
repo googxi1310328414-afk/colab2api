@@ -365,8 +365,141 @@ class TestHubSearchRefreshParam(unittest.TestCase):
         with patch("colab2api.model_hub.get_model_hub", return_value=_FakeHub()):
             with local_test_client(app) as client:
                 self.assertEqual(client.get("/admin/api/hub/search").status_code, 200)
-                self.assertEqual(client.get("/admin/api/hub/search", params={"refresh": "1"}).status_code, 200)
+                self.assertEqual(
+                    client.get("/admin/api/hub/search", params={"refresh": "1", "page": "2", "limit": "96"}).status_code,
+                    200,
+                )
         self.assertEqual([kw["refresh"] for kw in seen], [False, True])
+        self.assertEqual([kw["page"] for kw in seen], [1, 2])
+        self.assertEqual([kw["limit"] for kw in seen], [48, 96])
+
+
+# ---------------------------------------------------------------------------
+# 5. Pagination, lightweight expand[], Civitai video/cursor & Ollama library
+# ---------------------------------------------------------------------------
+
+
+class TestHubPaginationAndCatalogScale(_HubTestBase):
+    def test_hf_expand_lightweight_and_link_cursor_pagination(self) -> None:
+        next_url = "https://huggingface.co/api/models?limit=100&cursor=page2tok"
+
+        async def handler(method, url, params=None, json_body=None):
+            if "cursor=page2tok" in url:
+                return _resp(method, url, json_body=_hf_rows(["org/Page2ModelA", "org/Page2ModelB"]))
+            return _resp(
+                method,
+                url,
+                json_body=_hf_rows(["org/Page1ModelA", "org/Page1ModelB"]),
+                headers={"Link": f'<{next_url}>; rel="next"'},
+            )
+
+        self.use_handler(handler)
+        hub = ModelHubService()
+        p1 = asyncio.run(hub.search_models(source="huggingface", limit=48, page=1))
+        self.assertTrue(p1["has_more"])
+        self.assertEqual(p1["page"], 1)
+        self.assertEqual([c["repo_id"] for c in p1["items"]], ["org/Page1ModelA", "org/Page1ModelB"])
+
+        # Verify lightweight `expand[]` is used instead of heavy `full=true`
+        p1_params = self.calls[0]["params"]
+        self.assertIsInstance(p1_params, list)
+        keys = [k for k, _ in p1_params]
+        self.assertIn("expand[]", keys)
+        self.assertNotIn("full", keys)
+
+        p2 = asyncio.run(hub.search_models(source="huggingface", limit=48, page=2))
+        self.assertEqual(p2["page"], 2)
+        self.assertFalse(p2["has_more"])
+        self.assertEqual([c["repo_id"] for c in p2["items"]], ["org/Page2ModelA", "org/Page2ModelB"])
+        self.assertEqual(self.calls[1]["url"], next_url)
+
+    def test_civitai_primary_file_cursor_pagination_and_video_modality(self) -> None:
+        def _civ_item(mid: int, name: str, base: str) -> Dict[str, Any]:
+            return {
+                "id": mid,
+                "name": name,
+                "type": "Checkpoint",
+                "nsfw": False,
+                "stats": {"downloadCount": 5000, "thumbsUpCount": 100},
+                "creator": {"username": "tester"},
+                "modelVersions": [
+                    {
+                        "id": mid * 10,
+                        "baseModel": base,
+                        "files": [{"name": f"{name}.safetensors", "primary": True, "sizeKB": 6_000_000}],
+                    }
+                ],
+            }
+
+        async def handler(method, url, params=None, json_body=None):
+            if params and params.get("query") == "wan":
+                return _resp(
+                    method,
+                    url,
+                    json_body={"items": [_civ_item(9001, "Wan 2.1 Video", "Wan Video")], "metadata": {}},
+                )
+            if params and params.get("cursor") == "cur-page-2":
+                return _resp(
+                    method,
+                    url,
+                    json_body={"items": [_civ_item(2002, "Page2Checkpoint", "SDXL 1.0")], "metadata": {}},
+                )
+            return _resp(
+                method,
+                url,
+                json_body={
+                    "items": [_civ_item(1001, "Page1Checkpoint", "SDXL 1.0")],
+                    "metadata": {"nextCursor": "cur-page-2"},
+                },
+            )
+
+        self.use_handler(handler)
+        hub = ModelHubService()
+        p1 = asyncio.run(hub.search_models(source="civitai", modality="image", limit=24, page=1))
+        self.assertTrue(p1["has_more"])
+        self.assertEqual(self.calls[0]["params"].get("primaryFileOnly"), "true")
+        self.assertEqual(self.calls[0]["params"].get("period"), "Month")
+
+        p2 = asyncio.run(hub.search_models(source="civitai", modality="image", limit=24, page=2))
+        self.assertEqual([c["repo_id"] for c in p2["items"]], ["2002"])
+        self.assertEqual(self.calls[1]["params"].get("cursor"), "cur-page-2")
+
+        vid = asyncio.run(hub.search_models(source="civitai", modality="video", limit=24, page=1))
+        self.assertEqual(len(vid["items"]), 1)
+        self.assertEqual(vid["items"][0]["modality"], "video")
+
+    def test_ollama_live_library_parsing_pagination_and_unsupported_fast_path(self) -> None:
+        # Build synthetic official Ollama library HTML with 50 models to test parsing + page 2 slicing
+        lis = "".join(
+            f'<li><a href="/library/extra-llm-{i}"><p>Synthetic model #{i}</p>'
+            f'<span>tools</span><span>8b</span><span>1.{i}M Pulls</span></a></li>'
+            for i in range(50)
+        )
+        html = f"<ul>{lis}</ul>"
+
+        async def handler(method, url, params=None, json_body=None):
+            if "ollama.com/library" in url:
+                return httpx.Response(200, request=httpx.Request(method, url), text=html)
+            return _resp(method, url, 404, json_body={})
+
+        self.use_handler(handler)
+        hub = ModelHubService()
+        p1 = asyncio.run(hub.search_models(source="ollama", modality="text", limit=36, page=1))
+        self.assertEqual(len(p1["items"]), 36)
+        self.assertTrue(p1["has_more"])
+        self.assertGreaterEqual(p1["sources"]["ollama"].get("total_available", 0), 80)
+
+        p2 = asyncio.run(hub.search_models(source="ollama", modality="text", limit=36, page=2))
+        self.assertGreaterEqual(len(p2["items"]), 36)
+        self.assertTrue(set(c["id"] for c in p1["items"]).isdisjoint(c["id"] for c in p2["items"]))
+
+        # Fast-path unsupported pairs must emit 0 network calls and mark unsupported_modality=True
+        before = len(self.calls)
+        civ_txt = asyncio.run(hub.search_models(source="civitai", modality="text"))
+        ol_vid = asyncio.run(hub.search_models(source="ollama", modality="video"))
+        self.assertEqual(len(self.calls), before)
+        self.assertTrue(civ_txt["sources"]["civitai"]["unsupported_modality"])
+        self.assertTrue(ol_vid["sources"]["ollama"]["unsupported_modality"])
 
 
 if __name__ == "__main__":

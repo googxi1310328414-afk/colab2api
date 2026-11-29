@@ -450,8 +450,8 @@ def format_colab_provision_error(
             )
         return (
             f"Google Colab 当前区域 {tried_label} GPU 算力池繁忙或分配超时 (HTTP {status or 503} Service Unavailable)。"
-            f"这属于 Google 云端临时无空闲卡所致，并非账号或本地配置异常。"
-            f"建议：稍后点击「启动 / 部署」重试，或在部署向导开启「503 自动降级备选 GPU」/ 切换至 A100、L4 等规格。"
+            f"这属于 Google 云端临时无空闲卡所致（G4/A100/H100 高阶卡池在高峰期较紧缺，L4/T4 通常可秒级分配），并非账号或本地配置异常。"
+            f"建议：稍后点击「启动 / 部署」重试，或点击节点卡片上的「编辑」/ 快捷按钮切换至其他可用 GPU 规格。"
         )
     if status == 400 or "bad request" in low:
         return (
@@ -946,6 +946,7 @@ class ColabEngine:
                             f"[ColabEngine] 申请 {tier} GPU 实例 (第 {attempt + 1}/{eff_retries + 1} 次尝试, nbh={str(nbh)[:8]})...",
                             "info",
                         )
+                        t_post = time.perf_counter()
                         try:
                             tier_res = client._post_assignment(
                                 nbh, assignment.token, variant, accelerator, shape
@@ -953,6 +954,7 @@ class ColabEngine:
                             _check_cancelled(tier_res)
                             break
                         except Exception as exc:
+                            post_elapsed = time.perf_counter() - t_post
                             _check_cancelled()
                             last_exc = exc
                             last_status = _extract_http_status(exc)
@@ -965,6 +967,7 @@ class ColabEngine:
                                 ) from exc
 
                             retryable = _is_retryable_assign_exc(exc, last_status)
+                            confirmed_unassigned = False
 
                             # Reconcile uncertain POST immediately using the SAME nbh + list_assignments diff
                             if retryable:
@@ -979,6 +982,7 @@ class ColabEngine:
                                         tier_res = recon
                                         break
                                     assignment = recon  # keep fresh XSRF token
+                                    confirmed_unassigned = True
 
                                 found_late = _find_new_assignment_for(accelerator)
                                 if found_late is not None:
@@ -1000,18 +1004,39 @@ class ColabEngine:
 
                             if attempt >= eff_retries:
                                 _log(
-                                    f"[ColabEngine] {tier} 分配失败 (HTTP {last_status or 'timeout'}，已尝试 {eff_retries + 1} 次)",
+                                    f"[ColabEngine] {tier} 分配失败 (HTTP {last_status or 'timeout'}, 耗时 {post_elapsed:.1f}s，已尝试 {eff_retries + 1} 次)",
                                     "warning",
                                 )
                                 break
 
                             delay = eff_backoff * (2**attempt)
+                            # Google GFE 30s 503 already waited 30s server-side; use a shorter gap before retrying.
+                            if post_elapsed >= 25.0 and has_fallback:
+                                delay = min(delay, 2.0)
+
+                            rotate_note = ""
+                            if confirmed_unassigned:
+                                # Old nbh is 100% confirmed unassigned on server; rotate nbh so Google can route
+                                # the next attempt to a different backend cell / zone without risking duplicate VMs.
+                                new_nbh = uuid.uuid4()
+                                with contextlib.suppress(Exception):
+                                    fresh_assign = client._get_assignment(new_nbh, variant, accelerator, shape)
+                                    if isinstance(fresh_assign, Assignment):
+                                        _check_cancelled(fresh_assign)
+                                        tier_res = fresh_assign
+                                        break
+                                    nbh = new_nbh
+                                    assignment = fresh_assign
+                                    rotate_note = f"，已切换新 nbh={str(nbh)[:8]} 避开拥塞分区"
+
                             _log(
-                                f"[ColabEngine] {tier} 暂时繁忙 (HTTP {last_status or 'timeout'})，{delay:.0f}s 后复用 nbh={str(nbh)[:8]} 重试...",
+                                f"[ColabEngine] {tier} 暂时繁忙 (HTTP {last_status or 'timeout'}, 耗时 {post_elapsed:.1f}s)，"
+                                f"{delay:.0f}s 后重试{rotate_note or f' (nbh={str(nbh)[:8]})'}...",
                                 "warning",
                             )
                             _stage(
-                                f"Colab {tier} 暂时繁忙 (HTTP {last_status or 503})，{delay:.0f}s 后重试 ({attempt + 1}/{eff_retries})..."
+                                f"Colab {tier} 暂时繁忙 (HTTP {last_status or 503}, 耗时 {post_elapsed:.0f}s)，"
+                                f"{delay:.0f}s 后重试 ({attempt + 1}/{eff_retries})..."
                             )
                             _wait_backoff(delay)
                             with contextlib.suppress(Exception):

@@ -66,6 +66,7 @@ from colab2api.schemas import (
     ModelMappingCreate,
     ModelMappingUpdate,
     NodeCreate,
+    NodeDeployRequest,
     NodeExecRequest,
     NodeUpdate,
     OAuthCompleteRequest,
@@ -1556,8 +1557,68 @@ async def batch_stop_nodes(payload: BatchStopNodesRequest):
     }
 
 
+_VALID_NODE_GPU_TIERS = frozenset({"G4", "A100", "H100", "L4", "T4", "CPU", "V5E1", "V6E1"})
+
+
+def _apply_node_gpu_and_fallback_updates(node: Any, updates: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate & normalize gpu_tier/high_mem/account_id/fallback_gpus updates for a Colab node."""
+    from colab2api.recipes import HIGH_MEM_UNSUPPORTED_GPUS
+
+    changing_runtime = any(k in updates for k in ("gpu_tier", "high_mem", "account_id"))
+    if changing_runtime and node.source == "colab" and (
+        node.status in ("online", "deploying") or bool(node.colab_endpoint)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="节点当前正在运行或已绑定活跃云端实例，请先「停机释放」后再切换 GPU 规格或账号",
+        )
+
+    eff_gpu = str(updates.get("gpu_tier") or node.gpu_tier or "G4").strip().upper()
+    if "gpu_tier" in updates:
+        if eff_gpu not in _VALID_NODE_GPU_TIERS:
+            raise HTTPException(status_code=400, detail=f"不支持的 GPU 规格: {eff_gpu}")
+        updates["gpu_tier"] = eff_gpu
+        # Clear stale hardware telemetry from previous GPU tier when switching
+        if eff_gpu != str(node.gpu_tier or "").strip().upper():
+            updates.setdefault("gpu_name", None)
+            updates.setdefault("vram_total_gb", 0.0)
+            updates.setdefault("vram_used_gb", 0.0)
+
+    if "high_mem" in updates or "gpu_tier" in updates:
+        want_hm = bool(updates["high_mem"]) if "high_mem" in updates else bool(node.high_mem)
+        updates["high_mem"] = bool(want_hm and eff_gpu not in HIGH_MEM_UNSUPPORTED_GPUS)
+
+    if "account_id" in updates and updates["account_id"] is not None:
+        acc_id = str(updates["account_id"]).strip() or None
+        if acc_id and not get_db().get_account(acc_id):
+            raise HTTPException(status_code=404, detail=f"Account '{acc_id}' not found")
+        updates["account_id"] = acc_id
+
+    if "fallback_gpus" in updates:
+        raw_fb = updates.pop("fallback_gpus")
+        clean_fb: List[str] = []
+        if isinstance(raw_fb, list):
+            for item in raw_fb:
+                cand = str(item or "").strip().upper()
+                if cand in _VALID_NODE_GPU_TIERS and cand != eff_gpu and cand not in clean_fb:
+                    clean_fb.append(cand)
+        merged_extra = dict(node.extra_config or {})
+        if isinstance(updates.get("extra_config"), dict):
+            merged_extra.update(updates["extra_config"])
+        if clean_fb:
+            merged_extra["fallback_gpus"] = clean_fb
+        else:
+            merged_extra.pop("fallback_gpus", None)
+        updates["extra_config"] = merged_extra
+
+    return updates
+
+
 @admin_router.patch("/nodes/{node_id}")
 async def update_node(node_id: str, payload: NodeUpdate):
+    existing = get_db().get_node(node_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail=f"Node '{node_id}' not found")
     updates = payload.model_dump(exclude_unset=True)
     if "base_url" in updates and "public_url" not in updates:
         updates["public_url"] = updates.pop("base_url")
@@ -1568,6 +1629,7 @@ async def update_node(node_id: str, payload: NodeUpdate):
         if not cleaned_url.startswith(("http://", "https://")):
             raise HTTPException(status_code=400, detail="节点地址必须以 http:// 或 https:// 开头")
         updates["public_url"] = cleaned_url
+    updates = _apply_node_gpu_and_fallback_updates(existing, updates)
     updated = get_db().update_node(node_id, **updates)
     if not updated:
         raise HTTPException(status_code=404, detail=f"Node '{node_id}' not found")
@@ -1575,7 +1637,10 @@ async def update_node(node_id: str, payload: NodeUpdate):
 
 
 @admin_router.post("/nodes/{node_id}/deploy")
-async def deploy_node(node_id: str):
+async def deploy_node(
+    node_id: str,
+    payload: Optional[NodeDeployRequest] = Body(default=None),
+):
     from colab2api.colab_manager import get_colab_manager
 
     node = get_db().get_node(node_id)
@@ -1583,6 +1648,11 @@ async def deploy_node(node_id: str):
         raise HTTPException(status_code=404, detail=f"Node '{node_id}' not found")
     if node.source != "colab":
         raise HTTPException(status_code=400, detail="外部手动渠道不支持 Colab 一键部署，请使用健康检查")
+    if payload is not None:
+        overrides = payload.model_dump(exclude_unset=True)
+        if overrides:
+            overrides = _apply_node_gpu_and_fallback_updates(node, overrides)
+            node = get_db().update_node(node_id, **overrides) or node
     try:
         # start_deploy_task spawns a background asyncio.Task and returns immediately; do NOT await it!
         get_colab_manager().start_deploy_task(node_id)

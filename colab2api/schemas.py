@@ -290,6 +290,10 @@ class ManualNodeCreate(BaseModel):
 
 class NodeUpdate(BaseModel):
     name: Optional[str] = None
+    account_id: Optional[str] = None
+    gpu_tier: Optional[str] = None
+    high_mem: Optional[bool] = None
+    fallback_gpus: Optional[List[str]] = None
     public_url: Optional[str] = None
     base_url: Optional[str] = None
     auto_idle_minutes: Optional[int] = None
@@ -305,6 +309,13 @@ class NodeUpdate(BaseModel):
     wake_on_demand: Optional[bool] = None
     models: Optional[List[str]] = None
     extra_config: Optional[Dict[str, Any]] = None
+
+
+class NodeDeployRequest(BaseModel):
+    gpu_tier: Optional[str] = None
+    high_mem: Optional[bool] = None
+    account_id: Optional[str] = None
+    fallback_gpus: Optional[List[str]] = None
 
 
 class NodeRecord(BaseModel):

@@ -1334,6 +1334,24 @@ function renderNodes(force = false) {
             </div>
           </div>` : ""}
         ${n.error_message && isError ? `<div class="inline-error">${escapeHtml(n.error_message)}</div>` : ""}
+        ${(() => {
+          if (!isError || n.source !== "colab" || hasActiveColab) return "";
+          if (!/503|繁忙|超时|unavailable/i.test(n.error_message || "")) return "";
+          const curTier = String(n.gpu_tier || "G4").toUpperCase();
+          const rec = state.recipes.find((r) => r.id === n.recipe_id);
+          const alts = (Array.isArray(rec?.supported_gpus) && rec.supported_gpus.length
+            ? rec.supported_gpus
+            : ["L4", "A100", "T4", "G4", "H100"]
+          )
+            .map((g) => String(g).toUpperCase())
+            .filter((g) => g !== curTier && g !== "CPU")
+            .slice(0, 3);
+          if (!alts.length) return "";
+          return `<div class="model-chips" style="margin-top:6px;">
+            <span class="field-hint">快捷切换 GPU 重试:</span>
+            ${alts.map((g) => `<button type="button" class="btn btn-xs btn-secondary" data-action="deploy-alt-gpu" data-id="${escapeHtml(n.id)}" data-gpu="${escapeHtml(g)}">改用 ${escapeHtml(g)} 部署</button>`).join("")}
+          </div>`;
+        })()}
 
         <div class="model-chips">${modelsHtml || `<span class="field-hint">未绑定模型别名</span>`}</div>
         ${tagsHtml ? `<div class="model-chips">${tagsHtml}</div>` : ""}
@@ -1515,11 +1533,19 @@ function bindNodeCardActions(root) {
         }
         return;
       }
-      if (action === "deploy") {
+      if (action === "deploy" || action === "deploy-alt-gpu") {
         btn.disabled = true;
         try {
-          await apiFetch(`/admin/api/nodes/${id}/deploy`, { method: "POST" });
-          toast("已启动后台一键部署任务", "ok");
+          const altGpu = action === "deploy-alt-gpu" ? (btn.dataset.gpu || "").trim().toUpperCase() : "";
+          const fetchOpts = altGpu
+            ? {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ gpu_tier: altGpu }),
+              }
+            : { method: "POST" };
+          await apiFetch(`/admin/api/nodes/${id}/deploy`, fetchOpts);
+          toast(altGpu ? `已切换为 ${altGpu} 并启动后台部署任务` : "已启动后台一键部署任务", "ok");
           await loadNodes();
           openLogDrawer(id);
         } catch (err) {
@@ -1688,6 +1714,43 @@ function openEditNodeModal(nodeId) {
   const wakeChk = $("editNodeWakeOnDemand");
   wakeChk.checked = Boolean(n.wake_on_demand);
   $("editNodeWakeLabel").textContent = wakeChk.checked ? "开启" : "关闭";
+
+  const isColab = n.source === "colab";
+  const hwRow = $("editNodeColabHardwareRow");
+  const fbField = $("editNodeFallbackField");
+  if (hwRow) hwRow.classList.toggle("hidden", !isColab);
+  if (fbField) fbField.classList.toggle("hidden", !isColab);
+  if (isColab) {
+    const gpuSel = $("editNodeGpuTier");
+    const accSel = $("editNodeAccountId");
+    const fbInput = $("editNodeFallbackGpus");
+    const lockHint = $("editNodeGpuLockHint");
+    const isLocked = n.status === "online" || n.status === "deploying" || Boolean(n.colab_endpoint);
+    if (gpuSel) {
+      gpuSel.value = String(n.gpu_tier || "G4").toUpperCase();
+      gpuSel.disabled = isLocked;
+    }
+    if (accSel) {
+      accSel.innerHTML = [
+        `<option value="">默认账号</option>`,
+        ...state.accounts.map((a) => {
+          const bal = a.balance_cu !== null && a.balance_cu !== undefined ? `（${fmtNum(a.balance_cu, 1)} CU）` : "";
+          return `<option value="${escapeHtml(a.id)}">${escapeHtml(a.email || a.name)}${bal}</option>`;
+        }),
+      ].join("");
+      accSel.value = n.account_id || "";
+      accSel.disabled = isLocked;
+    }
+    if (fbInput) {
+      const fbs = Array.isArray(n.extra_config?.fallback_gpus) ? n.extra_config.fallback_gpus : [];
+      fbInput.value = fbs.join(", ");
+    }
+    if (lockHint) {
+      lockHint.textContent = isLocked
+        ? "当前节点正在运行或绑定活跃云端实例，GPU 规格与绑定账号已锁定（请先停机释放后再切换）。"
+        : "停机或部署失败状态下可直接切换 GPU 规格 / 绑定账号 / 503 降级备选链，保存后点击「启动 / 部署」生效。";
+    }
+  }
   openModal("editNodeModal");
 }
 
@@ -1801,18 +1864,18 @@ function computeFallbackGpus(recipeId, primaryGpu) {
   const supported = Array.isArray(rec?.supported_gpus) && rec.supported_gpus.length
     ? rec.supported_gpus.map((g) => String(g).toUpperCase())
     : ["A100", "G4", "H100", "L4"];
-  // Prefer A100 before H100 from scarce G4, and L4 first from budget T4
+  // Prefer A100 then L4 before H100 from scarce G4 so L4-capable recipes never drop L4!
   const preferredOrder = primary === "G4"
-    ? ["A100", "H100", "L4", "T4"]
+    ? ["A100", "L4", "H100", "T4"]
     : primary === "T4"
     ? ["L4", "A100", "G4", "H100"]
-    : ["A100", "G4", "H100", "L4", "T4"];
+    : ["A100", "L4", "G4", "H100", "T4"];
   const allowed = new Set(supported.filter((g) => g !== primary && g !== "CPU"));
   const ordered = preferredOrder.filter((g) => allowed.has(g));
   for (const g of allowed) {
     if (!ordered.includes(g)) ordered.push(g);
   }
-  return ordered.slice(0, 2);
+  return ordered.slice(0, 3);
 }
 
 function syncDeployFallbackState(autoChooseDefault = false) {
@@ -3873,6 +3936,24 @@ function wireEvents() {
         wake_on_demand: $("editNodeWakeOnDemand").checked,
         tags,
       };
+      const curNode = state.nodes.find((x) => x.id === id);
+      if (curNode?.source === "colab") {
+        const gpuSel = $("editNodeGpuTier");
+        const accSel = $("editNodeAccountId");
+        const fbInput = $("editNodeFallbackGpus");
+        if (gpuSel && !gpuSel.disabled && gpuSel.value) {
+          payload.gpu_tier = gpuSel.value;
+        }
+        if (accSel && !accSel.disabled) {
+          payload.account_id = accSel.value || null;
+        }
+        if (fbInput) {
+          const fbRaw = fbInput.value.trim();
+          payload.fallback_gpus = fbRaw
+            ? fbRaw.split(/[,\s→>]+/).map((g) => g.trim().toUpperCase()).filter(Boolean)
+            : [];
+        }
+      }
       if (urlVal) payload.public_url = urlVal;
       await apiFetch(`/admin/api/nodes/${id}`, {
         method: "PATCH",

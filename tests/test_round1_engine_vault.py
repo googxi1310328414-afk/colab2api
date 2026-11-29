@@ -2268,6 +2268,94 @@ class TestE2EAcceptanceRegressions(unittest.TestCase):
             self.assertIn("EXEC_RECOVERED", res.stdout)
             self.assertEqual(calls["n"], 2)
 
+    def test_step_api_nbh_rotation_and_node_gpu_tier_switching_api(self) -> None:
+        from colab_cli.client import Client
+        from main import create_app
+        from tests._local_client import local_test_client
+
+        # 1. Real step-API path rotates nbh ONLY after _get_assignment confirms zero server allocation
+        fake_client = MagicMock(spec=Client)
+        fake_client.list_assignments.return_value = []
+        seen_post_nbhs: List[str] = []
+        ok_vm = _make_mock_assignment("m-s-rotated-l4", accelerator="L4")
+
+        def _fake_get(nbh, variant, accel, shape):
+            tok_obj = MagicMock()
+            tok_obj.token = f"xsrf-{str(nbh)[:8]}"
+            return tok_obj
+
+        def _fake_post(nbh, token, variant, accel, shape):
+            seen_post_nbhs.append(str(nbh))
+            if len(seen_post_nbhs) == 1:
+                raise RuntimeError("HTTP 503 Service Unavailable")
+            return ok_vm
+
+        fake_client._get_assignment.side_effect = _fake_get
+        fake_client._post_assignment.side_effect = _fake_post
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(Path(td) / "gpu_switch.db")
+            db.seed_defaults(detect_cli=False, outputs_dir=Path(td))
+            set_db(db)
+            acc = db.create_account(AccountCreate(name="rot-acc", email="rot@example.com"))
+            engine = ColabEngine(db=db)
+            logs: List[str] = []
+            with patch.object(engine, "build_client", return_value=fake_client):
+                sess = engine.assign_runtime(
+                    acc,
+                    "L4",
+                    max_retries=1,
+                    retry_backoff_sec=0.0,
+                    on_log=lambda m, _l: logs.append(m),
+                )
+            self.assertEqual(sess.endpoint, "m-s-rotated-l4")
+            self.assertEqual(len(seen_post_nbhs), 2)
+            self.assertNotEqual(seen_post_nbhs[0], seen_post_nbhs[1], "Must rotate nbh after confirmed unassigned 503")
+            self.assertTrue(any("避开拥塞分区" in m for m in logs))
+
+            # 2. PATCH /admin/api/nodes/{id} & POST /deploy GPU override + 409 lock on online node
+            node = db.create_node(
+                {
+                    "id": "node-switch-01",
+                    "name": "switchable-node",
+                    "source": "colab",
+                    "account_id": acc.id,
+                    "recipe_id": "qwen-image-2.1",
+                    "gpu_tier": "G4",
+                    "high_mem": False,
+                    "status": "error",
+                    "extra_config": {"auth_token": "keep-me", "fallback_gpus": ["A100", "H100"]},
+                }
+            )
+            app = create_app(db_path=None, auto_seed=False, detect_cli=False, start_background_loops=False)
+            with local_test_client(app) as client:
+                r_patch = client.patch(
+                    f"/admin/api/nodes/{node.id}",
+                    json={"gpu_tier": "L4", "high_mem": True, "fallback_gpus": ["A100", "L4", "T4"]},
+                )
+                self.assertEqual(r_patch.status_code, 200, r_patch.text)
+                body = r_patch.json()
+                self.assertEqual(body["gpu_tier"], "L4")
+                self.assertFalse(body["high_mem"], "L4 must enforce high_mem=False")
+                self.assertEqual(body["extra_config"]["auth_token"], "keep-me")
+                self.assertEqual(body["extra_config"]["fallback_gpus"], ["A100", "T4"])
+
+                # POST /deploy accepts optional GPU override before spawning deploy task
+                with patch("colab2api.colab_manager.get_colab_manager") as mock_mgr_fn:
+                    r_dep = client.post(
+                        f"/admin/api/nodes/{node.id}/deploy",
+                        json={"gpu_tier": "T4", "fallback_gpus": ["L4"]},
+                    )
+                    self.assertEqual(r_dep.status_code, 200, r_dep.text)
+                    self.assertEqual(r_dep.json()["node"]["gpu_tier"], "T4")
+                    self.assertEqual(r_dep.json()["node"]["extra_config"]["fallback_gpus"], ["L4"])
+                    mock_mgr_fn.return_value.start_deploy_task.assert_called_once_with(node.id)
+
+                # Online node with active colab_endpoint refuses GPU tier mutation (HTTP 409)
+                db.update_node(node.id, status="online", colab_endpoint="m-s-live01")
+                r_lock = client.patch(f"/admin/api/nodes/{node.id}", json={"gpu_tier": "G4"})
+                self.assertEqual(r_lock.status_code, 409)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

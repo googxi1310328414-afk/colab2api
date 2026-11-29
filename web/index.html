@@ -2385,6 +2385,30 @@
             <input type="text" class="input mono" id="editNodeGroupId" value="default" />
           </div>
         </div>
+        <div class="form-grid-2" id="editNodeColabHardwareRow">
+          <div class="form-field">
+            <label class="field-label" for="editNodeGpuTier">目标 GPU 规格（停机/失败时可切换）</label>
+            <select class="input mono" id="editNodeGpuTier">
+              <option value="G4">G4 · RTX PRO 6000 96GB</option>
+              <option value="A100">A100 · 80GB</option>
+              <option value="H100">H100 · 80GB</option>
+              <option value="L4">L4 · 24GB（推荐/高可用）</option>
+              <option value="T4">T4 · 16GB（轻量/高可用）</option>
+              <option value="CPU">CPU · 无 GPU</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="editNodeAccountId">绑定 Google 账号</label>
+            <select class="input" id="editNodeAccountId">
+              <option value="">默认账号</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-field" id="editNodeFallbackField">
+          <label class="field-label" for="editNodeFallbackGpus">503 自动降级备选 GPU（逗号分隔，留空关闭）</label>
+          <input type="text" class="input mono" id="editNodeFallbackGpus" placeholder="例如 A100, L4, H100" />
+          <div class="field-hint" id="editNodeGpuLockHint">当主选 GPU 遇 Google 机房 503 时按序自动尝试降级；运行中节点需先停机才可更改 GPU。</div>
+        </div>
         <div class="form-field">
           <label class="field-label" for="editNodeUrl">上游服务地址 (URL)</label>
           <input type="url" class="input mono" id="editNodeUrl" placeholder="https://xxxx.trycloudflare.com" />

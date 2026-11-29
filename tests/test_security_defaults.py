@@ -154,6 +154,22 @@ class TestExposedBindAdminPassword(_SecureDefaultsBase):
         self.assertEqual(client.post("/admin/api/auth/login", json={"password": "EnvLock#2026!"}).status_code, 200)
         self.assertEqual(client.get("/admin/api/keys").status_code, 200)
 
+    def test_env_password_overrides_startup_generated_password(self) -> None:
+        os.environ["COLAB2API_ENV"] = "production"
+        os.environ["COLAB2API_HOST"] = "0.0.0.0"
+        initial, printed = self.start(TestClient(self.make_app()))
+        generated = self.generated_password(printed)
+        self.assertIsNotNone(generated)
+        self.assertEqual(initial.post("/admin/api/auth/login", json={"password": generated}).status_code, 200)
+
+        # Once COLAB2API_ADMIN_PASSWORD is set, the old log-printed generated password must be rejected.
+        os.environ["COLAB2API_ADMIN_PASSWORD"] = "EnvOverride#2026!"
+        restarted, printed_again = self.start(TestClient(self.make_app()))
+        self.assertIsNone(self.generated_password(printed_again))
+        self.assertEqual(restarted.post("/admin/api/auth/login", json={"password": generated}).status_code, 401)
+        self.assertEqual(restarted.post("/admin/api/auth/login", json={"password": "中文错误密码"}).status_code, 401)
+        self.assertEqual(restarted.post("/admin/api/auth/login", json={"password": "EnvOverride#2026!"}).status_code, 200)
+
     def test_insecure_opt_out_keeps_admin_open_with_warning(self) -> None:
         os.environ["COLAB2API_ENV"] = "production"
         os.environ["COLAB2API_INSECURE_NO_ADMIN_AUTH"] = "1"
@@ -211,12 +227,19 @@ class TestLocalOnlyOpenMode(_SecureDefaultsBase):
             ("CF-Connecting-IP", "198.51.100.7"),
             ("X-Forwarded-Host", "gpu.example.com"),
             ("X-Forwarded-Proto", "https"),
+            ("X-Forwarded-Scheme", "https"),
         ):
             self.assert_forbidden(self.local.get("/admin/api/keys", headers={header: value}))
 
     def test_dns_rebinding_host_is_refused(self) -> None:
-        self.assert_forbidden(self.local.get("/admin/api/keys", headers={"Host": "rebind.attacker.example:7860"}))
-        self.assert_forbidden(self.local.get("/admin/api/keys", headers={"Host": "127.0.0.1.nip.io:7860"}))
+        for bad_host in (
+            "rebind.attacker.example:7860",
+            "127.0.0.1.nip.io:7860",
+            "[127.0.0.1]evil.example",
+            "[localhost]evil.example",
+            "[::1]:notaport",
+        ):
+            self.assert_forbidden(self.local.get("/admin/api/keys", headers={"Host": bad_host}))
         os.environ["COLAB2API_ALLOWED_HOSTS"] = "colab.lan"
         self.assertEqual(self.local.get("/admin/api/keys", headers={"Host": "colab.lan:7860"}).status_code, 200)
 
@@ -296,12 +319,39 @@ class TestTrustedHostAllowlist(_SecureDefaultsBase):
 
         self.assertEqual(status("evil.example"), 400)
         self.assertEqual(status("corp.example"), 400, "*.corp.example only matches subdomains")
+        self.assertEqual(status(".corp.example"), 400, "bare leading-dot host must be rejected")
+        self.assertEqual(status("..corp.example"), 400, "leading-dot host must be rejected")
+        self.assertEqual(status("[127.0.0.1]evil.example"), 400, "bracket suffix spoofing must be rejected")
+        self.assertEqual(status("[localhost]evil.example"), 400, "bracket suffix spoofing must be rejected")
         self.assertEqual(status("gpu.example.com"), 200)
         self.assertEqual(status("gpu.example.com:443"), 200)
         self.assertEqual(status("node.corp.example"), 200)
         self.assertEqual(status("cdn.example.net"), 200, "COLAB2API_PUBLIC_BASE_URL host is implied")
         self.assertEqual(status("127.0.0.1:7860"), 200, "loopback is always accepted")
+        self.assertEqual(status("[::1]:7860"), 200, "IPv6 loopback with numeric port is accepted")
         self.assertEqual(status("localhost"), 200)
+
+        # Missing/empty Host header must be rejected when an allowlist is explicitly configured.
+        self.assertFalse(admin_auth.is_host_header_allowed(""))
+        self.assertFalse(admin_auth.is_host_header_allowed(None))
+
+        async def _call_without_host() -> int:
+            sent: List[Dict[str, Any]] = []
+
+            async def _app(_scope, _receive, _send):
+                sent.append({"type": "app.reached"})
+
+            async def _receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def _send(msg):
+                sent.append(msg)
+
+            guard = admin_auth.TrustedHostGuardMiddleware(_app)
+            await guard({"type": "http", "method": "GET", "path": "/health", "headers": []}, _receive, _send)
+            return next(m["status"] for m in sent if m.get("type") == "http.response.start")
+
+        self.assertEqual(asyncio.run(_call_without_host()), 400)
 
     def test_no_allowlist_accepts_any_host(self) -> None:
         client, _ = self.start(local_test_client(self.make_app()))
@@ -383,6 +433,90 @@ class TestComfyRecipeScripts(unittest.TestCase):
         for rid in ("minimax-h3", "comfyui-base"):
             self.assertIn("content/comfyui_worker_token.txt", ColabEngine._RECIPE_TOKEN_FILES[rid])
         self.assertIn("content/comfyui_worker_token.txt", ColabEngine._ALL_TOKEN_FILES)
+
+    def test_adopt_orphan_and_sync_recover_comfyui_worker_token(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import MagicMock
+
+        from colab2api.oauth_vault import OAuthVault
+        from colab2api.schemas import AccountCreate, AdoptSessionRequest
+        from tests.test_round1_engine_vault import _make_authorized_user_dict, _make_mock_assignment
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            db = Database(td_path / "comfy_adopt.db")
+            vault = OAuthVault(credentials_dir=td_path / "creds")
+            vpath = vault.save_credentials("acc-comfy", _make_authorized_user_dict(email="comfy@example.com"))
+            acc = db.create_account(
+                AccountCreate(name="Comfy Acc", email="comfy@example.com"),
+                account_id="acc-comfy",
+                token_vault_path=str(vpath),
+                token_expires_at=(datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            )
+            engine = ColabEngine(vault=vault, db=db, ssh_dir=td_path / "ssh")
+            mgr = ColabManager(db=db, engine=engine, vault=vault, auto_migrate_keyring=False)
+
+            remote_files = {
+                "content/comfyui_public_url.txt": "https://adopted-comfy.trycloudflare.com\n",
+                "content/comfyui_worker_token.txt": "comfy-worker-secret-42\n",
+            }
+            fake_contents = MagicMock()
+
+            def _fake_download(remote_path: str, local_path: str) -> None:
+                if remote_path not in remote_files:
+                    raise FileNotFoundError(remote_path)
+                Path(local_path).write_text(remote_files[remote_path], encoding="utf-8")
+
+            fake_contents.download.side_effect = _fake_download
+
+            # 1. Adopting an orphan minimax-h3 (comfyui) VM recovers both tunnel URL and worker auth_token
+            assign_adopt = _make_mock_assignment("m-s-comfy01", accelerator="G4")
+            with patch.object(engine, "list_assignments", return_value=[assign_adopt]), patch(
+                "colab_cli.contents.ContentsClient", return_value=fake_contents
+            ), patch.object(mgr, "_reset_router_circuit"):
+                adopted = asyncio.run(
+                    mgr.adopt_orphan_session(
+                        acc.id,
+                        AdoptSessionRequest(endpoint="m-s-comfy01", recipe_id="minimax-h3"),
+                    )
+                )
+
+            self.assertEqual(adopted.status, "online")
+            self.assertEqual(adopted.public_url, "https://adopted-comfy.trycloudflare.com")
+            self.assertEqual(adopted.extra_config.get("auth_token"), "comfy-worker-secret-42")
+
+            # 2. Reconciling an offline tracked comfyui-base node lacking auth_token also recovers it
+            tracked = db.create_node(
+                {
+                    "id": "node-comfy-sync",
+                    "name": "Tracked Comfy",
+                    "source": "colab",
+                    "account_id": acc.id,
+                    "recipe_id": "comfyui-base",
+                    "backend_type": "comfyui",
+                    "gpu_tier": "L4",
+                    "status": "offline",
+                    "colab_endpoint": "m-s-comfy02",
+                    "colab_session_name": "node-comfy-sync",
+                    "colab_config_path": str(td_path / "node-comfy-sync.json"),
+                    "models": ["comfyui-base"],
+                    "extra_config": {},
+                }
+            )
+            assign_sync = _make_mock_assignment("m-s-comfy02", accelerator="L4")
+            with patch.object(engine, "get_usage", return_value={"balance_cu": 50.0, "usage_rate_cu_hr": 4.8, "active_assignments": 1}), patch.object(
+                engine, "list_assignments", return_value=[assign_sync]
+            ), patch("colab_cli.contents.ContentsClient", return_value=fake_contents), patch.object(
+                mgr, "_reset_router_circuit"
+            ):
+                asyncio.run(mgr.sync_account(acc.id))
+
+            reconciled = db.get_node(tracked.id)
+            self.assertIsNotNone(reconciled)
+            assert reconciled is not None
+            self.assertEqual(reconciled.status, "online")
+            self.assertEqual(reconciled.public_url, "https://adopted-comfy.trycloudflare.com")
+            self.assertEqual(reconciled.extra_config.get("auth_token"), "comfy-worker-secret-42")
 
 
 def _free_port() -> int:

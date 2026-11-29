@@ -818,7 +818,7 @@ class ColabManager:
                                 recipe_id=node.recipe_id,
                             )
                     if (
-                        node.backend_type in ("qwen_http", "openai_http")
+                        node.backend_type in ("comfyui", "qwen_http", "openai_http")
                         and not (node.extra_config or {}).get("auth_token")
                         and p_url
                         and p_tok
@@ -1054,7 +1054,7 @@ class ColabManager:
                 )
 
             probed_auth_token: Optional[str] = None
-            if recipe.backend_type in ("qwen_http", "openai_http"):
+            if recipe.backend_type in ("comfyui", "qwen_http", "openai_http"):
                 with contextlib.suppress(Exception):
                     probed_auth_token = self.engine.probe_orphan_auth_token(
                         account,

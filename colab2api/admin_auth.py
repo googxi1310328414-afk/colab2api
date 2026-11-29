@@ -131,8 +131,22 @@ def verify_password(password: str, stored_hash: Optional[str]) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _request_scheme(request: Request) -> str:
+    scope = getattr(request, "scope", None)
+    if isinstance(scope, dict) and scope.get("scheme"):
+        return str(scope["scheme"])
+    return str(getattr(getattr(request, "url", None), "scheme", "") or "http")
+
+
+def _request_path(request: Request) -> str:
+    scope = getattr(request, "scope", None)
+    if isinstance(scope, dict) and "path" in scope:
+        return str(scope.get("path") or "")
+    return str(getattr(getattr(request, "url", None), "path", "") or "")
+
+
 def is_https_request(request: Request) -> bool:
-    """Honor X-Forwarded-Proto / Forwarded headers and request.url.scheme."""
+    """Honor X-Forwarded-Proto / Forwarded headers and request scheme."""
     xf_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
     if xf_proto == "https":
         return True
@@ -147,7 +161,7 @@ def is_https_request(request: Request) -> bool:
     if "proto=https" in fwd:
         return True
 
-    return (request.url.scheme or "").lower() == "https"
+    return _request_scheme(request).lower() == "https"
 
 
 # ---------------------------------------------------------------------------
@@ -259,8 +273,7 @@ def verify_admin_password(password: str, *, db: Optional[Database] = None) -> bo
         return False
     env_pw = _env_admin_password()
     if env_pw:
-        if hmac.compare_digest(password, env_pw):
-            return True
+        return hmac.compare_digest(password.encode("utf-8"), env_pw.encode("utf-8"))
     target_db = db or get_db()
     stored = _get_raw_setting(target_db, _SETTING_HASH)
     if stored and verify_password(password, stored):
@@ -441,6 +454,7 @@ _PROXY_HEADER_NAMES = (
     "x-forwarded-for",
     "x-forwarded-host",
     "x-forwarded-proto",
+    "x-forwarded-scheme",
     "x-real-ip",
     "cf-connecting-ip",
     "true-client-ip",
@@ -469,9 +483,16 @@ def _host_only(value: Optional[str]) -> str:
     raw = (value or "").strip().lower()
     if raw.startswith("["):
         end = raw.find("]")
-        raw = raw[1:end] if end != -1 else raw[1:]
+        if end == -1:
+            return raw
+        tail = raw[end + 1 :]
+        if tail and not (tail.startswith(":") and tail[1:].isdigit()):
+            return raw
+        raw = raw[1:end]
     elif raw.count(":") == 1:
-        raw = raw.split(":", 1)[0]
+        host_part, port_part = raw.split(":", 1)
+        if port_part.isdigit():
+            raw = host_part
     return raw.rstrip(".")
 
 
@@ -505,7 +526,7 @@ def _host_matches(host: str, patterns: List[str]) -> bool:
     for pat in patterns:
         if pat == "*" or host == pat:
             return True
-        if pat.startswith("*.") and host.endswith(pat[1:]):
+        if pat.startswith("*.") and host != pat[1:] and not host.startswith(".") and host.endswith(pat[1:]):
             return True
     return False
 
@@ -530,7 +551,9 @@ def is_host_header_allowed(host_header: Optional[str]) -> bool:
     if not patterns or "*" in patterns:
         return True
     host = _host_only(host_header)
-    if not host or _is_loopback_host(host):
+    if not host:
+        return False
+    if _is_loopback_host(host):
         return True
     return _host_matches(host, patterns) or host in _implicitly_allowed_hosts()
 
@@ -629,7 +652,7 @@ class AdminAuthMiddleware(BaseHTTPMiddleware):
     """Protects /admin/api/* whenever admin password protection is enabled."""
 
     async def dispatch(self, request: Request, call_next):
-        path = request.url.path or ""
+        path = _request_path(request)
         if not path.startswith("/admin/api"):
             return await call_next(request)
 
@@ -701,14 +724,15 @@ def _is_non_loopback_bind() -> bool:
 
 def _request_self_origins(request: Request) -> Set[str]:
     origins: Set[str] = set()
-    scheme = "https" if is_https_request(request) else (request.url.scheme or "http")
+    base_scheme = _request_scheme(request) or "http"
+    scheme = "https" if is_https_request(request) else base_scheme
     xf_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
     if xf_host:
         origins.add(f"{scheme}://{xf_host}".rstrip("/"))
     host_hdr = (request.headers.get("host") or "").strip()
     if host_hdr:
         origins.add(f"{scheme}://{host_hdr}".rstrip("/"))
-        origins.add(f"{request.url.scheme or 'http'}://{host_hdr}".rstrip("/"))
+        origins.add(f"{base_scheme}://{host_hdr}".rstrip("/"))
     return origins
 
 
@@ -751,7 +775,7 @@ def resolve_cors_policy(request: Request, origin: str) -> Tuple[Optional[str], b
 
     # Default local/unauthenticated developer mode: permissive CORS for the bearer-token APIs, but the
     # password-less admin API is only readable by pages served from this machine (or listed origins).
-    if (request.url.path or "").startswith("/admin/api") and not _is_trusted_origin(request, clean_origin):
+    if _request_path(request).startswith("/admin/api") and not _is_trusted_origin(request, clean_origin):
         return None, False
     return clean_origin, True
 

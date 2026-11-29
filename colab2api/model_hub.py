@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import httpx
 
+from colab2api import __version__
 from colab2api.vram_estimator import (
     detect_precision_from_name,
     estimate_model_vram,
@@ -20,7 +21,7 @@ from colab2api.vram_estimator import (
 
 
 HUB_SOURCES: Tuple[str, ...] = ("huggingface", "modelscope", "civitai", "ollama")
-HUB_USER_AGENT = "Colab2API-ModelHub/3.1"
+HUB_USER_AGENT = f"Colab2API-ModelHub/{__version__}"
 
 RUNTIME_ROUTING: Dict[str, Tuple[str, str, int]] = {
     "hub-llm-vllm": ("text", "openai_http", 8000),

@@ -47,7 +47,7 @@ Covers every gate item in docs/AUDIT_PASS2_ROADMAP.md §3.3.3 + Headless Linux P
      `docker-compose.yml`, `.env.example`, `deploy/colab2api.service`, `deploy/nginx.conf.example`,
      and `start_gateway.bat` exist and parse cleanly.
    - Verifies ZERO `window.confirm(`, `window.alert(`, `window.prompt(` across `web/`.
-   - Verifies `GET /health` returns HTTP `200` (`{"status": "ok", "version": "3.0.0"}`).
+   - Verifies `GET /health` returns HTTP `200` (`{"status": "ok", "version": colab2api.__version__}`).
 
 STRICT COST RULE: NEVER allocates real Google Colab GPU VMs.
 """
@@ -76,7 +76,7 @@ import httpx
 from aiohttp import web
 from fastapi.testclient import TestClient
 
-from colab2api import BASE_DIR
+from colab2api import BASE_DIR, __version__
 from colab2api.admin_auth import ADMIN_COOKIE_NAME
 from colab2api.colab_manager import ColabManager, set_colab_manager
 from colab2api.db import Database, set_db
@@ -1564,7 +1564,7 @@ class TestLinuxProductionKitAndWebHygiene(_Round3BaseTestCase):
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
         self.assertEqual(body["status"], "ok")
-        self.assertEqual(body["version"], "3.0.0")
+        self.assertEqual(body["version"], __version__)
 
     def test_linux_deployment_kit_files_exist_lf_and_parse_cleanly(self) -> None:
         # 1. requirements.txt

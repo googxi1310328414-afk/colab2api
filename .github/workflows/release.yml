@@ -1,0 +1,246 @@
+# Release pipeline modeled on sub2api: a vX.Y.Z tag (or a manual run) builds and publishes
+#   - "Colab2API X.Y.Z" GitHub Release: fixed header + hand-written notes + install footer
+#     (notes = annotated tag message, else docs/releases/vX.Y.Z.md)
+#   - source archives colab2api_X.Y.Z.tar.gz / .zip + checksums.txt (sha256)
+#   - multi-arch image ghcr.io/<owner>/colab2api:{X.Y.Z, X.Y, X, latest}
+#     (+ Docker Hub when DOCKERHUB_USERNAME / DOCKERHUB_TOKEN secrets exist)
+# See docs/releases/README.md for the maintainer steps.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布的 tag，例如 v3.1.0（必须与 colab2api/__init__.py 的 __version__ 一致；不存在时在当前提交上创建）"
+        required: true
+        type: string
+      dry_run:
+        description: "只测试与构建，不推送镜像、不创建 tag 和 Release"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Resolve version & notes
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      image: ${{ steps.meta.outputs.image }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve tag and check it against colab2api.__version__
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          # actions/checkout can turn annotated tags into lightweight ones; refetch them as-is.
+          git fetch --force --tags origin
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+            DRY_RUN="${INPUT_DRY_RUN:-false}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            DRY_RUN="false"
+          fi
+          if ! printf '%s' "${TAG}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::tag '${TAG}' is not of the form vX.Y.Z or vX.Y.Z-suffix"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          CODE_VERSION="$(python3 -c 'import re, pathlib; print(re.search(r"__version__\s*=\s*\"([^\"]+)\"", pathlib.Path("colab2api/__init__.py").read_text(encoding="utf-8")).group(1))')"
+          if [ "${CODE_VERSION}" != "${VERSION}" ]; then
+            echo "::error::tag ${TAG} does not match colab2api/__init__.py __version__ = ${CODE_VERSION}"
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            TAG_COMMIT="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+            if [ "${TAG_COMMIT}" != "${GITHUB_SHA}" ]; then
+              echo "::error::tag ${TAG} already exists on ${TAG_COMMIT}, not on ${GITHUB_SHA}"
+              exit 1
+            fi
+          fi
+          case "${VERSION}" in *-*) PRERELEASE=true ;; *) PRERELEASE=false ;; esac
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "prerelease=${PRERELEASE}"
+            echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/colab2api"
+            echo "dry_run=${DRY_RUN}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Compose release notes
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          set -euo pipefail
+          DOCKERHUB_IMAGE=""
+          if [ -n "${DOCKERHUB_USERNAME}" ] && [ -n "${DOCKERHUB_TOKEN}" ]; then
+            DOCKERHUB_IMAGE="${DOCKERHUB_USERNAME}/colab2api"
+          fi
+          python3 .github/release-tools/build_release_notes.py \
+            --tag "${TAG}" --repo "${GITHUB_REPOSITORY}" --image "${IMAGE}" \
+            --dockerhub-image "${DOCKERHUB_IMAGE}" --output notes/RELEASE_NOTES.md
+          cat notes/RELEASE_NOTES.md >> "${GITHUB_STEP_SUMMARY}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-notes
+          path: notes/RELEASE_NOTES.md
+          if-no-files-found: error
+
+  test:
+    name: Unit tests
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt
+      - run: python -W error::ResourceWarning -m unittest discover -s tests
+
+  package:
+    name: Source archives
+    needs: [prepare, test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build archives and checksums
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          NAME="colab2api_${VERSION}"
+          FILES=(main.py colab2api web deploy requirements.txt Dockerfile docker-compose.yml
+                 start_gateway.sh start_gateway.bat .env.example LICENSE README.md README_CN.md)
+          mkdir -p dist
+          git archive --format=tar.gz --prefix="${NAME}/" -o "dist/${NAME}.tar.gz" HEAD "${FILES[@]}"
+          git archive --format=zip --prefix="${NAME}/" -o "dist/${NAME}.zip" HEAD "${FILES[@]}"
+          (cd dist && sha256sum "${NAME}.tar.gz" "${NAME}.zip" > checksums.txt && cat checksums.txt)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-archives
+          path: dist/
+          if-no-files-found: error
+
+  docker:
+    name: Docker image
+    needs: [prepare, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Image names
+        id: images
+        env:
+          GHCR_IMAGE: ${{ needs.prepare.outputs.image }}
+        run: |
+          {
+            echo "list<<EOF"
+            echo "${GHCR_IMAGE}"
+            if [ -n "${DOCKERHUB_USERNAME}" ] && [ -n "${DOCKERHUB_TOKEN}" ]; then
+              echo "${DOCKERHUB_USERNAME}/colab2api"
+            fi
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ steps.images.outputs.list }}
+          flavor: |
+            latest=${{ needs.prepare.outputs.prerelease != 'true' }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.prepare.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.prepare.outputs.tag }}
+            type=semver,pattern={{major}},value=${{ needs.prepare.outputs.tag }}
+
+      - name: Log in to GHCR
+        if: needs.prepare.outputs.dry_run != 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        if: needs.prepare.outputs.dry_run != 'true' && env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
+        uses: docker/login-action@v4
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ needs.prepare.outputs.dry_run != 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  release:
+    name: Publish GitHub Release
+    needs: [prepare, package, docker]
+    if: needs.prepare.outputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Colab2API ${{ needs.prepare.outputs.version }}
+          body_path: dist/RELEASE_NOTES.md
+          target_commitish: ${{ github.sha }}
+          draft: false
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.prepare.outputs.prerelease == 'true' && 'false' || 'true' }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/colab2api_${{ needs.prepare.outputs.version }}.tar.gz
+            dist/colab2api_${{ needs.prepare.outputs.version }}.zip
+            dist/checksums.txt

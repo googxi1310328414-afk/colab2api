@@ -5,7 +5,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-__version__ = "2.1.0"
+# Single source of truth for the release version (vX.Y.Z tags must match it; see docs/releases/README.md).
+__version__ = "3.1.0"
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 BASE_DIR = PACKAGE_DIR.parent

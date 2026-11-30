@@ -14,7 +14,7 @@
       } catch (_) {}
     })();
   </script>
-  <link rel="stylesheet" href="/web/styles.css" />
+  <link rel="stylesheet" href="/web/styles.css?v=3.1.1" />
 </head>
 <body>
   <div class="app-shell" id="appShell">
@@ -1990,7 +1990,7 @@
             <div class="wizard-toggle-row" id="deployGpuFallbackRow">
               <div class="wizard-toggle-info">
                 <div class="wizard-toggle-title">GPU 满载 (503) 自动降级备选 (<code>fallback_gpus</code>)</div>
-                <div class="field-hint" id="deployGpuFallbackHint">当首选 GPU 在 Google 机房暂时无空闲卡 (HTTP 503) 时，自动按序尝试同配方兼容的备选 GPU。</div>
+                <div class="field-hint" id="deployGpuFallbackHint">当首选 GPU 在 Google 机房暂时无空闲卡 (HTTP 503) 时，自动按序轮询同配方兼容的备选 GPU。</div>
               </div>
               <label class="switch" id="deployGpuFallbackSwitch">
                 <input type="checkbox" id="deployGpuFallback" checked />
@@ -2000,7 +2000,17 @@
             </div>
           </div>
 
-          <div class="form-grid-2">
+          <div class="form-grid-3">
+            <div class="form-field">
+              <label class="field-label" for="deployQueueWait">503 自动抢卡排队 (<code>queue_wait</code>)</label>
+              <select class="input" id="deployQueueWait">
+                <option value="0" selected>不排队（常规 2-3 轮快速返回）</option>
+                <option value="5">自动抢卡排队 5 分钟</option>
+                <option value="15">自动抢卡排队 15 分钟（推荐应对高峰）</option>
+                <option value="30">自动抢卡排队 30 分钟</option>
+                <option value="60">自动抢卡排队 60 分钟</option>
+              </select>
+            </div>
             <div class="form-field">
               <label class="field-label" for="deployHfToken">HuggingFace Token (<code>HF_TOKEN</code>，可选)</label>
               <input type="password" class="input mono" id="deployHfToken" placeholder="hf_...（用于受限模型或提速）" autocomplete="off" />
@@ -2404,10 +2414,24 @@
             </select>
           </div>
         </div>
-        <div class="form-field" id="editNodeFallbackField">
-          <label class="field-label" for="editNodeFallbackGpus">503 自动降级备选 GPU（逗号分隔，留空关闭）</label>
-          <input type="text" class="input mono" id="editNodeFallbackGpus" placeholder="例如 A100, L4, H100" />
-          <div class="field-hint" id="editNodeGpuLockHint">当主选 GPU 遇 Google 机房 503 时按序自动尝试降级；运行中节点需先停机才可更改 GPU。</div>
+        <div id="editNodeFallbackField">
+          <div class="form-grid-2">
+            <div class="form-field">
+              <label class="field-label" for="editNodeFallbackGpus">503 自动降级备选 GPU（逗号分隔，留空关闭）</label>
+              <input type="text" class="input mono" id="editNodeFallbackGpus" placeholder="例如 A100, L4, H100" />
+            </div>
+            <div class="form-field">
+              <label class="field-label" for="editNodeQueueWait">503 自动抢卡排队时长</label>
+              <select class="input" id="editNodeQueueWait">
+                <option value="0">不排队（快速返回）</option>
+                <option value="5">自动排队 5 分钟</option>
+                <option value="15">自动排队 15 分钟（推荐）</option>
+                <option value="30">自动排队 30 分钟</option>
+                <option value="60">自动排队 60 分钟</option>
+              </select>
+            </div>
+          </div>
+          <div class="field-hint" id="editNodeGpuLockHint" style="margin-top:-6px;margin-bottom:8px;">当主选 GPU 遇 Google 机房 503 时按序轮询降级或持续排队抢卡；运行中节点需先停机才可更改 GPU。</div>
         </div>
         <div class="form-field">
           <label class="field-label" for="editNodeUrl">上游服务地址 (URL)</label>
@@ -3424,9 +3448,9 @@
         </div>
 
         <!-- Node Name, Token, Drive Cache & High-Mem -->
-        <div class="form-grid-2">
+        <div class="form-grid-3">
           <div class="form-field">
-            <label class="field-label" for="hubDeployNodeName">临时节点名称（独立节点，不写入配方市场）</label>
+            <label class="field-label" for="hubDeployNodeName">临时节点名称（不写入配方市场）</label>
             <input type="text" class="input mono" id="hubDeployNodeName" placeholder="hub-qwen2.5-7b-l4-01" />
           </div>
           <div class="form-field">
@@ -3436,6 +3460,16 @@
               <option value="60">闲置 60 分钟后自动停机</option>
               <option value="120">闲置 120 分钟后自动停机</option>
               <option value="0">关闭自动停机（手动管理）</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="hubDeployQueueWait">503 自动抢卡排队</label>
+            <select class="input" id="hubDeployQueueWait">
+              <option value="0" selected>不排队（常规轮询）</option>
+              <option value="5">自动排队 5 分钟</option>
+              <option value="15">自动排队 15 分钟（推荐应对高峰）</option>
+              <option value="30">自动排队 30 分钟</option>
+              <option value="60">自动排队 60 分钟</option>
             </select>
           </div>
         </div>
@@ -3450,6 +3484,18 @@
         </div>
 
         <div class="wizard-toggles">
+          <div class="wizard-toggle-row" id="hubDeployAutoFallbackRow">
+            <div class="wizard-toggle-info">
+              <div class="wizard-toggle-title">503 满载自动轮询显存兼容备选 GPU (<code>auto_fallback_gpus</code>)</div>
+              <div class="field-hint" id="hubDeployAutoFallbackHint">首选 GPU 遇到 Google 机房 503 时，自动按显存兼容矩阵轮询其余可运行该模型的 GPU 并同步适配防 OOM 参数。</div>
+            </div>
+            <label class="switch" id="hubDeployAutoFallbackSwitch">
+              <input type="checkbox" id="hubDeployAutoFallback" checked />
+              <span class="switch-track"></span>
+              <span class="switch-label" id="hubDeployAutoFallbackLabel">已开启</span>
+            </label>
+          </div>
+
           <div class="wizard-toggle-row">
             <div class="wizard-toggle-info">
               <div class="wizard-toggle-title">Google Drive 权重缓存 (<code>drive_cache_enabled</code>)</div>
@@ -3533,6 +3579,6 @@
   <!-- Toast Container -->
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script type="module" src="/web/app.js"></script>
+  <script type="module" src="/web/app.js?v=3.1.1"></script>
 </body>
 </html>

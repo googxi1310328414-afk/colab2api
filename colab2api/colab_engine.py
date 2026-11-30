@@ -450,8 +450,10 @@ def format_colab_provision_error(
             )
         return (
             f"Google Colab 当前区域 {tried_label} GPU 算力池繁忙或分配超时 (HTTP {status or 503} Service Unavailable)。"
-            f"这属于 Google 云端临时无空闲卡所致（G4/A100/H100 高阶卡池在高峰期较紧缺，L4/T4 通常可秒级分配），并非账号或本地配置异常。"
-            f"建议：稍后点击「启动 / 部署」重试，或点击节点卡片上的「编辑」/ 快捷按钮切换至其他可用 GPU 规格。"
+            f"这属于 Google Colab 云端全球高阶卡池临时无空闲卡所致（近期 H100/G4/A100/L4 频繁满载，T4 通常可秒级分配），并非账号或本地配置异常。"
+            f"建议：1) 点击卡片上的「自动抢卡排队 (15分钟)」让网关自动多卡轮询等待空闲位；"
+            f"2) 点击「改用其他 GPU」或「编辑」切换兼容规格；"
+            f"3) 或在 colab.research.google.com 网页端手动连接 GPU 后，于「账号池」同步并接管复用。"
         )
     if status == 400 or "bad request" in low:
         return (
@@ -623,13 +625,18 @@ def build_colab_connect_url(endpoint: str, *, host: str = COLAB_DOMAIN) -> str:
 
 
 def _apply_session_default_timeout(session: Any, timeout: float) -> Any:
-    """Ensure a requests/AuthorizedSession applies an explicit timeout when none is passed."""
+    """Ensure a requests/AuthorizedSession applies an explicit timeout and Content-Length: 0 on empty POSTs."""
     orig_request = getattr(session, "request", None)
     if orig_request is None or getattr(session, "_colab2api_timeout_wrapped", False):
         return session
 
     def _wrapped_request(method: str, url: str, **kwargs: Any):
         kwargs.setdefault("timeout", timeout)
+        if str(method or "").upper() == "POST" and kwargs.get("data") is None and kwargs.get("json") is None:
+            hdrs = dict(kwargs.get("headers") or {})
+            if not any(k.lower() == "content-length" for k in hdrs):
+                hdrs["Content-Length"] = "0"
+            kwargs["headers"] = hdrs
         return orig_request(method, url, **kwargs)
 
     session.request = _wrapped_request
@@ -783,6 +790,7 @@ class ColabEngine:
         fallback_gpus: Optional[List[str]] = None,
         max_retries: Optional[int] = None,
         retry_backoff_sec: Optional[float] = None,
+        queue_wait_minutes: float = 0.0,
         cancel_event: Optional[threading.Event] = None,
         on_log: Optional[Callable[[str, str], None]] = None,
         on_stage: Optional[Callable[[str], None]] = None,
@@ -886,64 +894,115 @@ class ColabEngine:
         last_exc: Optional[Exception] = None
         last_status: Optional[int] = None
 
-        # Faster per-tier failover when fallback_gpus are configured (1 retry = 2 attempts per tier)
+        # Faster per-tier failover when fallback_gpus are configured (1 retry = 2 sweeps)
         has_fallback = len(candidates) > 1
         eff_retries = (1 if has_fallback else 2) if max_retries is None else max(0, int(max_retries))
         eff_backoff = (5.0 if has_fallback else 8.0) if retry_backoff_sec is None else max(0.0, float(retry_backoff_sec))
+        max_sweeps = eff_retries + 1
 
-        for idx, tier in enumerate(candidates):
-            _check_cancelled()
-            tried_gpus.append(tier)
-            variant, accelerator, shape = resolve_colab_runtime_options(tier, high_mem=high_mem)
-            nbh = uuid.uuid4()
-            tier_res: Any = None
+        queue_wait_min = max(0.0, float(queue_wait_minutes or 0.0))
+        queue_deadline = (time.monotonic() + queue_wait_min * 60.0) if queue_wait_min > 0 else None
 
-            if idx > 0:
-                _log(
-                    f"[ColabEngine] 首选 GPU 暂时无空闲算力，自动降级尝试备选 GPU: {tier}...",
-                    "warning",
-                )
-                _stage(f"首选 GPU 繁忙，正在自动降级申请 {tier} 实例...")
+        def _fmt_remaining(rem_sec: float) -> str:
+            sec = max(0, int(rem_sec))
+            mins, s = divmod(sec, 60)
+            return f"{mins}分{s:02d}秒" if mins > 0 else f"{s}秒"
 
-            if use_step_api:
-                try:
-                    assignment = client._get_assignment(nbh, variant, accelerator, shape)
-                    if isinstance(assignment, Assignment):
-                        _check_cancelled(assignment)
-                        tier_res = assignment
-                except Exception as exc:
+        if queue_deadline is not None:
+            _log(
+                f"[ColabEngine] 已启用自动抢卡排队模式（最长等待 {queue_wait_min:g} 分钟，轮询候选 GPU: {' -> '.join(candidates)}）...",
+                "info",
+            )
+
+        if use_step_api:
+            # Round-robin sweep across candidates with per-tier nbh tracking & optional auto-queue loop.
+            # Trying each fallback GPU on Sweep 1 prevents wasting 65-115s on an exhausted primary GPU
+            # before probing a healthy fallback tier.
+            tier_opts = {t: resolve_colab_runtime_options(t, high_mem=high_mem) for t in candidates}
+            tier_nbh: Dict[str, uuid.UUID] = {t: uuid.uuid4() for t in candidates}
+            tier_attempts: Dict[str, int] = {t: 0 for t in candidates}
+
+            sweep = 0
+            while res is None:
+                _check_cancelled()
+                if queue_deadline is None:
+                    if sweep >= max_sweeps:
+                        break
+                elif sweep > 0 and time.monotonic() >= queue_deadline:
+                    break
+
+                sweep_last_elapsed = 0.0
+                sweep_rotate_note = ""
+
+                for idx, tier in enumerate(candidates):
                     _check_cancelled()
-                    last_exc = exc
-                    last_status = _extract_http_status(exc)
-                    if last_status == 412 or isinstance(exc, TooManyAssignmentsError):
-                        raise ColabProvisionError(
-                            format_colab_provision_error(exc, tier, tried_gpus=tried_gpus),
-                            status_code=412,
-                            tried_gpus=tried_gpus,
-                            retryable=False,
-                        ) from exc
-                    if not _is_retryable_assign_exc(exc, last_status):
-                        raise ColabProvisionError(
-                            format_colab_provision_error(exc, tier, tried_gpus=tried_gpus),
-                            status_code=last_status,
-                            tried_gpus=tried_gpus,
-                            retryable=False,
-                        ) from exc
-                    # Retryable GET error — continue to next candidate if any
-                    if idx + 1 < len(candidates):
-                        continue
-                    raise ColabProvisionError(
-                        format_colab_provision_error(exc, primary_tier, tried_gpus=tried_gpus),
-                        status_code=last_status,
-                        tried_gpus=tried_gpus,
-                        retryable=True,
-                    ) from exc
+                    if queue_deadline is not None and sweep > 0 and time.monotonic() >= queue_deadline:
+                        break
+                    if tier not in tried_gpus:
+                        tried_gpus.append(tier)
+                    variant, accelerator, shape = tier_opts[tier]
+                    nbh = tier_nbh[tier]
+                    tier_res: Any = None
+                    assignment: Any = None
 
-                if tier_res is None:
-                    for attempt in range(eff_retries + 1):
-                        _check_cancelled()
+                    if idx > 0 and sweep == 0:
                         _log(
-                            f"[ColabEngine] 申请 {tier} GPU 实例 (第 {attempt + 1}/{eff_retries + 1} 次尝试, nbh={str(nbh)[:8]})...",
+                            f"[ColabEngine] 首选 GPU 暂时无空闲算力，立即轮询尝试备选 GPU: {tier}...",
+                            "warning",
+                        )
+
+                    if queue_deadline is not None:
+                        rem_str = _fmt_remaining(queue_deadline - time.monotonic())
+                        _stage(
+                            f"Google 卡池繁忙 · 自动抢卡排队中 (第 {sweep + 1} 轮 · 正在尝试 {tier} · 剩余 {rem_str})..."
+                        )
+                    elif idx > 0:
+                        _stage(f"首选 GPU 繁忙，正在自动轮询尝试备选 {tier} (第 {sweep + 1}/{max_sweeps} 轮)...")
+                    elif sweep > 0:
+                        _stage(f"Colab {tier} 暂时繁忙，正在第 {sweep + 1}/{max_sweeps} 轮重试...")
+
+                    # Step A: Fetch fresh XSRF token (or recover already-assigned VM for this nbh)
+                    try:
+                        got = client._get_assignment(nbh, variant, accelerator, shape)
+                        if isinstance(got, Assignment):
+                            _check_cancelled(got)
+                            tier_res = got
+                        else:
+                            assignment = got
+                    except Exception as exc:
+                        _check_cancelled()
+                        last_exc = exc
+                        last_status = _extract_http_status(exc)
+                        if last_status == 412 or isinstance(exc, TooManyAssignmentsError):
+                            raise ColabProvisionError(
+                                format_colab_provision_error(exc, tier, tried_gpus=tried_gpus),
+                                status_code=412,
+                                tried_gpus=tried_gpus,
+                                retryable=False,
+                            ) from exc
+                        if not _is_retryable_assign_exc(exc, last_status):
+                            raise ColabProvisionError(
+                                format_colab_provision_error(exc, tier, tried_gpus=tried_gpus),
+                                status_code=last_status,
+                                tried_gpus=tried_gpus,
+                                retryable=False,
+                            ) from exc
+                        _log(
+                            f"[ColabEngine] {tier} 预检分配接口繁忙 (HTTP {last_status or 'timeout'})，本轮跳过该档位...",
+                            "warning",
+                        )
+                        continue
+
+                    # Step B: POST /tun/m/assign
+                    if tier_res is None:
+                        tier_attempts[tier] += 1
+                        attempt_label = (
+                            f"第 {tier_attempts[tier]} 次排队尝试"
+                            if queue_deadline is not None
+                            else f"第 {tier_attempts[tier]}/{max_sweeps} 次尝试"
+                        )
+                        _log(
+                            f"[ColabEngine] 申请 {tier}{' 实例' if tier == 'CPU' else ' GPU 实例'} ({attempt_label}, nbh={str(nbh)[:8]})...",
                             "info",
                         )
                         t_post = time.perf_counter()
@@ -952,9 +1011,9 @@ class ColabEngine:
                                 nbh, assignment.token, variant, accelerator, shape
                             )
                             _check_cancelled(tier_res)
-                            break
                         except Exception as exc:
                             post_elapsed = time.perf_counter() - t_post
+                            sweep_last_elapsed = post_elapsed
                             _check_cancelled()
                             last_exc = exc
                             last_status = _extract_http_status(exc)
@@ -969,7 +1028,7 @@ class ColabEngine:
                             retryable = _is_retryable_assign_exc(exc, last_status)
                             confirmed_unassigned = False
 
-                            # Reconcile uncertain POST immediately using the SAME nbh + list_assignments diff
+                            # Reconcile uncertain POST immediately using SAME nbh + list_assignments diff
                             if retryable:
                                 with contextlib.suppress(Exception):
                                     recon = client._get_assignment(nbh, variant, accelerator, shape)
@@ -980,10 +1039,166 @@ class ColabEngine:
                                             "info",
                                         )
                                         tier_res = recon
-                                        break
-                                    assignment = recon  # keep fresh XSRF token
-                                    confirmed_unassigned = True
+                                    else:
+                                        confirmed_unassigned = True
 
+                                if tier_res is None:
+                                    found_late = _find_new_assignment_for(accelerator)
+                                    if found_late is not None:
+                                        _check_cancelled(found_late)
+                                        _log(
+                                            f"[ColabEngine] 从云端会话列表检测到延迟就绪的 {tier} 实例 ({found_late.endpoint})，已自动接管",
+                                            "info",
+                                        )
+                                        tier_res = found_late
+
+                            if tier_res is None:
+                                if not retryable:
+                                    raise ColabProvisionError(
+                                        format_colab_provision_error(exc, tier, tried_gpus=tried_gpus),
+                                        status_code=last_status,
+                                        tried_gpus=tried_gpus,
+                                        retryable=False,
+                                    ) from exc
+
+                                will_retry_later = (
+                                    (queue_deadline is not None and time.monotonic() < queue_deadline)
+                                    or (queue_deadline is None and (sweep + 1) < max_sweeps)
+                                )
+                                rotate_note = ""
+                                if confirmed_unassigned and will_retry_later:
+                                    # Old nbh is 100% confirmed unassigned on server; rotate nbh so Google can route
+                                    # the next sweep to a different backend cell / zone without risking duplicate VMs.
+                                    new_nbh = uuid.uuid4()
+                                    tier_nbh[tier] = new_nbh
+                                    rotate_note = f"，已切换新 nbh={str(new_nbh)[:8]} 避开拥塞分区"
+                                    sweep_rotate_note = rotate_note
+
+                                if idx + 1 < len(candidates):
+                                    next_tier = candidates[idx + 1]
+                                    _log(
+                                        f"[ColabEngine] {tier} 暂时繁忙 (HTTP {last_status or 'timeout'}, 耗时 {post_elapsed:.1f}s)"
+                                        f"{rotate_note}，立即轮询下一个候选 {next_tier}...",
+                                        "warning",
+                                    )
+                                    if post_elapsed < 1.0 and eff_backoff > 0:
+                                        _wait_backoff(min(eff_backoff, 1.0))
+                                elif not will_retry_later:
+                                    _log(
+                                        f"[ColabEngine] {tier} 分配失败 (HTTP {last_status or 'timeout'}, 耗时 {post_elapsed:.1f}s，已尝试 {tier_attempts[tier]} 次)",
+                                        "warning",
+                                    )
+
+                    if tier_res is not None:
+                        _check_cancelled(tier_res)
+                        res = tier_res
+                        allocated_tier = tier
+                        allocated_variant = variant
+                        allocated_accel = accelerator
+                        allocated_shape = shape
+                        break
+
+                if res is not None:
+                    break
+
+                # Decide inter-sweep sleep & whether to continue
+                if queue_deadline is not None:
+                    rem_sec = queue_deadline - time.monotonic()
+                    if rem_sec <= 0:
+                        _log(
+                            f"[ColabEngine] 自动抢卡排队已达上限 ({queue_wait_min:g} 分钟，共完成 {sweep + 1} 轮轮询)，仍无可用 GPU 算力。",
+                            "warning",
+                        )
+                        break
+                    if retry_backoff_sec is not None:
+                        delay = min(eff_backoff, rem_sec)
+                    elif sweep_last_elapsed >= 25.0:
+                        delay = min(4.0, rem_sec)
+                    else:
+                        delay = min(max(eff_backoff, 5.0), 15.0, rem_sec)
+                    rem_str = _fmt_remaining(rem_sec)
+                    _log(
+                        f"[ColabEngine] 第 {sweep + 1} 轮抢卡未命中 ({'/'.join(candidates)} 均繁忙, HTTP {last_status or 'timeout'})"
+                        f"{sweep_rotate_note}，{delay:.0f}s 后开始第 {sweep + 2} 轮（队列剩余 {rem_str}）...",
+                        "warning",
+                    )
+                    _stage(
+                        f"Google 卡池繁忙 · 第 {sweep + 1} 轮未命中，{delay:.0f}s 后第 {sweep + 2} 轮抢卡 (剩余 {rem_str})..."
+                    )
+                    _wait_backoff(delay)
+                else:
+                    if sweep + 1 >= max_sweeps:
+                        break
+                    delay = eff_backoff * (2**sweep)
+                    if sweep_last_elapsed >= 25.0:
+                        delay = min(delay, 2.0 if has_fallback else 4.0)
+                    _log(
+                        f"[ColabEngine] {'/'.join(candidates)} 暂时繁忙 (HTTP {last_status or 'timeout'}, 耗时 {sweep_last_elapsed:.1f}s)，"
+                        f"{delay:.0f}s 后重试{sweep_rotate_note or ''}...",
+                        "warning",
+                    )
+                    _stage(
+                        f"Colab {'/'.join(candidates)} 暂时繁忙 (HTTP {last_status or 503}, 耗时 {sweep_last_elapsed:.0f}s)，"
+                        f"{delay:.0f}s 后第 {sweep + 2}/{max_sweeps} 轮重试..."
+                    )
+                    _wait_backoff(delay)
+
+                sweep += 1
+        else:
+            # Compatible path for mocked/custom Client objects implementing `assign(...)`
+            sweep = 0
+            while res is None:
+                _check_cancelled()
+                if queue_deadline is None:
+                    if sweep >= 1:
+                        break
+                elif sweep > 0 and time.monotonic() >= queue_deadline:
+                    break
+
+                for idx, tier in enumerate(candidates):
+                    _check_cancelled()
+                    if tier not in tried_gpus:
+                        tried_gpus.append(tier)
+                    variant, accelerator, shape = resolve_colab_runtime_options(tier, high_mem=high_mem)
+                    nbh = uuid.uuid4()
+                    tier_res = None
+
+                    if idx > 0:
+                        _log(
+                            f"[ColabEngine] 首选 GPU 暂时无空闲算力，自动降级尝试备选 GPU: {tier}...",
+                            "warning",
+                        )
+                        _stage(f"首选 GPU 繁忙，正在自动降级申请 {tier} 实例...")
+
+                    per_tier_attempts = 1 if queue_deadline is not None else (eff_retries + 1)
+                    for attempt in range(per_tier_attempts):
+                        _check_cancelled()
+                        _log(
+                            f"[ColabEngine] 申请 {tier} GPU 实例 (第 {attempt + 1}/{per_tier_attempts} 次尝试, nbh={str(nbh)[:8]})...",
+                            "info",
+                        )
+                        try:
+                            tier_res = client.assign(
+                                nbh,
+                                variant=variant,
+                                accelerator=accelerator,
+                                shape=shape,
+                            )
+                            _check_cancelled(tier_res)
+                            break
+                        except Exception as exc:
+                            _check_cancelled()
+                            last_exc = exc
+                            last_status = _extract_http_status(exc)
+                            if last_status == 412 or isinstance(exc, TooManyAssignmentsError):
+                                raise ColabProvisionError(
+                                    format_colab_provision_error(exc, tier, tried_gpus=tried_gpus),
+                                    status_code=412,
+                                    tried_gpus=tried_gpus,
+                                    retryable=False,
+                                ) from exc
+                            retryable = _is_retryable_assign_exc(exc, last_status)
+                            if retryable:
                                 found_late = _find_new_assignment_for(accelerator)
                                 if found_late is not None:
                                     _check_cancelled(found_late)
@@ -993,7 +1208,6 @@ class ColabEngine:
                                     )
                                     tier_res = found_late
                                     break
-
                             if not retryable:
                                 raise ColabProvisionError(
                                     format_colab_provision_error(exc, tier, tried_gpus=tried_gpus),
@@ -1001,121 +1215,34 @@ class ColabEngine:
                                     tried_gpus=tried_gpus,
                                     retryable=False,
                                 ) from exc
-
-                            if attempt >= eff_retries:
-                                _log(
-                                    f"[ColabEngine] {tier} 分配失败 (HTTP {last_status or 'timeout'}, 耗时 {post_elapsed:.1f}s，已尝试 {eff_retries + 1} 次)",
-                                    "warning",
-                                )
+                            if attempt + 1 >= per_tier_attempts:
                                 break
-
                             delay = eff_backoff * (2**attempt)
-                            # Google GFE 30s 503 already waited 30s server-side; use a shorter gap before retrying.
-                            if post_elapsed >= 25.0 and has_fallback:
-                                delay = min(delay, 2.0)
-
-                            rotate_note = ""
-                            if confirmed_unassigned:
-                                # Old nbh is 100% confirmed unassigned on server; rotate nbh so Google can route
-                                # the next attempt to a different backend cell / zone without risking duplicate VMs.
-                                new_nbh = uuid.uuid4()
-                                with contextlib.suppress(Exception):
-                                    fresh_assign = client._get_assignment(new_nbh, variant, accelerator, shape)
-                                    if isinstance(fresh_assign, Assignment):
-                                        _check_cancelled(fresh_assign)
-                                        tier_res = fresh_assign
-                                        break
-                                    nbh = new_nbh
-                                    assignment = fresh_assign
-                                    rotate_note = f"，已切换新 nbh={str(nbh)[:8]} 避开拥塞分区"
-
                             _log(
-                                f"[ColabEngine] {tier} 暂时繁忙 (HTTP {last_status or 'timeout'}, 耗时 {post_elapsed:.1f}s)，"
-                                f"{delay:.0f}s 后重试{rotate_note or f' (nbh={str(nbh)[:8]})'}...",
+                                f"[ColabEngine] {tier} 暂时繁忙 (HTTP {last_status or 'timeout'})，{delay:.0f}s 后重试...",
                                 "warning",
                             )
                             _stage(
-                                f"Colab {tier} 暂时繁忙 (HTTP {last_status or 503}, 耗时 {post_elapsed:.0f}s)，"
-                                f"{delay:.0f}s 后重试 ({attempt + 1}/{eff_retries})..."
+                                f"Colab {tier} 暂时繁忙 (HTTP {last_status or 503})，{delay:.0f}s 后重试 ({attempt + 1}/{eff_retries})..."
                             )
                             _wait_backoff(delay)
-                            with contextlib.suppress(Exception):
-                                recon2 = client._get_assignment(nbh, variant, accelerator, shape)
-                                if isinstance(recon2, Assignment):
-                                    _check_cancelled(recon2)
-                                    _log(
-                                        f"[ColabEngine] 等待期间 {tier} 实例已就绪 ({recon2.endpoint})，无需重复申请",
-                                        "info",
-                                    )
-                                    tier_res = recon2
-                                    break
-                                assignment = recon2
-            else:
-                # Compatible path for mocked/custom Client objects implementing `assign(...)`
-                for attempt in range(eff_retries + 1):
-                    _check_cancelled()
-                    _log(
-                        f"[ColabEngine] 申请 {tier} GPU 实例 (第 {attempt + 1}/{eff_retries + 1} 次尝试, nbh={str(nbh)[:8]})...",
-                        "info",
-                    )
-                    try:
-                        tier_res = client.assign(
-                            nbh,
-                            variant=variant,
-                            accelerator=accelerator,
-                            shape=shape,
-                        )
-                        _check_cancelled(tier_res)
-                        break
-                    except Exception as exc:
-                        _check_cancelled()
-                        last_exc = exc
-                        last_status = _extract_http_status(exc)
-                        if last_status == 412 or isinstance(exc, TooManyAssignmentsError):
-                            raise ColabProvisionError(
-                                format_colab_provision_error(exc, tier, tried_gpus=tried_gpus),
-                                status_code=412,
-                                tried_gpus=tried_gpus,
-                                retryable=False,
-                            ) from exc
-                        retryable = _is_retryable_assign_exc(exc, last_status)
-                        if retryable:
-                            found_late = _find_new_assignment_for(accelerator)
-                            if found_late is not None:
-                                _check_cancelled(found_late)
-                                _log(
-                                    f"[ColabEngine] 从云端会话列表检测到延迟就绪的 {tier} 实例 ({found_late.endpoint})，已自动接管",
-                                    "info",
-                                )
-                                tier_res = found_late
-                                break
-                        if not retryable:
-                            raise ColabProvisionError(
-                                format_colab_provision_error(exc, tier, tried_gpus=tried_gpus),
-                                status_code=last_status,
-                                tried_gpus=tried_gpus,
-                                retryable=False,
-                            ) from exc
-                        if attempt >= eff_retries:
-                            break
-                        delay = eff_backoff * (2**attempt)
-                        _log(
-                            f"[ColabEngine] {tier} 暂时繁忙 (HTTP {last_status or 'timeout'})，{delay:.0f}s 后重试...",
-                            "warning",
-                        )
-                        _stage(
-                            f"Colab {tier} 暂时繁忙 (HTTP {last_status or 503})，{delay:.0f}s 后重试 ({attempt + 1}/{eff_retries})..."
-                        )
-                        _wait_backoff(delay)
 
-            if tier_res is not None:
-                _check_cancelled(tier_res)
-                res = tier_res
-                allocated_tier = tier
-                allocated_variant = variant
-                allocated_accel = accelerator
-                allocated_shape = shape
-                break
+                    if tier_res is not None:
+                        _check_cancelled(tier_res)
+                        res = tier_res
+                        allocated_tier = tier
+                        allocated_variant = variant
+                        allocated_accel = accelerator
+                        allocated_shape = shape
+                        break
+
+                if res is not None or queue_deadline is None:
+                    break
+                rem_sec = queue_deadline - time.monotonic()
+                if rem_sec <= 0:
+                    break
+                _wait_backoff(min(eff_backoff, rem_sec))
+                sweep += 1
 
         if res is None:
             friendly = format_colab_provision_error(

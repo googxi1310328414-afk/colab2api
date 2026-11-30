@@ -2648,6 +2648,86 @@ class TestModelHubGen3Features(unittest.TestCase):
                 resp = remote_client.request(method, path, json=body) if body is not None else remote_client.request(method, path)
                 self.assertIn(resp.status_code, (401, 403), f"{method} {path} should be rejected for non-loopback client, got {resp.status_code}")
 
+    def test_hub_deploy_auto_fallback_gpus_compatible_limits_and_queue_wait(self) -> None:
+        # 1. 48GB BF16 vLLM model on H100 with default auto_fallback_gpus=True -> strictly excludes OOM T4/L4,
+        #    keeps only >=80GB GPUs (A100, H100, G4), populates fallback_gpus=["A100", "G4"], compatible_gpu_limits, queue_wait_minutes.
+        r_vllm = self.client.post(
+            "/admin/api/hub/deploy",
+            json={
+                "source": "huggingface",
+                "repo_id": "Qwen/Test-24B-Instruct",
+                "modality": "text",
+                "runtime_id": "hub-llm-vllm",
+                "gpu_tier": "H100",
+                "weight_bytes": int(48.0 * 1024**3),
+                "precision": "bf16",
+                "offload_mode": "none",
+                "queue_wait_minutes": 15,
+                "auto_deploy": False,
+            },
+        )
+        self.assertEqual(r_vllm.status_code, 200, r_vllm.text)
+        node_big = r_vllm.json()["node"]
+        ec_big = node_big["extra_config"]
+        self.assertEqual(ec_big.get("queue_wait_minutes"), 15)
+        self.assertEqual(set(ec_big.get("compatible_gpus") or []), {"A100", "H100", "G4"})
+        self.assertEqual(ec_big.get("fallback_gpus"), ["A100", "G4"])
+        self.assertIsInstance(ec_big.get("compatible_gpu_limits"), dict)
+        self.assertIn("A100", ec_big["compatible_gpu_limits"])
+        self.assertIn("G4", ec_big["compatible_gpu_limits"])
+
+        # 2. 18GB Ollama GGUF on A100: prefers native-GPU (L4/G4/H100) ahead of offload_only T4!
+        r_dep = self.client.post(
+            "/admin/api/hub/deploy",
+            json={
+                "source": "huggingface",
+                "repo_id": "bartowski/Test-24B-GGUF",
+                "modality": "text",
+                "runtime_id": "hub-llm-ollama",
+                "gpu_tier": "A100",
+                "weight_bytes": int(18.0 * 1024**3),
+                "precision": "q4_k_m",
+                "queue_wait_minutes": 15,
+                "auto_deploy": False,
+            },
+        )
+        self.assertEqual(r_dep.status_code, 200, r_dep.text)
+        node = r_dep.json()["node"]
+        ec = node["extra_config"]
+        self.assertEqual(ec.get("queue_wait_minutes"), 15)
+        self.assertIn("A100", ec.get("compatible_gpus") or [])
+        self.assertEqual(ec.get("fallback_gpus"), ["L4", "G4", "H100"])
+        self.assertIsInstance(ec.get("compatible_gpu_limits"), dict)
+        self.assertIn("L4", ec["compatible_gpu_limits"])
+
+        # 3. Switching gpu_tier via PATCH to a compatible GPU adapts vram_limits from compatible_gpu_limits
+        target_alt = ec["fallback_gpus"][0]
+        r_sw = self.client.patch(f"/admin/api/nodes/{node['id']}", json={"gpu_tier": target_alt})
+        self.assertEqual(r_sw.status_code, 200, r_sw.text)
+        sw_ec = r_sw.json()["extra_config"]
+        self.assertEqual(r_sw.json()["gpu_tier"], target_alt)
+        self.assertEqual(sw_ec["vram_limits"], ec["compatible_gpu_limits"][target_alt])
+
+        # 4. auto_fallback_gpus=False leaves fallback_gpus unset
+        r_no_fb = self.client.post(
+            "/admin/api/hub/deploy",
+            json={
+                "source": "huggingface",
+                "repo_id": "bartowski/Test-24B-GGUF",
+                "modality": "text",
+                "runtime_id": "hub-llm-ollama",
+                "gpu_tier": "A100",
+                "weight_bytes": int(18.0 * 1024**3),
+                "precision": "q4_k_m",
+                "auto_fallback_gpus": False,
+                "auto_deploy": False,
+            },
+        )
+        self.assertEqual(r_no_fb.status_code, 200, r_no_fb.text)
+        ec2 = r_no_fb.json()["node"]["extra_config"]
+        self.assertNotIn("fallback_gpus", ec2)
+        self.assertIn("A100", ec2.get("compatible_gpus") or [])
+
 
 if __name__ == "__main__":
     unittest.main()

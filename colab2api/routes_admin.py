@@ -1243,10 +1243,53 @@ async def execute_hub_deploy(payload: HubDeployRequest) -> Dict[str, Any]:
         extra_cfg["hub_token"] = tok_clean
         if eff_source == "huggingface":
             extra_cfg["hf_token"] = tok_clean
+    # Extract VRAM-verified compatible GPUs & per-GPU safe limits from estimate matrix
+    gpu_matrix = estimate.get("gpu_matrix") if isinstance(estimate.get("gpu_matrix"), list) else []
+    compatible_gpus: List[str] = []
+    compatible_gpu_limits: Dict[str, Any] = {}
+    compatible_gpu_status: Dict[str, str] = {}
+    for row in gpu_matrix:
+        if not isinstance(row, dict) or not row.get("can_deploy"):
+            continue
+        gt = str(row.get("gpu_id") or row.get("gpu_tier") or row.get("gpu") or "").strip().upper()
+        if not gt or (gt == "CPU" and eff_gpu_tier != "CPU"):
+            continue
+        if gt not in compatible_gpus:
+            compatible_gpus.append(gt)
+        compatible_gpu_status[gt] = str(row.get("status") or "safe").strip().lower()
+        if isinstance(row.get("safe_limits"), dict):
+            compatible_gpu_limits[gt] = dict(row["safe_limits"])
+    if eff_gpu_tier and eff_gpu_tier not in compatible_gpus:
+        compatible_gpus.insert(0, eff_gpu_tier)
+    if compatible_gpus:
+        extra_cfg["compatible_gpus"] = compatible_gpus
+    if compatible_gpu_limits:
+        extra_cfg["compatible_gpu_limits"] = compatible_gpu_limits
+
     if payload.fallback_gpus:
-        extra_cfg["fallback_gpus"] = [
-            str(g).strip().upper() for g in payload.fallback_gpus if str(g or "").strip()
-        ]
+        clean_fb: List[str] = []
+        for g in payload.fallback_gpus:
+            gt = str(g or "").strip().upper()
+            if gt and gt != eff_gpu_tier and gt not in clean_fb:
+                clean_fb.append(gt)
+        if clean_fb:
+            extra_cfg["fallback_gpus"] = clean_fb
+    elif payload.auto_fallback_gpus and len(compatible_gpus) > 1:
+        # Auto-populate VRAM-safe fallback GPUs: prefer native GPU (safe/tight) over offload_only,
+        # then rank by real-world Colab pool availability.
+        avail_rank = {"L4": 0, "T4": 1, "A100": 2, "G4": 3, "H100": 4}
+        auto_fbs = [g for g in compatible_gpus if g != eff_gpu_tier and g != "CPU"]
+        auto_fbs.sort(
+            key=lambda g: (
+                1 if compatible_gpu_status.get(g) == "offload_only" else 0,
+                avail_rank.get(g, 99),
+            )
+        )
+        if auto_fbs:
+            extra_cfg["fallback_gpus"] = auto_fbs[:3]
+
+    if payload.queue_wait_minutes and int(payload.queue_wait_minutes) > 0:
+        extra_cfg["queue_wait_minutes"] = max(0, min(120, int(payload.queue_wait_minutes)))
     if payload.context_length:
         extra_cfg["context_length"] = int(payload.context_length)
     if payload.max_resolution is not None:
@@ -1561,12 +1604,13 @@ _VALID_NODE_GPU_TIERS = frozenset({"G4", "A100", "H100", "L4", "T4", "CPU", "V5E
 
 
 def _apply_node_gpu_and_fallback_updates(node: Any, updates: Dict[str, Any]) -> Dict[str, Any]:
-    """Validate & normalize gpu_tier/high_mem/account_id/fallback_gpus updates for a Colab node."""
+    """Validate & normalize gpu_tier/high_mem/account_id/fallback_gpus/queue_wait_minutes updates."""
     from colab2api.recipes import HIGH_MEM_UNSUPPORTED_GPUS
 
     changing_runtime = any(k in updates for k in ("gpu_tier", "high_mem", "account_id"))
     if changing_runtime and node.source == "colab" and (
-        node.status in ("online", "deploying") or bool(node.colab_endpoint)
+        node.status in ("online", "provisioning", "installing", "downloading", "starting", "deploying")
+        or bool(node.colab_endpoint)
     ):
         raise HTTPException(
             status_code=409,
@@ -1583,6 +1627,16 @@ def _apply_node_gpu_and_fallback_updates(node: Any, updates: Dict[str, Any]) -> 
             updates.setdefault("gpu_name", None)
             updates.setdefault("vram_total_gb", 0.0)
             updates.setdefault("vram_used_gb", 0.0)
+            compat_limits = (node.extra_config or {}).get("compatible_gpu_limits")
+            if isinstance(compat_limits, dict) and isinstance(compat_limits.get(eff_gpu), dict):
+                merged_extra = dict(node.extra_config or {})
+                if isinstance(updates.get("extra_config"), dict):
+                    merged_extra.update(updates["extra_config"])
+                adapted = dict(compat_limits[eff_gpu])
+                merged_extra["vram_limits"] = adapted
+                if adapted.get("offload_mode"):
+                    merged_extra["offload_mode"] = adapted["offload_mode"]
+                updates["extra_config"] = merged_extra
 
     if "high_mem" in updates or "gpu_tier" in updates:
         want_hm = bool(updates["high_mem"]) if "high_mem" in updates else bool(node.high_mem)
@@ -1594,21 +1648,32 @@ def _apply_node_gpu_and_fallback_updates(node: Any, updates: Dict[str, Any]) -> 
             raise HTTPException(status_code=404, detail=f"Account '{acc_id}' not found")
         updates["account_id"] = acc_id
 
-    if "fallback_gpus" in updates:
-        raw_fb = updates.pop("fallback_gpus")
-        clean_fb: List[str] = []
-        if isinstance(raw_fb, list):
-            for item in raw_fb:
-                cand = str(item or "").strip().upper()
-                if cand in _VALID_NODE_GPU_TIERS and cand != eff_gpu and cand not in clean_fb:
-                    clean_fb.append(cand)
+    if "fallback_gpus" in updates or "queue_wait_minutes" in updates:
         merged_extra = dict(node.extra_config or {})
         if isinstance(updates.get("extra_config"), dict):
             merged_extra.update(updates["extra_config"])
-        if clean_fb:
-            merged_extra["fallback_gpus"] = clean_fb
-        else:
-            merged_extra.pop("fallback_gpus", None)
+
+        if "fallback_gpus" in updates:
+            raw_fb = updates.pop("fallback_gpus")
+            clean_fb: List[str] = []
+            if isinstance(raw_fb, list):
+                for item in raw_fb:
+                    cand = str(item or "").strip().upper()
+                    if cand in _VALID_NODE_GPU_TIERS and cand != eff_gpu and cand not in clean_fb:
+                        clean_fb.append(cand)
+            if clean_fb:
+                merged_extra["fallback_gpus"] = clean_fb
+            else:
+                merged_extra.pop("fallback_gpus", None)
+
+        if "queue_wait_minutes" in updates:
+            raw_qw = updates.pop("queue_wait_minutes")
+            qw_val = max(0, min(120, int(raw_qw or 0)))
+            if qw_val > 0:
+                merged_extra["queue_wait_minutes"] = qw_val
+            else:
+                merged_extra.pop("queue_wait_minutes", None)
+
         updates["extra_config"] = merged_extra
 
     return updates

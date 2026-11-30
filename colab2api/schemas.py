@@ -294,6 +294,7 @@ class NodeUpdate(BaseModel):
     gpu_tier: Optional[str] = None
     high_mem: Optional[bool] = None
     fallback_gpus: Optional[List[str]] = None
+    queue_wait_minutes: Optional[int] = Field(default=None, ge=0, le=120)
     public_url: Optional[str] = None
     base_url: Optional[str] = None
     auto_idle_minutes: Optional[int] = None
@@ -316,6 +317,7 @@ class NodeDeployRequest(BaseModel):
     high_mem: Optional[bool] = None
     account_id: Optional[str] = None
     fallback_gpus: Optional[List[str]] = None
+    queue_wait_minutes: Optional[int] = Field(default=None, ge=0, le=120)
 
 
 class NodeRecord(BaseModel):
@@ -1003,6 +1005,8 @@ class HubDeployRequest(BaseModel):
     wake_on_demand: bool = False
     token: Optional[str] = None
     fallback_gpus: List[str] = Field(default_factory=list)
+    auto_fallback_gpus: bool = True
+    queue_wait_minutes: int = Field(default=0, ge=0, le=120)
     lora_url: Optional[str] = None
     lora_repo: Optional[str] = None
     file_url: Optional[str] = None

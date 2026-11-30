@@ -2356,6 +2356,149 @@ class TestE2EAcceptanceRegressions(unittest.TestCase):
                 r_lock = client.patch(f"/admin/api/nodes/{node.id}", json={"gpu_tier": "G4"})
                 self.assertEqual(r_lock.status_code, 409)
 
+    def test_round_robin_sweep_queue_wait_cancel_and_content_length_zero(self) -> None:
+        import requests
+        from colab_cli.client import Client
+        from colab2api.colab_engine import _apply_session_default_timeout
+        from main import create_app
+        from tests._local_client import local_test_client
+
+        # 1. _apply_session_default_timeout injects Content-Length: 0 on empty POSTs (colab-cli#299)
+        sess_http = requests.Session()
+        seen_post_headers: List[Dict[str, str]] = []
+
+        def _fake_orig_request(method, url, **kwargs):
+            seen_post_headers.append(dict(kwargs.get("headers") or {}))
+            return MagicMock(status_code=200)
+
+        sess_http.request = _fake_orig_request  # type: ignore[method-assign]
+        _apply_session_default_timeout(sess_http, timeout=15.0)
+        sess_http.request("POST", "https://colab.research.google.com/tun/m/assign")
+        sess_http.request("POST", "https://colab.research.google.com/tun/m/assign", json={"a": 1})
+        self.assertEqual(seen_post_headers[0].get("Content-Length"), "0")
+        self.assertNotIn("Content-Length", seen_post_headers[1])
+        sess_http.close()
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(Path(td) / "rr_queue.db")
+            db.seed_defaults(detect_cli=False, outputs_dir=Path(td))
+            set_db(db)
+            acc = db.create_account(AccountCreate(name="rr-acc", email="rr@example.com"))
+            engine = ColabEngine(db=db)
+
+            # 2. Multi-tier round-robin: Sweep 1 tries G4 -> A100 -> T4 immediately (NO 2x G4 before A100)
+            rr_client = MagicMock(spec=Client)
+            rr_client.list_assignments.return_value = []
+            post_order: List[str] = []
+            t4_vm = _make_mock_assignment("m-s-rr-t4", accelerator="T4")
+
+            def _rr_get(nbh, variant, accel, shape):
+                tok = MagicMock()
+                tok.token = f"xsrf-{accel.value}-{str(nbh)[:6]}"
+                return tok
+
+            def _rr_post(nbh, token, variant, accel, shape):
+                post_order.append(accel.value)
+                if accel.value in ("G4", "A100"):
+                    raise RuntimeError("HTTP 503 Service Unavailable")
+                return t4_vm
+
+            rr_client._get_assignment.side_effect = _rr_get
+            rr_client._post_assignment.side_effect = _rr_post
+            with patch.object(engine, "build_client", return_value=rr_client):
+                res_rr = engine.assign_runtime(
+                    acc,
+                    "G4",
+                    fallback_gpus=["A100", "T4"],
+                    retry_backoff_sec=0.0,
+                )
+            self.assertEqual(res_rr.endpoint, "m-s-rr-t4")
+            self.assertEqual(post_order, ["G4", "A100", "T4"])
+
+            # 3. Auto-queue loop keeps sweeping past max_retries=0 until A100 succeeds on sweep 4
+            q_client = MagicMock(spec=Client)
+            q_client.list_assignments.return_value = []
+            q_nbhs: List[str] = []
+            q_logs: List[str] = []
+            a100_vm = _make_mock_assignment("m-s-queued-a100", accelerator="A100")
+
+            def _q_post(nbh, token, variant, accel, shape):
+                q_nbhs.append(str(nbh))
+                if len(q_nbhs) < 4:
+                    raise RuntimeError("HTTP 503 Service Unavailable")
+                return a100_vm
+
+            q_client._get_assignment.side_effect = _rr_get
+            q_client._post_assignment.side_effect = _q_post
+            with patch.object(engine, "build_client", return_value=q_client):
+                res_q = engine.assign_runtime(
+                    acc,
+                    "A100",
+                    max_retries=0,
+                    retry_backoff_sec=0.0,
+                    queue_wait_minutes=0.05,
+                    on_log=lambda m, _l: q_logs.append(m),
+                )
+            self.assertEqual(res_q.endpoint, "m-s-queued-a100")
+            self.assertEqual(len(q_nbhs), 4)
+            self.assertEqual(len(set(q_nbhs)), 4, "Each confirmed-unassigned sweep must rotate nbh")
+            self.assertTrue(any("自动抢卡排队模式" in m for m in q_logs))
+
+            # 4. Queue mode respects cancel_event immediately
+            cancel_ev = threading.Event()
+            c_client = MagicMock(spec=Client)
+            c_client.list_assignments.return_value = []
+            c_client._get_assignment.side_effect = _rr_get
+
+            def _c_post(nbh, token, variant, accel, shape):
+                cancel_ev.set()
+                raise RuntimeError("HTTP 503 Service Unavailable")
+
+            c_client._post_assignment.side_effect = _c_post
+            with patch.object(engine, "build_client", return_value=c_client):
+                with self.assertRaises(RuntimeError) as ctx_cancel:
+                    engine.assign_runtime(
+                        acc,
+                        "H100",
+                        retry_backoff_sec=0.0,
+                        queue_wait_minutes=15,
+                        cancel_event=cancel_ev,
+                    )
+            self.assertIn("cancelled", str(ctx_cancel.exception).lower())
+
+            # 5. API persists queue_wait_minutes on PATCH and POST /deploy
+            node = db.create_node(
+                {
+                    "id": "node-qwait-01",
+                    "name": "qwait-node",
+                    "source": "colab",
+                    "account_id": acc.id,
+                    "recipe_id": "qwen-image-2.1",
+                    "gpu_tier": "L4",
+                    "status": "error",
+                }
+            )
+            app = create_app(db_path=None, auto_seed=False, detect_cli=False, start_background_loops=False)
+            with local_test_client(app) as client:
+                r_p = client.patch(f"/admin/api/nodes/{node.id}", json={"queue_wait_minutes": 15})
+                self.assertEqual(r_p.status_code, 200, r_p.text)
+                self.assertEqual(r_p.json()["extra_config"]["queue_wait_minutes"], 15)
+
+                with patch("colab2api.colab_manager.get_colab_manager") as mock_mgr_fn:
+                    r_d = client.post(
+                        f"/admin/api/nodes/{node.id}/deploy",
+                        json={"queue_wait_minutes": 30, "fallback_gpus": ["A100", "T4"]},
+                    )
+                    self.assertEqual(r_d.status_code, 200, r_d.text)
+                    ec = r_d.json()["node"]["extra_config"]
+                    self.assertEqual(ec["queue_wait_minutes"], 30)
+                    self.assertEqual(ec["fallback_gpus"], ["A100", "T4"])
+                    mock_mgr_fn.return_value.start_deploy_task.assert_called_once_with(node.id)
+
+                r_clear = client.patch(f"/admin/api/nodes/{node.id}", json={"queue_wait_minutes": 0})
+                self.assertEqual(r_clear.status_code, 200)
+                self.assertNotIn("queue_wait_minutes", r_clear.json()["extra_config"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

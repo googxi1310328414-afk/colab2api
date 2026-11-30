@@ -7,17 +7,17 @@
          Dual-Mode Playground (H3 + Qwen-Image-2.1), Audit Logs & Settings.
    ========================================================================== */
 
-import { renderAllAnalyticsCharts } from "./js/charts.js";
-import { createWorkbenchDrawer } from "./js/vm_drawer.js";
+import { renderAllAnalyticsCharts } from "./js/charts.js?v=3.1.1";
+import { createWorkbenchDrawer } from "./js/vm_drawer.js?v=3.1.1";
 import {
   createRoutingViewsController,
   buildGeminiSnippet,
   buildMcpSnippet,
-} from "./js/routing_views.js";
-import { createCommandPalette, confirmActionModal } from "./js/command_palette.js";
-import { createRecipeStudioController } from "./js/recipe_studio.js";
-import { createLogInspectorController } from "./js/log_inspector.js";
-import { createModelHubController } from "./js/model_hub.js";
+} from "./js/routing_views.js?v=3.1.1";
+import { createCommandPalette, confirmActionModal } from "./js/command_palette.js?v=3.1.1";
+import { createRecipeStudioController } from "./js/recipe_studio.js?v=3.1.1";
+import { createLogInspectorController } from "./js/log_inspector.js?v=3.1.1";
+import { createModelHubController } from "./js/model_hub.js?v=3.1.1";
 
 // Synchronized with colab2api/recipes.py GPU_CATALOG ground truth
 const FALLBACK_GPUS = [
@@ -1188,6 +1188,48 @@ function updateNodesBatchBar() {
   bar.classList.toggle("hidden", count === 0);
 }
 
+function getSafeAltGpusForNode(n) {
+  const curTier = String(n?.gpu_tier || "G4").toUpperCase();
+  const availOrder = ["L4", "T4", "A100", "G4", "H100"];
+  const rank = (g) => {
+    const idx = availOrder.indexOf(g);
+    return idx >= 0 ? idx : 99;
+  };
+  // 1. Prefer backend VRAM-verified compatible_gpus (Model Hub nodes)
+  const compat = n?.extra_config?.compatible_gpus;
+  if (Array.isArray(compat) && compat.length) {
+    return compat
+      .map((g) => String(g).toUpperCase())
+      .filter((g) => g && g !== curTier && g !== "CPU")
+      .sort((a, b) => rank(a) - rank(b))
+      .slice(0, 3);
+  }
+  // 2. Legacy Model Hub nodes without compatible_gpus: infer safe floor from effective_vram_gb
+  const effVram = Number(n?.extra_config?.vram_estimate_summary?.effective_vram_gb || 0);
+  if (n?.extra_config?.hub_source && effVram > 0) {
+    const floorList =
+      effVram > 78
+        ? ["G4"]
+        : effVram > 22
+        ? ["A100", "G4", "H100"]
+        : effVram > 14
+        ? ["L4", "A100", "G4", "H100"]
+        : ["L4", "T4", "A100", "G4", "H100"];
+    return floorList.filter((g) => g !== curTier).slice(0, 3);
+  }
+  // 3. Built-in / custom recipes
+  const rec = state.recipes.find((r) => r.id === n?.recipe_id);
+  const pool =
+    Array.isArray(rec?.supported_gpus) && rec.supported_gpus.length
+      ? rec.supported_gpus
+      : ["L4", "A100", "T4", "G4", "H100"];
+  return pool
+    .map((g) => String(g).toUpperCase())
+    .filter((g) => g && g !== curTier && g !== "CPU")
+    .sort((a, b) => rank(a) - rank(b))
+    .slice(0, 3);
+}
+
 function renderNodes(force = false) {
   const container = $("nodesContainer");
   let list = state.nodes || [];
@@ -1284,6 +1326,9 @@ function renderNodes(force = false) {
         : "",
       n.drive_cache_enabled ? `<span class="tag-chip tag-drive">Drive 缓存</span>` : "",
       fbGpus.length ? `<span class="tag-chip">503 自动降级: ${escapeHtml(fbGpus.join(" → "))}</span>` : "",
+      Number(n.extra_config?.queue_wait_minutes || 0) > 0
+        ? `<span class="tag-chip tag-wake">自动抢卡排队: ${Number(n.extra_config.queue_wait_minutes)} 分钟</span>`
+        : "",
       n.wake_on_demand ? `<span class="tag-chip tag-wake">按需唤醒 Wake-on-Demand</span>` : "",
       n.tunnel_mode === "cloudflared_named" ? `<span class="tag-chip">Named Tunnel</span>` : "",
       ...tagsList.map((t) => `<span class="tag-chip">#${escapeHtml(t)}</span>`),
@@ -1336,19 +1381,11 @@ function renderNodes(force = false) {
         ${n.error_message && isError ? `<div class="inline-error">${escapeHtml(n.error_message)}</div>` : ""}
         ${(() => {
           if (!isError || n.source !== "colab" || hasActiveColab) return "";
-          if (!/503|繁忙|超时|unavailable/i.test(n.error_message || "")) return "";
-          const curTier = String(n.gpu_tier || "G4").toUpperCase();
-          const rec = state.recipes.find((r) => r.id === n.recipe_id);
-          const alts = (Array.isArray(rec?.supported_gpus) && rec.supported_gpus.length
-            ? rec.supported_gpus
-            : ["L4", "A100", "T4", "G4", "H100"]
-          )
-            .map((g) => String(g).toUpperCase())
-            .filter((g) => g !== curTier && g !== "CPU")
-            .slice(0, 3);
-          if (!alts.length) return "";
-          return `<div class="model-chips" style="margin-top:6px;">
-            <span class="field-hint">快捷切换 GPU 重试:</span>
+          if (!/503|繁忙|超时|满载|unavailable/i.test(n.error_message || "")) return "";
+          const alts = getSafeAltGpusForNode(n);
+          return `<div class="model-chips" style="margin-top:6px;align-items:center;">
+            <span class="field-hint">503 应对方案:</span>
+            <button type="button" class="btn btn-xs btn-primary" data-action="deploy-queue" data-id="${escapeHtml(n.id)}" data-minutes="15">自动抢卡排队 (15分钟)</button>
             ${alts.map((g) => `<button type="button" class="btn btn-xs btn-secondary" data-action="deploy-alt-gpu" data-id="${escapeHtml(n.id)}" data-gpu="${escapeHtml(g)}">改用 ${escapeHtml(g)} 部署</button>`).join("")}
           </div>`;
         })()}
@@ -1533,19 +1570,40 @@ function bindNodeCardActions(root) {
         }
         return;
       }
-      if (action === "deploy" || action === "deploy-alt-gpu") {
+      if (action === "deploy" || action === "deploy-alt-gpu" || action === "deploy-queue") {
         btn.disabled = true;
         try {
-          const altGpu = action === "deploy-alt-gpu" ? (btn.dataset.gpu || "").trim().toUpperCase() : "";
-          const fetchOpts = altGpu
+          const nodeObj = state.nodes.find((x) => x.id === id);
+          let bodyObj = null;
+          let toastMsg = "已启动后台一键部署任务";
+          if (action === "deploy-alt-gpu") {
+            const altGpu = (btn.dataset.gpu || "").trim().toUpperCase();
+            if (altGpu) {
+              bodyObj = { gpu_tier: altGpu };
+              toastMsg = `已切换为 ${altGpu} 并启动后台部署任务`;
+            }
+          } else if (action === "deploy-queue") {
+            const mins = Math.max(5, parseInt(btn.dataset.minutes || "15", 10) || 15);
+            bodyObj = { queue_wait_minutes: mins };
+            const existingFb = Array.isArray(nodeObj?.extra_config?.fallback_gpus)
+              ? nodeObj.extra_config.fallback_gpus
+              : [];
+            if (!existingFb.length && nodeObj) {
+              const safeAlts = getSafeAltGpusForNode(nodeObj);
+              if (safeAlts.length) bodyObj.fallback_gpus = safeAlts;
+            }
+            const fbTip = bodyObj.fallback_gpus?.length ? `（含备选 ${bodyObj.fallback_gpus.join("/")}）` : "";
+            toastMsg = `已启动自动抢卡排队模式（最长 ${mins} 分钟${fbTip}）`;
+          }
+          const fetchOpts = bodyObj
             ? {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ gpu_tier: altGpu }),
+                body: JSON.stringify(bodyObj),
               }
             : { method: "POST" };
           await apiFetch(`/admin/api/nodes/${id}/deploy`, fetchOpts);
-          toast(altGpu ? `已切换为 ${altGpu} 并启动后台部署任务` : "已启动后台一键部署任务", "ok");
+          toast(toastMsg, "ok");
           await loadNodes();
           openLogDrawer(id);
         } catch (err) {
@@ -1724,8 +1782,9 @@ function openEditNodeModal(nodeId) {
     const gpuSel = $("editNodeGpuTier");
     const accSel = $("editNodeAccountId");
     const fbInput = $("editNodeFallbackGpus");
+    const qwSel = $("editNodeQueueWait");
     const lockHint = $("editNodeGpuLockHint");
-    const isLocked = n.status === "online" || n.status === "deploying" || Boolean(n.colab_endpoint);
+    const isLocked = n.status === "online" || DEPLOYING_SET.has(n.status) || Boolean(n.colab_endpoint);
     if (gpuSel) {
       gpuSel.value = String(n.gpu_tier || "G4").toUpperCase();
       gpuSel.disabled = isLocked;
@@ -1745,10 +1804,14 @@ function openEditNodeModal(nodeId) {
       const fbs = Array.isArray(n.extra_config?.fallback_gpus) ? n.extra_config.fallback_gpus : [];
       fbInput.value = fbs.join(", ");
     }
+    if (qwSel) {
+      const qwVal = String(Math.max(0, Number(n.extra_config?.queue_wait_minutes || 0)));
+      qwSel.value = [...qwSel.options].some((o) => o.value === qwVal) ? qwVal : "0";
+    }
     if (lockHint) {
       lockHint.textContent = isLocked
         ? "当前节点正在运行或绑定活跃云端实例，GPU 规格与绑定账号已锁定（请先停机释放后再切换）。"
-        : "停机或部署失败状态下可直接切换 GPU 规格 / 绑定账号 / 503 降级备选链，保存后点击「启动 / 部署」生效。";
+        : "停机或部署失败状态下可直接切换 GPU 规格 / 绑定账号 / 503 降级备选链与抢卡排队时长，保存后点击「启动 / 部署」生效。";
     }
   }
   openModal("editNodeModal");
@@ -1829,6 +1892,7 @@ function openDeployWizard(preselectRecipe = null, preselectAccountId = null) {
   // Reset Round 1 deploy options cleanly
   $("deployDriveCache").checked = false;
   $("deployDriveCacheLabel").textContent = "关闭";
+  if ($("deployQueueWait")) $("deployQueueWait").value = "0";
   $("deployHfToken").value = "";
   $("deployTunnelMode").value = "cloudflared_quick";
   $("deployNamedTunnelFields").classList.add("hidden");
@@ -3864,6 +3928,7 @@ function wireEvents() {
       const highMem = !HIGH_MEM_UNSUPPORTED_GPUS.has(gpuId) && !$("deployHighMem").disabled && $("deployHighMem").checked;
       const useFallback = Boolean($("deployGpuFallback") && !$("deployGpuFallback").disabled && $("deployGpuFallback").checked);
       const fallbackGpus = useFallback ? computeFallbackGpus(state.wizardRecipeId, gpuId) : [];
+      const queueWaitMinutes = Math.max(0, parseInt($("deployQueueWait")?.value || "0", 10) || 0);
       const hfToken = $("deployHfToken").value.trim();
       const tunnelMode = $("deployTunnelMode").value || "cloudflared_quick";
       const cfToken = $("deployCfToken").value.trim();
@@ -3876,6 +3941,7 @@ function wireEvents() {
 
       const extra_config = { use_drive_cache: useDriveCache };
       if (fallbackGpus.length) extra_config.fallback_gpus = fallbackGpus;
+      if (queueWaitMinutes > 0) extra_config.queue_wait_minutes = queueWaitMinutes;
       if (hfToken) extra_config.hf_token = hfToken;
       if (tunnelMode === "cloudflared_named") {
         extra_config.cloudflared_token = cfToken;
@@ -3952,6 +4018,10 @@ function wireEvents() {
           payload.fallback_gpus = fbRaw
             ? fbRaw.split(/[,\s→>]+/).map((g) => g.trim().toUpperCase()).filter(Boolean)
             : [];
+        }
+        const qwSel = $("editNodeQueueWait");
+        if (qwSel) {
+          payload.queue_wait_minutes = Math.max(0, parseInt(qwSel.value || "0", 10) || 0);
         }
       }
       if (urlVal) payload.public_url = urlVal;

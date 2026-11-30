@@ -1582,7 +1582,12 @@ class ColabManager:
             if isinstance(raw_fb, list)
             else []
         )
+        try:
+            queue_wait_minutes = max(0, min(120, int(extra_cfg.get("queue_wait_minutes") or 0)))
+        except (TypeError, ValueError):
+            queue_wait_minutes = 0
         fb_note = f", fallback={fallback_gpus}" if fallback_gpus else ""
+        qw_note = f", queue_wait={queue_wait_minutes}m" if queue_wait_minutes > 0 else ""
 
         # Stage 1: Reuse existing live Colab VM bound to this node if still running, else allocate new VM
         reused_sess: Optional[Any] = None
@@ -1658,7 +1663,7 @@ class ColabManager:
             self.append_log(
                 node_id,
                 f"[ColabEngine] Requesting {node.gpu_tier} runtime "
-                f"(high_mem={node.high_mem and node.gpu_tier not in HIGH_MEM_UNSUPPORTED_GPUS}{fb_note})...",
+                f"(high_mem={node.high_mem and node.gpu_tier not in HIGH_MEM_UNSUPPORTED_GPUS}{fb_note}{qw_note})...",
                 stage="provisioning",
             )
 
@@ -1681,6 +1686,7 @@ class ColabManager:
                 session_name=session_name,
                 config_path=config_path,
                 fallback_gpus=fallback_gpus or None,
+                queue_wait_minutes=queue_wait_minutes,
                 cancel_event=cancel_event,
                 on_log=_on_assign_log,
                 on_stage=_on_assign_stage,
@@ -1689,6 +1695,13 @@ class ColabManager:
         if actual_gpu == "NONE":
             actual_gpu = "CPU"
         fell_back = bool(actual_gpu and actual_gpu != node.gpu_tier.upper())
+        # Adapt Model Hub VRAM safe_limits when falling back to a different GPU tier (e.g. A100 -> L4)
+        compat_limits = extra_cfg.get("compatible_gpu_limits")
+        if fell_back and isinstance(compat_limits, dict) and isinstance(compat_limits.get(actual_gpu), dict):
+            adapted = dict(compat_limits[actual_gpu])
+            extra_cfg["vram_limits"] = adapted
+            if adapted.get("offload_mode"):
+                extra_cfg["offload_mode"] = adapted["offload_mode"]
         now_started = utc_now_iso()
         node = self.db.update_node(
             node_id,
@@ -1697,6 +1710,7 @@ class ColabManager:
             colab_endpoint=sess.endpoint,
             proxy_url=sess.url,
             proxy_token_expires_at=_dt_to_iso(getattr(sess, "token_expires_at", None)),
+            extra_config=extra_cfg,
             started_at=now_started,
             last_used_at=now_started,
         )

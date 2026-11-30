@@ -1881,6 +1881,9 @@ export function createModelHubController(deps) {
     if ($("hubLoraScaleVal")) $("hubLoraScaleVal").textContent = scaleStr;
 
     if ($("hubDeployToken")) $("hubDeployToken").value = "";
+    if ($("hubDeployAutoFallback")) $("hubDeployAutoFallback").checked = true;
+    if ($("hubDeployAutoFallbackLabel")) $("hubDeployAutoFallbackLabel").textContent = "已开启";
+    if ($("hubDeployQueueWait")) $("hubDeployQueueWait").value = "0";
     if ($("hubDeployDriveCache")) $("hubDeployDriveCache").checked = false;
     if ($("hubDeployDriveCacheLabel")) $("hubDeployDriveCacheLabel").textContent = "关闭";
     if ($("hubDeployHighMem")) $("hubDeployHighMem").checked = false;
@@ -2398,6 +2401,49 @@ export function createModelHubController(deps) {
       }
     }
 
+    // 5b) Dynamic VRAM-Safe Auto-Fallback Chain Hint
+    const fbHintEl = $("hubDeployAutoFallbackHint");
+    const fbChk = $("hubDeployAutoFallback");
+    const fbLbl = $("hubDeployAutoFallbackLabel");
+    if (fbHintEl && matrix.length) {
+      const availOrder = ["L4", "T4", "A100", "G4", "H100"];
+      const statusMap = new Map();
+      for (const r of matrix) {
+        if (r && r.can_deploy) {
+          const gid = String(r.gpu_id || r.gpu_tier || "").toUpperCase();
+          if (gid) statusMap.set(gid, String(r.status || "safe").toLowerCase());
+        }
+      }
+      const compatAlts = matrix
+        .filter((r) => r && r.can_deploy)
+        .map((r) => String(r.gpu_id || r.gpu_tier || "").toUpperCase())
+        .filter((g) => g && g !== selGpu && g !== "CPU")
+        .sort((a, b) => {
+          const oa = statusMap.get(a) === "offload_only" ? 1 : 0;
+          const ob = statusMap.get(b) === "offload_only" ? 1 : 0;
+          if (oa !== ob) return oa - ob;
+          const ia = availOrder.indexOf(a);
+          const ib = availOrder.indexOf(b);
+          return (ia >= 0 ? ia : 99) - (ib >= 0 ? ib : 99);
+        })
+        .slice(0, 3);
+      if (compatAlts.length) {
+        if (fbChk) {
+          if (fbChk.disabled) fbChk.checked = true;
+          fbChk.disabled = false;
+        }
+        if (fbLbl) fbLbl.textContent = fbChk?.checked ? "已开启" : "关闭";
+        fbHintEl.textContent = `当 ${selGpu} 遇 Google 机房 503 满载时，自动按序轮询显存兼容备选 GPU：${compatAlts.join(" → ")}，并自动切换对应显存防 OOM 限幅。`;
+      } else {
+        if (fbChk) {
+          fbChk.disabled = true;
+          fbChk.checked = false;
+        }
+        if (fbLbl) fbLbl.textContent = "无备选";
+        fbHintEl.textContent = `当前模型在当前精度下仅 ${selGpu} 可运行，无其他显存兼容备选 GPU；如遇 503 建议开启「自动抢卡排队」或切换量化。`;
+      }
+    }
+
     // 6) Footer Cost Estimate & Hard-Block Deploy Button State
     const allowOverride = Boolean($("hubAllowVramOverflow")?.checked);
     const missingLoraBase =
@@ -2528,6 +2574,10 @@ export function createModelHubController(deps) {
       Boolean($("hubDeployHighMem")?.checked) &&
       !($("hubDeployHighMem")?.disabled);
     const autoIdleMinutes = parseInt($("hubDeployAutoIdle")?.value || "30", 10);
+    const autoFallbackGpus = Boolean(
+      $("hubDeployAutoFallback") && !$("hubDeployAutoFallback").disabled && $("hubDeployAutoFallback").checked
+    );
+    const queueWaitMinutes = Math.max(0, parseInt($("hubDeployQueueWait")?.value || "0", 10) || 0);
 
     const payload = {
       source: model.source || "huggingface",
@@ -2541,6 +2591,8 @@ export function createModelHubController(deps) {
       offload_mode: offloadMode,
       allow_vram_overflow: allowOverflow,
       auto_deploy: true,
+      auto_fallback_gpus: autoFallbackGpus,
+      queue_wait_minutes: queueWaitMinutes,
       drive_cache_enabled: driveCacheEnabled,
       auto_idle_minutes: Number.isNaN(autoIdleMinutes) ? 30 : autoIdleMinutes,
       served_model_name: servedModelName,
@@ -2797,6 +2849,11 @@ export function createModelHubController(deps) {
     $("hubDeployToken")?.addEventListener("input", () => {
       if (mh.deploy.model && (mh.deploy.model.gated || mh.deploy.model.requires_token)) {
         scheduleEstimate(300);
+      }
+    });
+    $("hubDeployAutoFallback")?.addEventListener("change", (e) => {
+      if ($("hubDeployAutoFallbackLabel")) {
+        $("hubDeployAutoFallbackLabel").textContent = e.target.checked ? "已开启" : "关闭";
       }
     });
     $("hubDeployDriveCache")?.addEventListener("change", (e) => {

@@ -173,7 +173,13 @@ def create_app(
     application.include_router(protocols_router)
     application.include_router(admin_router)
     application.include_router(media_router)
-    application.mount("/web", StaticFiles(directory=str(WEB_DIR)), name="web")
+    class _RevalidatingStaticFiles(StaticFiles):
+        async def get_response(self, path: str, scope):
+            resp = await super().get_response(path, scope)
+            resp.headers["Cache-Control"] = "no-cache"
+            return resp
+
+    application.mount("/web", _RevalidatingStaticFiles(directory=str(WEB_DIR)), name="web")
 
     @application.get("/health")
     async def health():
@@ -183,7 +189,10 @@ def create_app(
     async def index():
         index_html = WEB_DIR / "index.html"
         if index_html.exists():
-            return HTMLResponse(index_html.read_text(encoding="utf-8"))
+            return HTMLResponse(
+                index_html.read_text(encoding="utf-8"),
+                headers={"Cache-Control": "no-cache"},
+            )
         return JSONResponse(
             {
                 "name": "Colab2API",

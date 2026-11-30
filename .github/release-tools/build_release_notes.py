@@ -50,7 +50,7 @@ docker compose up -d --build        # 或：./start_gateway.sh --daemon
 
 ## 📚 Documentation
 
-- [README（简体中文）](https://github.com/{repo}/blob/{tag}/README_CN.md) · [README (English)](https://github.com/{repo}/blob/{tag}/README.md)
+- [README（简体中文）](https://github.com/{repo}/blob/{tag}/README.md) · [README (English)](https://github.com/{repo}/blob/{tag}/README_EN.md)
 - [部署示例：systemd / Nginx](https://github.com/{repo}/tree/{tag}/deploy)
 """
 
